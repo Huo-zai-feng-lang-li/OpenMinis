@@ -957,26 +957,35 @@ private fun GalleryPane(
                     .fillMaxWidth()
                     .padding(horizontal = 8.dp)
                     .pointerInput(Unit) {
-                        // Sweep-to-select. Two entry points:
-                        //  • nothing selected → a HORIZONTAL drag starts a sweep
-                        //    (vertical drags stay with the grid, so scrolling
-                        //    still works without a pre-tap);
-                        //  • something selected → any drag sweeps, the first cell
-                        //    decides select vs deselect.
-                        // The anchor is applied only once the gesture is recognised
-                        // as a drag; applying it on touch-down double-toggled every
-                        // ordinary tap (sweep handler + clickable), which is why
-                        // tapping a second photo appeared to do nothing.
+                        // Sweep-to-select. The gesture starts on a cell:
+                        //  • starting on a picked cell → any direction sweeps
+                        //    (that is how you extend a run of photos);
+                        //  • starting elsewhere → only a sideways drag sweeps,
+                        //    a vertical one is handed to the grid so scrolling
+                        //    keeps working;
+                        //  • a sweep is additive, it never clears a pick.
+                        // The anchor is applied only once the gesture is
+                        // recognised as a drag; applying it on touch-down
+                        // double-toggled every ordinary tap (sweep handler +
+                        // clickable), which is why tapping a second photo
+                        // appeared to do nothing.
                         awaitEachGesture {
                             val down = awaitFirstDown(
                                 requireUnconsumed = false,
                                 pass = PointerEventPass.Initial,
                             )
                             val start = down.position
+                            // What the drag means depends on where it starts:
+                            // beginning on an already-picked cell is an explicit
+                            // "extend this selection", so any direction sweeps;
+                            // anywhere else a near-vertical drag belongs to the
+                            // grid (scrolling) and only a sideways drag sweeps.
+                            val startEntry = latestItems.value.getOrNull(gridIndexAt(gridState, start))
+                            val startSelected = startEntry != null &&
+                                latestSelection.value.any { it.id == startEntry.id }
                             var dragging = false
                             var anchorApplied = false
                             var lastIndex = -1
-                            var sweepSelect = true
                             swept.clear()
                             while (true) {
                                 val event = awaitPointerEvent(PointerEventPass.Initial)
@@ -989,27 +998,13 @@ private fun GalleryPane(
                                 val dy = change.position.y - start.y
                                 if (!dragging) {
                                     val slop = viewConfiguration.touchSlop
-                                    if (latestSelection.value.isEmpty()) {
-                                        // Anything up to ~59° from vertical counts
-                                        // as a sweep, so a diagonal drag selects
-                                        // instead of scrolling; only a clearly
-                                        // vertical drag is handed to the grid.
-                                        val sweepWorthy =
-                                            kotlin.math.abs(dx) > slop &&
-                                                kotlin.math.abs(dx) > kotlin.math.abs(dy) * 0.6f
-                                        if (sweepWorthy) {
-                                            dragging = true
-                                        } else if (kotlin.math.abs(dy) > slop) {
-                                            // Vertical → let the grid scroll.
-                                            return@awaitEachGesture
-                                        }
-                                    } else if (kotlin.math.abs(dx) > slop &&
-                                        kotlin.math.abs(dx) > kotlin.math.abs(dy)
-                                    ) {
-                                        dragging = true
-                                    } else if (kotlin.math.abs(dy) > slop) {
-                                        // Vertical → the grid keeps the gesture.
-                                        return@awaitEachGesture
+                                    val past = kotlin.math.abs(dx) > slop ||
+                                        kotlin.math.abs(dy) > slop
+                                    if (past) {
+                                        val horizontalish =
+                                            kotlin.math.abs(dx) > kotlin.math.abs(dy) * 0.6f
+                                        dragging = startSelected || horizontalish
+                                        if (!dragging) return@awaitEachGesture
                                     }
                                 }
                                 if (!dragging) continue
@@ -1018,15 +1013,14 @@ private fun GalleryPane(
                                 if (idx < 0) continue
                                 val entry = latestItems.value.getOrNull(idx) ?: continue
                                 if (!anchorApplied) {
-                                    sweepSelect =
-                                        latestSelection.value.none { it.id == entry.id }
-                                    latestToggle.value(entry, sweepSelect)
+                                    // Sweeping is additive — it never clears a pick.
+                                    latestToggle.value(entry, true)
                                     swept.add(entry.id)
                                     anchorApplied = true
                                     lastIndex = idx
                                 } else if (idx != lastIndex && swept.add(entry.id)) {
                                     lastIndex = idx
-                                    latestToggle.value(entry, sweepSelect)
+                                    latestToggle.value(entry, true)
                                 }
                             }
                         }
