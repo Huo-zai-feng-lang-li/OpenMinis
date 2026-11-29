@@ -2598,5 +2598,6 @@
     <string name="media_gallery_swipe_hint">上滑查看全部照片</string>
     <string name="media_gallery_clear">清空</string>
     <string name="media_gallery_collapse">收起</string>
+    <string name="media_gallery_album_count">%1$d 项</string>
     <string name="media_gallery_confirm">添加</string>
 </resources>

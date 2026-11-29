@@ -2801,5 +2801,6 @@
     <string name="media_gallery_swipe_hint">Swipe up for all photos</string>
     <string name="media_gallery_clear">Clear</string>
     <string name="media_gallery_collapse">Minimize</string>
+    <string name="media_gallery_album_count">%1$d items</string>
     <string name="media_gallery_confirm">Attach</string>
 </resources>

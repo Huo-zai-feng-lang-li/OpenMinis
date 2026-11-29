@@ -32,6 +32,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -44,6 +45,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CameraAlt
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.KeyboardArrowDown
@@ -127,10 +129,14 @@ private const val PAGE_SIZE = 240
 private const val RECENT_ROWS = 3
 private const val GRID_COLUMNS = 4
 
+/** Selection accent: a warm amber that reads on both light and dark grids. */
+private val SelectAccent = Color(0xFFFFB020)
+
 data class MediaBucket(
     val id: String,
     val name: String,
     val count: Int,
+    val cover: Uri? = null,
 )
 
 data class MediaEntry(
@@ -154,30 +160,51 @@ private object MediaGalleryRepository {
             MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO + ")"
 
     suspend fun buckets(context: Context): List<MediaBucket> = withContext(Dispatchers.IO) {
-        val projection = arrayOf(COL_BUCKET_ID, COL_BUCKET_NAME)
-        val counts = LinkedHashMap<String, Pair<String, Int>>()
+        val projection = arrayOf(
+            COL_BUCKET_ID,
+            COL_BUCKET_NAME,
+            MediaStore.Files.FileColumns._ID,
+            MediaStore.Files.FileColumns.MEDIA_TYPE,
+        )
+        val counts = LinkedHashMap<String, Int>()
+        val names = LinkedHashMap<String, String>()
+        val covers = LinkedHashMap<String, Uri>()
         runCatching {
+            // Newest first: the first row a bucket yields is also its cover.
             context.contentResolver.query(
                 filesUri(),
                 projection,
                 mediaTypeSelection,
                 null,
-                "$COL_BUCKET_ID ASC",
+                "${MediaStore.Files.FileColumns.DATE_ADDED} DESC",
             )?.use { c ->
                 val idCol = c.getColumnIndexOrThrow(COL_BUCKET_ID)
                 val nameCol = c.getColumnIndexOrThrow(COL_BUCKET_NAME)
+                val fileIdCol = c.getColumnIndexOrThrow(MediaStore.Files.FileColumns._ID)
+                val typeCol = c.getColumnIndexOrThrow(MediaStore.Files.FileColumns.MEDIA_TYPE)
                 var guard = 0
                 while (c.moveToNext() && guard < 60_000) {
                     guard++
                     val id = c.getString(idCol) ?: continue
-                    val name = c.getString(nameCol)?.takeIf { it.isNotBlank() } ?: id
-                    val prev = counts[id]
-                    counts[id] = name to ((prev?.second ?: 0) + 1)
+                    names[id] = c.getString(nameCol)?.takeIf { it.isNotBlank() } ?: id
+                    counts[id] = (counts[id] ?: 0) + 1
+                    if (!covers.containsKey(id)) {
+                        val fileId = c.getLong(fileIdCol)
+                        val base = if (c.getInt(typeCol) ==
+                            MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO
+                        ) {
+                            MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                        } else {
+                            MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                        }
+                        covers[id] = ContentUris.withAppendedId(base, fileId)
+                    }
                 }
             }
         }
-        counts.map { (id, v) -> MediaBucket(id, v.first, v.second) }
-            .sortedByDescending { it.count }
+        counts.map { (id, count) ->
+            MediaBucket(id, names[id] ?: id, count, covers[id])
+        }.sortedByDescending { it.count }
     }
 
     suspend fun items(
@@ -373,7 +400,11 @@ fun AttachSheet(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false)
-    val expanded = sheetState.currentValue == SheetValue.Expanded
+    // [T-android-attach-collapsed-first] The sheet always opens at the compact
+    // height (three cards + recent strip); only an explicit swipe-up or the
+    // Album card promotes it to the full grid. SheetValue alone cannot drive
+    // this: with a compact content height the sheet *is* Expanded at rest.
+    var galleryMode by remember { mutableStateOf(false) }
 
     var permissionTick by remember { mutableIntStateOf(0) }
     var hasAccess by remember(permissionTick) {
@@ -439,6 +470,7 @@ fun AttachSheet(
             requestAccess()
             return
         }
+        galleryMode = true
         scope.launch { sheetState.expand() }
     }
 
@@ -447,7 +479,7 @@ fun AttachSheet(
         sheetState = sheetState,
         containerColor = MaterialTheme.colorScheme.surface,
     ) {
-        if (expanded) {
+        if (galleryMode) {
             GalleryPane(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -481,7 +513,10 @@ fun AttachSheet(
                 onManagePartial = { permissionLauncher.launch(mediaPermissions()) },
                 onClose = onDismiss,
                 onSystemPicker = onUseSystemPicker,
-                onCollapse = { scope.launch { sheetState.partialExpand() } },
+                onCollapse = {
+                    galleryMode = false
+                    scope.launch { sheetState.partialExpand() }
+                },
                 onPick = {
                     if (selection.isNotEmpty()) onPick(selection.map { it.uri })
                     onDismiss()
@@ -492,7 +527,7 @@ fun AttachSheet(
             CollapsedPane(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .fillMaxHeight(0.94f),
+                    .fillMaxHeight(0.52f),
                 items = items,
                 hasAccess = hasAccess,
                 loading = loading,
@@ -500,14 +535,10 @@ fun AttachSheet(
                 onAddFile = onAddFile,
                 onOpenAlbum = { expandToGallery() },
                 onTapEntry = { entry ->
-                    // Selecting a thumbnail is also a request to see the full
-                    // grid; mirror the drag-up gesture so the flow stays short.
-                    if (!hasAccess) {
-                        requestAccess()
-                    } else {
-                        toggle(entry)
-                        scope.launch { sheetState.expand() }
-                    }
+                    // Tap = toggle in place. Expanding here used to yank the
+                    // sheet to full height on every single pick, which is not
+                    // what a one-photo attach needs.
+                    if (!hasAccess) requestAccess() else toggle(entry)
                 },
                 onSwipeUp = { expandToGallery() },
                 onRequestAccess = requestAccess,
@@ -766,22 +797,29 @@ private fun GalleryPane(
                 DropdownMenu(
                     expanded = showAlbumMenu,
                     onDismissRequest = { showAlbumMenu = false },
+                    modifier = Modifier
+                        .width(300.dp)
+                        .heightIn(max = 420.dp),
                 ) {
-                    DropdownMenuItem(
-                        text = { Text(stringResource(R.string.media_gallery_all_photos)) },
-                        onClick = {
-                            onSelectBucket(null)
-                            showAlbumMenu = false
-                        },
-                    )
+                    AlbumRow(
+                        name = stringResource(R.string.media_gallery_all_photos),
+                        count = null,
+                        cover = items.firstOrNull()?.uri,
+                        selected = selectedBucket == null,
+                    ) {
+                        onSelectBucket(null)
+                        showAlbumMenu = false
+                    }
                     buckets.forEach { bucket ->
-                        DropdownMenuItem(
-                            text = { Text("${bucket.name}  ${bucket.count}") },
-                            onClick = {
-                                onSelectBucket(bucket)
-                                showAlbumMenu = false
-                            },
-                        )
+                        AlbumRow(
+                            name = bucket.name,
+                            count = bucket.count,
+                            cover = bucket.cover,
+                            selected = selectedBucket?.id == bucket.id,
+                        ) {
+                            onSelectBucket(bucket)
+                            showAlbumMenu = false
+                        }
                     }
                 }
             }
@@ -888,14 +926,17 @@ private fun GalleryPane(
                     .weight(1f)
                     .fillMaxWidth()
                     .padding(horizontal = 8.dp)
-                    .pointerInput(selection.isNotEmpty()) {
-                        // Once something is selected, a drag sweeps across the
-                        // grid instead of scrolling: the first cell decides the
-                        // mode (select vs deselect) and every cell the finger
-                        // crosses follows it. With nothing selected the grid
-                        // scrolls normally, so a browse gesture never turns
-                        // into an accidental multi-select.
-                        if (selection.isEmpty()) return@pointerInput
+                    .pointerInput(Unit) {
+                        // Sweep-to-select. Two entry points:
+                        //  • nothing selected → a HORIZONTAL drag starts a sweep
+                        //    (vertical drags stay with the grid, so scrolling
+                        //    still works without a pre-tap);
+                        //  • something selected → any drag sweeps, the first cell
+                        //    decides select vs deselect.
+                        // The anchor is applied only once the gesture is recognised
+                        // as a drag; applying it on touch-down double-toggled every
+                        // ordinary tap (sweep handler + clickable), which is why
+                        // tapping a second photo appeared to do nothing.
                         awaitEachGesture {
                             val down = awaitFirstDown(
                                 requireUnconsumed = false,
@@ -903,35 +944,49 @@ private fun GalleryPane(
                             )
                             val start = down.position
                             var dragging = false
+                            var anchorApplied = false
                             var lastIndex = -1
+                            var sweepSelect = true
                             swept.clear()
-                            val anchor = latestItems.value.getOrNull(
-                                gridIndexAt(gridState, start),
-                            )
-                            if (anchor != null) {
-                                sweepMode = latestSelection.value.none { it.id == anchor.id }
-                                latestToggle.value(anchor, sweepMode)
-                                lastIndex = gridIndexAt(gridState, start)
-                            }
                             while (true) {
                                 val event = awaitPointerEvent(PointerEventPass.Initial)
                                 val change = event.changes.firstOrNull() ?: break
                                 if (change.changedToUpIgnoreConsumed()) break
-                                val moved = (change.position - start).getDistance()
-                                if (!dragging && moved > viewConfiguration.touchSlop) {
-                                    dragging = true
-                                }
-                                if (dragging) {
-                                    change.consume()
-                                    val idx = gridIndexAt(gridState, change.position)
-                                    if (idx >= 0 && idx != lastIndex) {
-                                        lastIndex = idx
-                                        latestItems.value.getOrNull(idx)?.let { entry ->
-                                            if (swept.add(entry.id)) {
-                                                latestToggle.value(entry, sweepMode)
-                                            }
+                                val dx = change.position.x - start.x
+                                val dy = change.position.y - start.y
+                                if (!dragging) {
+                                    val slop = viewConfiguration.touchSlop
+                                    if (latestSelection.value.isEmpty()) {
+                                        val horizontal =
+                                            kotlin.math.abs(dx) > slop &&
+                                                kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.2f
+                                        if (horizontal) {
+                                            dragging = true
+                                        } else if (kotlin.math.abs(dy) > slop) {
+                                            // Vertical → let the grid scroll.
+                                            return@awaitEachGesture
                                         }
+                                    } else if (kotlin.math.abs(dx) > slop ||
+                                        kotlin.math.abs(dy) > slop
+                                    ) {
+                                        dragging = true
                                     }
+                                }
+                                if (!dragging) continue
+                                change.consume()
+                                val idx = gridIndexAt(gridState, change.position)
+                                if (idx < 0) continue
+                                val entry = latestItems.value.getOrNull(idx) ?: continue
+                                if (!anchorApplied) {
+                                    sweepSelect =
+                                        latestSelection.value.none { it.id == entry.id }
+                                    latestToggle.value(entry, sweepSelect)
+                                    swept.add(entry.id)
+                                    anchorApplied = true
+                                    lastIndex = idx
+                                } else if (idx != lastIndex && swept.add(entry.id)) {
+                                    lastIndex = idx
+                                    latestToggle.value(entry, sweepSelect)
                                 }
                             }
                         }
@@ -1041,6 +1096,73 @@ private fun PermissionPanel(
 }
 
 @Composable
+private fun AlbumRow(
+    name: String,
+    count: Int?,
+    cover: Uri?,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(44.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(MaterialTheme.colorScheme.surfaceVariant),
+        ) {
+            if (cover != null) {
+                AsyncImage(
+                    model = cover,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else {
+                Icon(
+                    Icons.Default.PhotoLibrary,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .size(20.dp),
+                )
+            }
+        }
+        Spacer(Modifier.width(10.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                name,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (count != null) {
+                Text(
+                    stringResource(R.string.media_gallery_album_count, count),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        if (selected) {
+            Icon(
+                Icons.Default.Check,
+                contentDescription = null,
+                tint = SelectAccent,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+    }
+}
+
+@Composable
 private fun MediaCell(
     entry: MediaEntry,
     selectedIndex: Int,
@@ -1089,7 +1211,7 @@ private fun MediaCell(
                     .background(Color(0x33000000))
                     .border(
                         width = 2.dp,
-                        color = MaterialTheme.colorScheme.primary,
+                        color = SelectAccent,
                         shape = RoundedCornerShape(8.dp),
                     ),
             )
@@ -1098,12 +1220,12 @@ private fun MediaCell(
                     .align(Alignment.TopEnd)
                     .padding(4.dp)
                     .size(20.dp)
-                    .background(MaterialTheme.colorScheme.primary, CircleShape),
+                    .background(SelectAccent, CircleShape),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
                     text = selectedIndex.toString(),
-                    color = MaterialTheme.colorScheme.onPrimary,
+                    color = Color(0xFF2A1A00),
                     style = MaterialTheme.typography.labelSmall,
                 )
             }
