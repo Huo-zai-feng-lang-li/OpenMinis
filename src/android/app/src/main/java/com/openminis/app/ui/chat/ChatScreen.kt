@@ -1276,6 +1276,14 @@ fun ChatScreen(
             maxSelection = ATTACHMENT_PICK_LIMIT,
             onDismiss = { showMediaGallery = false },
             onPick = { uris -> attachPickedUris(uris) },
+            // [T-android-attach-immediate] Picking a cell appends to the composer
+            // right away; unpicking inside the sheet pulls it back out.
+            onSelect = { uri -> attachPickedUris(listOf(uri)) },
+            onDeselect = { uri ->
+                viewModel.attachments.value
+                    .firstOrNull { it.uri == uri }
+                    ?.let { viewModel.removeAttachment(it.id) }
+            },
             onTakePhoto = {
                 showMediaGallery = false
                 val granted = ContextCompat.checkSelfPermission(

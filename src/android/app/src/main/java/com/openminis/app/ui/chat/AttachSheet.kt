@@ -44,6 +44,7 @@ import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
@@ -387,12 +388,18 @@ private fun mediaPermissions(): Array<String> = when {
     else -> arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
 }
 
+private enum class AttachPane { Blocks, Albums, Grid }
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AttachSheet(
     maxSelection: Int,
     onDismiss: () -> Unit,
     onPick: (List<Uri>) -> Unit,
+    /** Fired the moment a cell is picked so the composer updates live. */
+    onSelect: (Uri) -> Unit,
+    /** Fired when the same cell is unpicked inside the sheet. */
+    onDeselect: (Uri) -> Unit,
     onTakePhoto: () -> Unit,
     onAddFile: () -> Unit,
     onUseSystemPicker: (() -> Unit)? = null,
@@ -404,7 +411,7 @@ fun AttachSheet(
     // height (three cards + recent strip); only an explicit swipe-up or the
     // Album card promotes it to the full grid. SheetValue alone cannot drive
     // this: with a compact content height the sheet *is* Expanded at rest.
-    var galleryMode by remember { mutableStateOf(false) }
+    var pane by remember { mutableStateOf(AttachPane.Blocks) }
 
     var permissionTick by remember { mutableIntStateOf(0) }
     var hasAccess by remember(permissionTick) {
@@ -433,13 +440,17 @@ fun AttachSheet(
     var selection by remember { mutableStateOf<List<MediaEntry>>(emptyList()) }
 
     fun setSelected(entry: MediaEntry, selected: Boolean) {
-        selection = when {
-            selected -> if (selection.any { it.id == entry.id } || selection.size >= maxSelection) {
-                selection
-            } else {
-                selection + entry
+        val already = selection.any { it.id == entry.id }
+        when {
+            selected && !already -> {
+                if (selection.size >= maxSelection) return
+                selection = selection + entry
+                onSelect(entry.uri)
             }
-            else -> selection.filterNot { it.id == entry.id }
+            !selected && already -> {
+                selection = selection.filterNot { it.id == entry.id }
+                onDeselect(entry.uri)
+            }
         }
     }
 
@@ -458,19 +469,17 @@ fun AttachSheet(
     }
 
     fun toggle(entry: MediaEntry) {
-        selection = when {
-            selection.any { it.id == entry.id } -> selection.filterNot { it.id == entry.id }
-            selection.size >= maxSelection -> selection
-            else -> selection + entry
-        }
+        // Immediate-append model: the composer owns the attachments, the sheet
+        // only mirrors which cells are already in it.
+        setSelected(entry, !selection.any { it.id == entry.id })
     }
 
-    fun expandToGallery() {
+    fun openPane(target: AttachPane) {
         if (!hasAccess) {
             requestAccess()
             return
         }
-        galleryMode = true
+        pane = target
         scope.launch { sheetState.expand() }
     }
 
@@ -479,14 +488,52 @@ fun AttachSheet(
         sheetState = sheetState,
         containerColor = MaterialTheme.colorScheme.surface,
     ) {
-        if (galleryMode) {
-            GalleryPane(
+        when (pane) {
+            AttachPane.Blocks -> CollapsedPane(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .fillMaxHeight(0.52f),
+                items = items,
+                hasAccess = hasAccess,
+                loading = loading,
+                onTakePhoto = onTakePhoto,
+                onAddFile = onAddFile,
+                onOpenAlbum = { openPane(AttachPane.Albums) },
+                onTapEntry = { entry ->
+                    if (!hasAccess) requestAccess() else toggle(entry)
+                },
+                onSwipeUp = { openPane(AttachPane.Grid) },
+                onRequestAccess = requestAccess,
+            )
+
+            AttachPane.Albums -> AlbumListPane(
                 modifier = Modifier
                     .fillMaxWidth()
                     .fillMaxHeight(0.94f),
                 buckets = buckets,
+                allCover = items.firstOrNull()?.uri,
                 selectedBucket = selectedBucket,
-                onSelectBucket = { selectedBucket = it },
+                onBack = {
+                    pane = AttachPane.Blocks
+                    scope.launch { sheetState.partialExpand() }
+                },
+                onClose = onDismiss,
+                onSelectAll = {
+                    selectedBucket = null
+                    pane = AttachPane.Grid
+                    scope.launch { sheetState.expand() }
+                },
+                onSelectBucket = { bucket ->
+                    selectedBucket = bucket
+                    pane = AttachPane.Grid
+                    scope.launch { sheetState.expand() }
+                },
+            )
+
+            AttachPane.Grid -> GalleryPane(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .fillMaxHeight(0.94f),
                 items = items,
                 loading = loading,
                 loadingMore = loadingMore,
@@ -513,35 +560,11 @@ fun AttachSheet(
                 onManagePartial = { permissionLauncher.launch(mediaPermissions()) },
                 onClose = onDismiss,
                 onSystemPicker = onUseSystemPicker,
-                onCollapse = {
-                    galleryMode = false
-                    scope.launch { sheetState.partialExpand() }
+                onOpenAlbums = { pane = AttachPane.Albums },
+                onClearSelection = {
+                    selection.forEach { onDeselect(it.uri) }
+                    selection = emptyList()
                 },
-                onPick = {
-                    if (selection.isNotEmpty()) onPick(selection.map { it.uri })
-                    onDismiss()
-                },
-                onCancelSelection = { selection = emptyList() },
-            )
-        } else {
-            CollapsedPane(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .fillMaxHeight(0.52f),
-                items = items,
-                hasAccess = hasAccess,
-                loading = loading,
-                onTakePhoto = onTakePhoto,
-                onAddFile = onAddFile,
-                onOpenAlbum = { expandToGallery() },
-                onTapEntry = { entry ->
-                    // Tap = toggle in place. Expanding here used to yank the
-                    // sheet to full height on every single pick, which is not
-                    // what a one-photo attach needs.
-                    if (!hasAccess) requestAccess() else toggle(entry)
-                },
-                onSwipeUp = { expandToGallery() },
-                onRequestAccess = requestAccess,
             )
         }
     }
@@ -714,9 +737,6 @@ private fun PermissionRow(onRequestAccess: () -> Unit) {
 @Composable
 private fun GalleryPane(
     modifier: Modifier,
-    buckets: List<MediaBucket>,
-    selectedBucket: MediaBucket?,
-    onSelectBucket: (MediaBucket?) -> Unit,
     items: List<MediaEntry>,
     loading: Boolean,
     loadingMore: Boolean,
@@ -732,13 +752,11 @@ private fun GalleryPane(
     onManagePartial: () -> Unit,
     onClose: () -> Unit,
     onSystemPicker: (() -> Unit)?,
-    onCollapse: () -> Unit,
-    onPick: () -> Unit,
-    onCancelSelection: () -> Unit,
+    onOpenAlbums: () -> Unit,
+    onClearSelection: () -> Unit,
 ) {
     val context = LocalContext.current
     val gridState = rememberLazyGridState()
-    var showAlbumMenu by remember { mutableStateOf(false) }
     var showOverflow by remember { mutableStateOf(false) }
 
     // Drag-to-select reads these through updated-state holders so the gesture
@@ -755,7 +773,7 @@ private fun GalleryPane(
     var sweepMode by remember { mutableStateOf(true) }
     val swept = remember { mutableSetOf<Long>() }
 
-    LaunchedEffect(hasAccess, selectedBucket, items.size, exhausted, loading) {
+    LaunchedEffect(hasAccess, items.size, exhausted, loading) {
         if (!hasAccess || loading || loadingMore || exhausted) return@LaunchedEffect
         snapshotFlow { gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0 }
             .collect { last ->
@@ -781,13 +799,12 @@ private fun GalleryPane(
                     modifier = Modifier
                         .align(Alignment.Center)
                         .clip(RoundedCornerShape(8.dp))
-                        .clickable { showAlbumMenu = true }
+                        .clickable(onClick = onOpenAlbums)
                         .padding(horizontal = 8.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = selectedBucket?.name
-                            ?: stringResource(R.string.media_gallery_all_photos),
+                        text = stringResource(R.string.media_gallery_all_photos),
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
@@ -798,34 +815,6 @@ private fun GalleryPane(
                         contentDescription = null,
                         modifier = Modifier.size(20.dp),
                     )
-                }
-                DropdownMenu(
-                    expanded = showAlbumMenu,
-                    onDismissRequest = { showAlbumMenu = false },
-                    modifier = Modifier
-                        .width(300.dp)
-                        .heightIn(max = 420.dp),
-                ) {
-                    AlbumRow(
-                        name = stringResource(R.string.media_gallery_all_photos),
-                        count = null,
-                        cover = items.firstOrNull()?.uri,
-                        selected = selectedBucket == null,
-                    ) {
-                        onSelectBucket(null)
-                        showAlbumMenu = false
-                    }
-                    buckets.forEach { bucket ->
-                        AlbumRow(
-                            name = bucket.name,
-                            count = bucket.count,
-                            cover = bucket.cover,
-                            selected = selectedBucket?.id == bucket.id,
-                        ) {
-                            onSelectBucket(bucket)
-                            showAlbumMenu = false
-                        }
-                    }
                 }
             }
             Box {
@@ -1033,7 +1022,7 @@ private fun GalleryPane(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 10.dp),
+                .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
@@ -1047,29 +1036,12 @@ private fun GalleryPane(
                 modifier = Modifier.weight(1f),
             )
             if (selection.isNotEmpty()) {
-                TextButton(onClick = onCancelSelection) {
+                TextButton(onClick = onClearSelection) {
                     Text(
                         stringResource(R.string.media_gallery_clear),
                         color = SelectAccent,
                     )
                 }
-            }
-            TextButton(onClick = onCollapse) {
-                Text(
-                    stringResource(R.string.media_gallery_collapse),
-                    color = SelectAccent,
-                )
-            }
-            Spacer(Modifier.width(6.dp))
-            Button(
-                onClick = onPick,
-                enabled = selection.isNotEmpty(),
-                colors = androidx.compose.material3.ButtonDefaults.buttonColors(
-                    containerColor = SelectAccent,
-                    contentColor = Color(0xFF2A1A00),
-                ),
-            ) {
-                Text(stringResource(R.string.media_gallery_confirm))
             }
         }
     }
@@ -1115,6 +1087,73 @@ private fun PermissionPanel(
         Spacer(Modifier.height(4.dp))
         TextButton(onClick = onOpenSettings) {
             Text(stringResource(R.string.media_gallery_settings))
+        }
+    }
+}
+
+@Composable
+private fun AlbumListPane(
+    modifier: Modifier,
+    buckets: List<MediaBucket>,
+    allCover: Uri?,
+    selectedBucket: MediaBucket?,
+    onBack: () -> Unit,
+    onClose: () -> Unit,
+    onSelectAll: () -> Unit,
+    onSelectBucket: (MediaBucket) -> Unit,
+) {
+    Column(modifier) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            IconButton(onClick = onBack) {
+                Icon(
+                    Icons.AutoMirrored.Filled.ArrowBack,
+                    contentDescription = null,
+                    modifier = Modifier.size(22.dp),
+                )
+            }
+            Text(
+                text = stringResource(R.string.media_block_album),
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f),
+                textAlign = TextAlign.Center,
+            )
+            IconButton(onClick = onClose) {
+                Icon(
+                    Icons.Default.Close,
+                    contentDescription = stringResource(R.string.media_gallery_close),
+                )
+            }
+        }
+        LazyVerticalGrid(
+            columns = GridCells.Fixed(1),
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+        ) {
+            item(key = "__all__") {
+                AlbumRow(
+                    name = stringResource(R.string.media_gallery_all_photos),
+                    count = null,
+                    cover = allCover,
+                    selected = selectedBucket == null,
+                    onClick = onSelectAll,
+                )
+            }
+            items(buckets, key = { it.id }) { bucket ->
+                AlbumRow(
+                    name = bucket.name,
+                    count = bucket.count,
+                    cover = bucket.cover,
+                    selected = selectedBucket?.id == bucket.id,
+                    onClick = { onSelectBucket(bucket) },
+                )
+            }
         }
     }
 }
