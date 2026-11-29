@@ -485,7 +485,7 @@ private fun RailAccentRow(selected: String, onSelect: (String) -> Unit) {
             color = MaterialTheme.colorScheme.onSurface,
             modifier = Modifier.weight(1f),
         )
-        listOf("amber" to 0xFFF59E0B, "indigo" to 0xFF4F46E5).forEach { (name, color) ->
+        listOf("amber" to 0xFFF59E0B, "indigo" to 0xFF4F46E5, "off" to 0xFF9CA3AF).forEach { (name, color) ->
             val isSel = selected == name
             Box(
                 modifier = Modifier

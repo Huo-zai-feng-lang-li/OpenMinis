@@ -21,6 +21,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
@@ -80,6 +81,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
@@ -807,7 +809,11 @@ private fun GalleryPane(
     val selectedIndexById = remember(selection) {
         selection.mapIndexed { index, entry -> entry.id to index + 1 }.toMap()
     }
-    var sweepMode by remember { mutableStateOf(true) }
+    // Explicit multi-select. While it is on, the grid stops scrolling so a
+    // plain drag belongs to us from the first pixel — the one gesture a bottom
+    // sheet, a lazy grid and a ripple can never steal. Long-press + drag still
+    // works outside the mode as a shortcut.
+    var multiSelect by remember { mutableStateOf(false) }
     val swept = remember { mutableSetOf<Long>() }
 
     LaunchedEffect(hasAccess, items.size, exhausted, loading) {
@@ -854,6 +860,20 @@ private fun GalleryPane(
                     )
                 }
             }
+            TextButton(
+                onClick = {
+                    multiSelect = !multiSelect
+                    swept.clear()
+                },
+            ) {
+                Text(
+                    text = stringResource(
+                        if (multiSelect) R.string.media_multi_done else R.string.media_multi_select,
+                    ),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = if (multiSelect) SelectAccent else MaterialTheme.colorScheme.onSurface,
+                )
+            }
             Box {
                 IconButton(onClick = { showOverflow = true }) {
                     Icon(
@@ -890,6 +910,17 @@ private fun GalleryPane(
                     )
                 }
             }
+        }
+
+        if (multiSelect) {
+            Text(
+                text = stringResource(R.string.media_multi_hint),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 2.dp),
+            )
         }
 
         if (partial) {
@@ -953,30 +984,54 @@ private fun GalleryPane(
             else -> LazyVerticalGrid(
                 columns = GridCells.Fixed(GRID_COLUMNS),
                 state = gridState,
+                userScrollEnabled = !multiSelect,
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
                     .padding(horizontal = 8.dp)
-                    .pointerInput(Unit) {
-                        // Sweep-to-select the way every gallery does it: press
-                        // and hold on a photo, then drag. A plain drag stays
-                        // with the grid so scrolling keeps working — the old
-                        // angle heuristics could never satisfy both at once.
-                        detectDragGesturesAfterLongPress(
-                            onDragStart = { swept.clear() },
-                            onDrag = { change, _ ->
-                                change.consume()
-                                val idx = gridIndexAt(gridState, change.position)
-                                if (idx >= 0) {
-                                    val entry = latestItems.value.getOrNull(idx)
-                                    if (entry != null && swept.add(entry.id)) {
-                                        latestToggle.value(entry, true)
+                    .pointerInput(multiSelect) {
+                        fun hitAt(position: Offset): MediaEntry? {
+                            val idx = gridIndexAt(gridState, position)
+                            return latestItems.value.getOrNull(idx)
+                        }
+
+                        fun addAt(position: Offset) {
+                            val entry = hitAt(position) ?: return
+                            if (swept.add(entry.id)) latestToggle.value(entry, true)
+                        }
+
+                        if (multiSelect) {
+                            // Scroll is off, so nothing can out-bid us for the
+                            // drag: sweeping starts on the first touch point.
+                            detectDragGestures(
+                                onDragStart = { pos ->
+                                    swept.clear()
+                                    addAt(pos)
+                                },
+                                onDrag = { change, _ ->
+                                    change.consume()
+                                    addAt(change.position)
+                                },
+                                onDragEnd = { swept.clear() },
+                                onDragCancel = { swept.clear() },
+                            )
+                        } else {
+                            detectDragGesturesAfterLongPress(
+                                onDragStart = { swept.clear() },
+                                onDrag = { change, _ ->
+                                    change.consume()
+                                    val idx = gridIndexAt(gridState, change.position)
+                                    if (idx >= 0) {
+                                        val entry = latestItems.value.getOrNull(idx)
+                                        if (entry != null && swept.add(entry.id)) {
+                                            latestToggle.value(entry, true)
+                                        }
                                     }
-                                }
-                            },
-                            onDragEnd = { swept.clear() },
-                            onDragCancel = { swept.clear() },
-                        )
+                                },
+                                onDragEnd = { swept.clear() },
+                                onDragCancel = { swept.clear() },
+                            )
+                        }
                     },
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),

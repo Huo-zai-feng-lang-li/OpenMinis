@@ -174,7 +174,7 @@ class BackgroundSettingsRepository(context: Context) {
 
         internal const val KEY_RAIL_ACCENT = "railAccent"
         internal const val DEFAULT_RAIL_ACCENT = "indigo"
-        internal val RAIL_ACCENTS = listOf("amber", "indigo")
+        internal val RAIL_ACCENTS = listOf("amber", "indigo", "off")
 
         internal const val KEY_SCHEDULED_COUNTDOWN_LEAD = "scheduledCountdownLead"
 
