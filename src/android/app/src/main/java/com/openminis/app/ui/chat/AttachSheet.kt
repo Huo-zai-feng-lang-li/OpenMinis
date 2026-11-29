@@ -1,0 +1,1062 @@
+package com.openminis.app.ui.chat
+
+import android.Manifest
+import android.content.ContentUris
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.net.Uri
+import android.os.Build
+import android.provider.MediaStore
+import android.provider.Settings
+import android.util.Size
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CameraAlt
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.SheetValue
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import coil.compose.AsyncImage
+import coil.request.ImageRequest
+import com.openminis.app.R
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/**
+ * [T-android-media-gallery] The composer's attach sheet, rebuilt to match the
+ * shape Doubao uses:
+ *
+ *   collapsed  — three entry cards (camera / album / file) over a strip of
+ *                recent media; swiping up (or tapping a shot) expands it;
+ *   expanded   — "All photos ▾" header with an album dropdown, a full grid
+ *                with drag-to-select, and the N/limit footer.
+ *
+ * Why not the system picker: `PickMultipleVisualMedia` hands the job to the
+ * photo-picker activity, which on Android 14+ is the sandboxed "secure access"
+ * surface — no album browsing, no drag selection. Doubao and every messenger
+ * instead own the grid: `com.larus.photopicker.v2.impl.data
+ * .ContentResolverMediaSource` queries `MediaStore.Images/Video` and folds the
+ * rows on `bucket_id` / `bucket_display_name`, exactly like the repository
+ * below. The system picker stays reachable from the overflow for users who
+ * prefer per-item grants.
+ */
+
+// MediaColumns.BUCKET_ID is API 29+ while this module ships minSdk 26. The
+// columns are populated by the media provider on 26-28 too, so the literal
+// names keep one code path for every version (same choice Doubao makes).
+private const val COL_BUCKET_ID = "bucket_id"
+private const val COL_BUCKET_NAME = "bucket_display_name"
+
+private const val PAGE_SIZE = 240
+private const val RECENT_ROWS = 3
+private const val GRID_COLUMNS = 4
+
+data class MediaBucket(
+    val id: String,
+    val name: String,
+    val count: Int,
+)
+
+data class MediaEntry(
+    val id: Long,
+    val uri: Uri,
+    val name: String,
+    val mimeType: String,
+    val isVideo: Boolean,
+    val bucketId: String,
+    val bucketName: String,
+    val dateAdded: Long,
+)
+
+private object MediaGalleryRepository {
+
+    private fun filesUri(): Uri = MediaStore.Files.getContentUri("external")
+
+    private val mediaTypeSelection: String =
+        MediaStore.Files.FileColumns.MEDIA_TYPE + " IN (" +
+            MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE + "," +
+            MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO + ")"
+
+    suspend fun buckets(context: Context): List<MediaBucket> = withContext(Dispatchers.IO) {
+        val projection = arrayOf(COL_BUCKET_ID, COL_BUCKET_NAME)
+        val counts = LinkedHashMap<String, Pair<String, Int>>()
+        runCatching {
+            context.contentResolver.query(
+                filesUri(),
+                projection,
+                mediaTypeSelection,
+                null,
+                "$COL_BUCKET_ID ASC",
+            )?.use { c ->
+                val idCol = c.getColumnIndexOrThrow(COL_BUCKET_ID)
+                val nameCol = c.getColumnIndexOrThrow(COL_BUCKET_NAME)
+                var guard = 0
+                while (c.moveToNext() && guard < 60_000) {
+                    guard++
+                    val id = c.getString(idCol) ?: continue
+                    val name = c.getString(nameCol)?.takeIf { it.isNotBlank() } ?: id
+                    val prev = counts[id]
+                    counts[id] = name to ((prev?.second ?: 0) + 1)
+                }
+            }
+        }
+        counts.map { (id, v) -> MediaBucket(id, v.first, v.second) }
+            .sortedByDescending { it.count }
+    }
+
+    suspend fun items(
+        context: Context,
+        bucketId: String?,
+        offset: Int,
+        limit: Int = PAGE_SIZE,
+    ): List<MediaEntry> = withContext(Dispatchers.IO) {
+        val projection = arrayOf(
+            MediaStore.Files.FileColumns._ID,
+            MediaStore.Files.FileColumns.MEDIA_TYPE,
+            MediaStore.Files.FileColumns.MIME_TYPE,
+            MediaStore.Files.FileColumns.DISPLAY_NAME,
+            MediaStore.Files.FileColumns.DATE_ADDED,
+            COL_BUCKET_ID,
+            COL_BUCKET_NAME,
+        )
+        val selection = if (bucketId == null) {
+            mediaTypeSelection
+        } else {
+            "$mediaTypeSelection AND $COL_BUCKET_ID = ?"
+        }
+        val selectionArgs = if (bucketId == null) null else arrayOf(bucketId)
+        // ContentResolver has no LIMIT parameter; the media provider accepts it
+        // appended to the sort order (same trick every gallery app uses).
+        val sort = "${MediaStore.Files.FileColumns.DATE_ADDED} DESC LIMIT $limit OFFSET $offset"
+        val out = ArrayList<MediaEntry>(limit)
+        runCatching {
+            context.contentResolver.query(
+                filesUri(),
+                projection,
+                selection,
+                selectionArgs,
+                sort,
+            )?.use { c ->
+                val idCol = c.getColumnIndexOrThrow(MediaStore.Files.FileColumns._ID)
+                val typeCol = c.getColumnIndexOrThrow(MediaStore.Files.FileColumns.MEDIA_TYPE)
+                val mimeCol = c.getColumnIndexOrThrow(MediaStore.Files.FileColumns.MIME_TYPE)
+                val nameCol = c.getColumnIndexOrThrow(MediaStore.Files.FileColumns.DISPLAY_NAME)
+                val dateCol = c.getColumnIndexOrThrow(MediaStore.Files.FileColumns.DATE_ADDED)
+                val bucketIdCol = c.getColumnIndexOrThrow(COL_BUCKET_ID)
+                val bucketNameCol = c.getColumnIndexOrThrow(COL_BUCKET_NAME)
+                while (c.moveToNext()) {
+                    val id = c.getLong(idCol)
+                    val mediaType = c.getInt(typeCol)
+                    val isVideo = mediaType == MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO
+                    val mime = c.getString(mimeCol) ?: if (isVideo) "video/mp4" else "image/jpeg"
+                    val base = if (isVideo) {
+                        MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                    } else {
+                        MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                    }
+                    val bucket = c.getString(bucketIdCol) ?: ""
+                    val bucketName =
+                        c.getString(bucketNameCol)?.takeIf { it.isNotBlank() } ?: bucket
+                    out.add(
+                        MediaEntry(
+                            id = id,
+                            uri = ContentUris.withAppendedId(base, id),
+                            name = c.getString(nameCol) ?: "media",
+                            mimeType = mime,
+                            isVideo = isVideo,
+                            bucketId = bucket,
+                            bucketName = bucketName,
+                            dateAdded = c.getLong(dateCol),
+                        ),
+                    )
+                }
+            }
+        }
+        out
+    }
+}
+
+private fun hasFullMediaAccess(context: Context): Boolean = when {
+    Build.VERSION.SDK_INT >= 33 -> ContextCompat.checkSelfPermission(
+        context,
+        Manifest.permission.READ_MEDIA_IMAGES,
+    ) == PackageManager.PERMISSION_GRANTED
+    else -> ContextCompat.checkSelfPermission(
+        context,
+        Manifest.permission.READ_EXTERNAL_STORAGE,
+    ) == PackageManager.PERMISSION_GRANTED
+}
+
+/** Android 14+: the user granted "select photos" instead of "allow all". */
+private fun hasPartialMediaAccess(context: Context): Boolean =
+    Build.VERSION.SDK_INT >= 34 && ContextCompat.checkSelfPermission(
+        context,
+        Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED,
+    ) == PackageManager.PERMISSION_GRANTED
+
+private fun mediaPermissions(): Array<String> = when {
+    Build.VERSION.SDK_INT >= 34 -> arrayOf(
+        Manifest.permission.READ_MEDIA_IMAGES,
+        Manifest.permission.READ_MEDIA_VIDEO,
+        Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED,
+    )
+    Build.VERSION.SDK_INT >= 33 -> arrayOf(
+        Manifest.permission.READ_MEDIA_IMAGES,
+        Manifest.permission.READ_MEDIA_VIDEO,
+    )
+    else -> arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun AttachSheet(
+    maxSelection: Int,
+    onDismiss: () -> Unit,
+    onPick: (List<Uri>) -> Unit,
+    onTakePhoto: () -> Unit,
+    onAddFile: () -> Unit,
+    onUseSystemPicker: (() -> Unit)? = null,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false)
+    val expanded = sheetState.currentValue == SheetValue.Expanded
+
+    var permissionTick by remember { mutableIntStateOf(0) }
+    var hasAccess by remember(permissionTick) {
+        mutableStateOf(hasFullMediaAccess(context) || hasPartialMediaAccess(context))
+    }
+    var partial by remember(permissionTick) { mutableStateOf(hasPartialMediaAccess(context)) }
+    val permissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions(),
+    ) {
+        // The result map is unreliable across OEMs (already-granted entries can
+        // arrive as false or missing), so re-read the live state instead.
+        hasAccess = hasFullMediaAccess(context) || hasPartialMediaAccess(context)
+        partial = hasPartialMediaAccess(context)
+        permissionTick++
+    }
+    val requestAccess = { permissionLauncher.launch(mediaPermissions()); Unit }
+
+    var buckets by remember { mutableStateOf<List<MediaBucket>>(emptyList()) }
+    var selectedBucket by remember { mutableStateOf<MediaBucket?>(null) }
+    var items by remember { mutableStateOf<List<MediaEntry>>(emptyList()) }
+    var loading by remember { mutableStateOf(false) }
+    var loadingMore by remember { mutableStateOf(false) }
+    var exhausted by remember { mutableStateOf(false) }
+    var selection by remember { mutableStateOf<List<MediaEntry>>(emptyList()) }
+
+    fun setSelected(entry: MediaEntry, selected: Boolean) {
+        selection = when {
+            selected -> if (selection.any { it.id == entry.id } || selection.size >= maxSelection) {
+                selection
+            } else {
+                selection + entry
+            }
+            else -> selection.filterNot { it.id == entry.id }
+        }
+    }
+
+    // Any change to access, album or a returned permission dialog reloads the
+    // first page; the grid itself keeps its own paging state.
+    LaunchedEffect(hasAccess, selectedBucket, permissionTick) {
+        if (!hasAccess) return@LaunchedEffect
+        loading = true
+        exhausted = false
+        items = emptyList()
+        if (buckets.isEmpty()) buckets = MediaGalleryRepository.buckets(context)
+        val first = MediaGalleryRepository.items(context, selectedBucket?.id, 0)
+        items = first
+        exhausted = first.size < PAGE_SIZE
+        loading = false
+    }
+
+    fun toggle(entry: MediaEntry) {
+        selection = when {
+            selection.any { it.id == entry.id } -> selection.filterNot { it.id == entry.id }
+            selection.size >= maxSelection -> selection
+            else -> selection + entry
+        }
+    }
+
+    fun expandToGallery() {
+        if (!hasAccess) {
+            requestAccess()
+            return
+        }
+        scope.launch { sheetState.expand() }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = MaterialTheme.colorScheme.surface,
+    ) {
+        if (expanded) {
+            GalleryPane(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .fillMaxHeight(0.94f),
+                buckets = buckets,
+                selectedBucket = selectedBucket,
+                onSelectBucket = { selectedBucket = it },
+                items = items,
+                loading = loading,
+                loadingMore = loadingMore,
+                exhausted = exhausted,
+                onLoadMore = {
+                    if (!loadingMore && !exhausted) {
+                        loadingMore = true
+                        scope.launch {
+                            val next =
+                                MediaGalleryRepository.items(context, selectedBucket?.id, items.size)
+                            items = items + next.filter { n -> items.none { it.id == n.id } }
+                            exhausted = next.size < PAGE_SIZE
+                            loadingMore = false
+                        }
+                    }
+                },
+                hasAccess = hasAccess,
+                partial = partial,
+                selection = selection,
+                maxSelection = maxSelection,
+                onToggle = { toggle(it) },
+                onSetSelected = { entry, selected -> setSelected(entry, selected) },
+                onRequestAccess = requestAccess,
+                onManagePartial = { permissionLauncher.launch(mediaPermissions()) },
+                onClose = onDismiss,
+                onSystemPicker = onUseSystemPicker,
+                onCollapse = { scope.launch { sheetState.partialExpand() } },
+                onPick = {
+                    if (selection.isNotEmpty()) onPick(selection.map { it.uri })
+                    onDismiss()
+                },
+                onCancelSelection = { selection = emptyList() },
+            )
+        } else {
+            CollapsedPane(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .fillMaxHeight(0.94f),
+                items = items,
+                hasAccess = hasAccess,
+                loading = loading,
+                onTakePhoto = onTakePhoto,
+                onAddFile = onAddFile,
+                onOpenAlbum = { expandToGallery() },
+                onTapEntry = { entry ->
+                    // Selecting a thumbnail is also a request to see the full
+                    // grid; mirror the drag-up gesture so the flow stays short.
+                    if (!hasAccess) {
+                        requestAccess()
+                    } else {
+                        toggle(entry)
+                        scope.launch { sheetState.expand() }
+                    }
+                },
+                onSwipeUp = { expandToGallery() },
+                onRequestAccess = requestAccess,
+            )
+        }
+    }
+}
+
+@Composable
+private fun CollapsedPane(
+    modifier: Modifier,
+    items: List<MediaEntry>,
+    hasAccess: Boolean,
+    loading: Boolean,
+    onTakePhoto: () -> Unit,
+    onAddFile: () -> Unit,
+    onOpenAlbum: () -> Unit,
+    onTapEntry: (MediaEntry) -> Unit,
+    onSwipeUp: () -> Unit,
+    onRequestAccess: () -> Unit,
+) {
+    // A short upward flick anywhere in the panel expands it, the same gesture
+    // Doubao's sheet answers to. The handler runs on the Initial pass and never
+    // consumes, so the sheet's own drag handle keeps working.
+    val swipeModifier = Modifier.pointerInput(Unit) {
+        awaitEachGesture {
+            var travelled = 0f
+            awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+            while (true) {
+                val event = awaitPointerEvent(PointerEventPass.Initial)
+                val change = event.changes.firstOrNull() ?: break
+                if (change.changedToUpIgnoreConsumed()) {
+                    if (travelled < -48.dp.toPx()) onSwipeUp()
+                    break
+                }
+                travelled += change.position.y - change.previousPosition.y
+            }
+        }
+    }
+
+    Column(modifier.then(swipeModifier)) {
+        Spacer(Modifier.height(4.dp))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            EntryBlock(
+                modifier = Modifier.weight(1f),
+                label = stringResource(R.string.media_block_camera),
+                icon = Icons.Default.CameraAlt,
+                onClick = onTakePhoto,
+            )
+            EntryBlock(
+                modifier = Modifier.weight(1f),
+                label = stringResource(R.string.media_block_album),
+                icon = Icons.Default.PhotoLibrary,
+                onClick = onOpenAlbum,
+            )
+            EntryBlock(
+                modifier = Modifier.weight(1f),
+                label = stringResource(R.string.media_block_file),
+                icon = Icons.Default.Description,
+                onClick = onAddFile,
+            )
+        }
+
+        Spacer(Modifier.height(14.dp))
+
+        when {
+            !hasAccess -> PermissionRow(onRequestAccess)
+            loading && items.isEmpty() -> Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(220.dp),
+                contentAlignment = Alignment.Center,
+            ) { CircularProgressIndicator() }
+
+            else -> LazyVerticalGrid(
+                columns = GridCells.Fixed(GRID_COLUMNS),
+                userScrollEnabled = false,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp)
+                    // A scrollable child inside a Column gets unbounded height;
+                    // square cells plus this ratio keep the strip at exactly
+                    // RECENT_ROWS rows without measuring infinity.
+                    .aspectRatio(GRID_COLUMNS.toFloat() / RECENT_ROWS),
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                items(items.take(RECENT_ROWS * GRID_COLUMNS), key = { it.id }) { entry ->
+                    MediaCell(entry = entry, selectedIndex = 0, onClick = { onTapEntry(entry) })
+                }
+            }
+        }
+
+        Spacer(Modifier.weight(1f))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = stringResource(R.string.media_gallery_swipe_hint),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f),
+            )
+            Icon(
+                Icons.Default.KeyboardArrowDown,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun EntryBlock(
+    modifier: Modifier = Modifier,
+    label: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    onClick: () -> Unit,
+) {
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(16.dp))
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .clickable(onClick = onClick)
+            .padding(vertical = 16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Icon(icon, contentDescription = null, modifier = Modifier.size(26.dp))
+        Spacer(Modifier.height(8.dp))
+        Text(label, style = MaterialTheme.typography.bodyMedium)
+    }
+}
+
+@Composable
+private fun PermissionRow(onRequestAccess: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 24.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = stringResource(R.string.media_gallery_permission_title),
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = stringResource(R.string.media_gallery_permission_body),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Spacer(Modifier.width(12.dp))
+        Button(onClick = onRequestAccess) {
+            Text(stringResource(R.string.media_gallery_grant))
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun GalleryPane(
+    modifier: Modifier,
+    buckets: List<MediaBucket>,
+    selectedBucket: MediaBucket?,
+    onSelectBucket: (MediaBucket?) -> Unit,
+    items: List<MediaEntry>,
+    loading: Boolean,
+    loadingMore: Boolean,
+    exhausted: Boolean,
+    onLoadMore: () -> Unit,
+    hasAccess: Boolean,
+    partial: Boolean,
+    selection: List<MediaEntry>,
+    maxSelection: Int,
+    onToggle: (MediaEntry) -> Unit,
+    onSetSelected: (MediaEntry, Boolean) -> Unit,
+    onRequestAccess: () -> Unit,
+    onManagePartial: () -> Unit,
+    onClose: () -> Unit,
+    onSystemPicker: (() -> Unit)?,
+    onCollapse: () -> Unit,
+    onPick: () -> Unit,
+    onCancelSelection: () -> Unit,
+) {
+    val context = LocalContext.current
+    val gridState = rememberLazyGridState()
+    var showAlbumMenu by remember { mutableStateOf(false) }
+    var showOverflow by remember { mutableStateOf(false) }
+
+    // Drag-to-select reads these through updated-state holders so the gesture
+    // coroutine always sees the current list/selection instead of the values
+    // captured when the pointer handler was installed.
+    val latestItems = androidx.compose.runtime.rememberUpdatedState(items)
+    val latestToggle = androidx.compose.runtime.rememberUpdatedState(onSetSelected)
+    val latestSelection = androidx.compose.runtime.rememberUpdatedState(selection)
+    var sweepMode by remember { mutableStateOf(true) }
+    val swept = remember { mutableSetOf<Long>() }
+
+    LaunchedEffect(hasAccess, selectedBucket, items.size, exhausted, loading) {
+        if (!hasAccess || loading || loadingMore || exhausted) return@LaunchedEffect
+        snapshotFlow { gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0 }
+            .collect { last ->
+                if (last >= items.size - 12) onLoadMore()
+            }
+    }
+
+    Column(modifier) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            IconButton(onClick = onClose) {
+                Icon(
+                    Icons.Default.Close,
+                    contentDescription = stringResource(R.string.media_gallery_close),
+                )
+            }
+            Box(modifier = Modifier.weight(1f)) {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { showAlbumMenu = true }
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = selectedBucket?.name
+                            ?: stringResource(R.string.media_gallery_all_photos),
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Icon(
+                        Icons.Default.KeyboardArrowDown,
+                        contentDescription = null,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+                DropdownMenu(
+                    expanded = showAlbumMenu,
+                    onDismissRequest = { showAlbumMenu = false },
+                ) {
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.media_gallery_all_photos)) },
+                        onClick = {
+                            onSelectBucket(null)
+                            showAlbumMenu = false
+                        },
+                    )
+                    buckets.forEach { bucket ->
+                        DropdownMenuItem(
+                            text = { Text("${bucket.name}  ${bucket.count}") },
+                            onClick = {
+                                onSelectBucket(bucket)
+                                showAlbumMenu = false
+                            },
+                        )
+                    }
+                }
+            }
+            Box {
+                IconButton(onClick = { showOverflow = true }) {
+                    Icon(
+                        Icons.Default.MoreVert,
+                        contentDescription = stringResource(R.string.media_gallery_more),
+                    )
+                }
+                DropdownMenu(
+                    expanded = showOverflow,
+                    onDismissRequest = { showOverflow = false },
+                ) {
+                    if (onSystemPicker != null) {
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.media_gallery_system_picker)) },
+                            onClick = {
+                                showOverflow = false
+                                onSystemPicker()
+                            },
+                        )
+                    }
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.media_gallery_settings)) },
+                        onClick = {
+                            showOverflow = false
+                            runCatching {
+                                context.startActivity(
+                                    Intent(
+                                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                        Uri.parse("package:${context.packageName}"),
+                                    ),
+                                )
+                            }
+                        },
+                    )
+                }
+            }
+        }
+
+        if (partial) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = stringResource(R.string.media_gallery_partial_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(onClick = onManagePartial) {
+                    Text(stringResource(R.string.media_gallery_manage_access))
+                }
+            }
+        }
+
+        when {
+            !hasAccess -> PermissionPanel(
+                modifier = Modifier.weight(1f),
+                onGrant = onRequestAccess,
+                onOpenSettings = {
+                    runCatching {
+                        context.startActivity(
+                            Intent(
+                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.parse("package:${context.packageName}"),
+                            ),
+                        )
+                    }
+                },
+            )
+
+            loading && items.isEmpty() -> Box(
+                modifier = Modifier.weight(1f),
+                contentAlignment = Alignment.Center,
+            ) { CircularProgressIndicator() }
+
+            items.isEmpty() -> Box(
+                modifier = Modifier.weight(1f),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    stringResource(R.string.media_gallery_empty),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            else -> LazyVerticalGrid(
+                columns = GridCells.Fixed(GRID_COLUMNS),
+                state = gridState,
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .padding(horizontal = 2.dp)
+                    .pointerInput(selection.isNotEmpty()) {
+                        // Once something is selected, a drag sweeps across the
+                        // grid instead of scrolling: the first cell decides the
+                        // mode (select vs deselect) and every cell the finger
+                        // crosses follows it. With nothing selected the grid
+                        // scrolls normally, so a browse gesture never turns
+                        // into an accidental multi-select.
+                        if (selection.isEmpty()) return@pointerInput
+                        awaitEachGesture {
+                            val down = awaitFirstDown(
+                                requireUnconsumed = false,
+                                pass = PointerEventPass.Initial,
+                            )
+                            val start = down.position
+                            var dragging = false
+                            var lastIndex = -1
+                            swept.clear()
+                            val anchor = latestItems.value.getOrNull(
+                                gridIndexAt(gridState, start),
+                            )
+                            if (anchor != null) {
+                                sweepMode = latestSelection.value.none { it.id == anchor.id }
+                                latestToggle.value(anchor, sweepMode)
+                                lastIndex = gridIndexAt(gridState, start)
+                            }
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Initial)
+                                val change = event.changes.firstOrNull() ?: break
+                                if (change.changedToUpIgnoreConsumed()) break
+                                val moved = (change.position - start).getDistance()
+                                if (!dragging && moved > viewConfiguration.touchSlop) {
+                                    dragging = true
+                                }
+                                if (dragging) {
+                                    change.consume()
+                                    val idx = gridIndexAt(gridState, change.position)
+                                    if (idx >= 0 && idx != lastIndex) {
+                                        lastIndex = idx
+                                        latestItems.value.getOrNull(idx)?.let { entry ->
+                                            if (swept.add(entry.id)) {
+                                                latestToggle.value(entry, sweepMode)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                items(items, key = { it.id }) { entry ->
+                    val index = selection.indexOfFirst { it.id == entry.id }
+                    MediaCell(
+                        entry = entry,
+                        selectedIndex = if (index >= 0) index + 1 else 0,
+                        onClick = { onToggle(entry) },
+                    )
+                }
+                if (loadingMore) {
+                    item(span = { GridItemSpan(GRID_COLUMNS) }) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(56.dp),
+                            contentAlignment = Alignment.Center,
+                        ) { CircularProgressIndicator(modifier = Modifier.size(20.dp)) }
+                    }
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = stringResource(
+                    R.string.media_gallery_counter,
+                    selection.size,
+                    maxSelection,
+                ),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f),
+            )
+            if (selection.isNotEmpty()) {
+                TextButton(onClick = onCancelSelection) {
+                    Text(stringResource(R.string.media_gallery_clear))
+                }
+            }
+            TextButton(onClick = onCollapse) {
+                Text(stringResource(R.string.media_gallery_collapse))
+            }
+            Spacer(Modifier.width(6.dp))
+            Button(onClick = onPick, enabled = selection.isNotEmpty()) {
+                Text(stringResource(R.string.media_gallery_confirm))
+            }
+        }
+    }
+}
+
+private fun gridIndexAt(state: androidx.compose.foundation.lazy.grid.LazyGridState, position: androidx.compose.ui.geometry.Offset): Int {
+    state.layoutInfo.visibleItemsInfo.forEach { info ->
+        val withinX = position.x >= info.offset.x && position.x <= info.offset.x + info.size.width
+        val withinY = position.y >= info.offset.y && position.y <= info.offset.y + info.size.height
+        if (withinX && withinY) return info.index
+    }
+    return -1
+}
+
+@Composable
+private fun PermissionPanel(
+    modifier: Modifier = Modifier,
+    onGrant: () -> Unit,
+    onOpenSettings: () -> Unit,
+) {
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 32.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Text(
+            text = stringResource(R.string.media_gallery_permission_title),
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.SemiBold,
+            textAlign = TextAlign.Center,
+        )
+        Spacer(Modifier.height(8.dp))
+        Text(
+            text = stringResource(R.string.media_gallery_permission_body),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
+        )
+        Spacer(Modifier.height(20.dp))
+        Button(onClick = onGrant) { Text(stringResource(R.string.media_gallery_grant)) }
+        Spacer(Modifier.height(4.dp))
+        TextButton(onClick = onOpenSettings) {
+            Text(stringResource(R.string.media_gallery_settings))
+        }
+    }
+}
+
+@Composable
+private fun MediaCell(
+    entry: MediaEntry,
+    selectedIndex: Int,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .aspectRatio(1f)
+            .clip(RoundedCornerShape(2.dp))
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .clickable(onClick = onClick),
+    ) {
+        if (entry.isVideo) {
+            VideoThumb(entry)
+        } else {
+            AsyncImage(
+                model = ImageRequest.Builder(LocalContext.current)
+                    .data(entry.uri)
+                    .crossfade(false)
+                    .build(),
+                contentDescription = entry.name,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+
+        if (entry.isVideo) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(4.dp),
+            ) {
+                Icon(
+                    Icons.Default.Videocam,
+                    contentDescription = null,
+                    tint = Color.White,
+                    modifier = Modifier.size(14.dp),
+                )
+            }
+        }
+
+        if (selectedIndex > 0) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0x33000000))
+                    .border(
+                        width = 2.dp,
+                        color = MaterialTheme.colorScheme.primary,
+                        shape = RoundedCornerShape(2.dp),
+                    ),
+            )
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(4.dp)
+                    .size(20.dp)
+                    .background(MaterialTheme.colorScheme.primary, CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = selectedIndex.toString(),
+                    color = MaterialTheme.colorScheme.onPrimary,
+                    style = MaterialTheme.typography.labelSmall,
+                )
+            }
+        } else {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(4.dp)
+                    .size(18.dp)
+                    .border(1.5.dp, Color.White.copy(alpha = 0.9f), CircleShape),
+            )
+        }
+    }
+}
+
+/** Video poster frame; Coil needs the separate video decoder, so ask the provider. */
+@Composable
+private fun VideoThumb(entry: MediaEntry) {
+    val context = LocalContext.current
+    val bitmap by produceState<Bitmap?>(initialValue = null, key1 = entry.uri) {
+        value = withContext(Dispatchers.IO) {
+            runCatching {
+                if (Build.VERSION.SDK_INT >= 29) {
+                    context.contentResolver.loadThumbnail(entry.uri, Size(256, 256), null)
+                } else {
+                    MediaStore.Video.Thumbnails.getThumbnail(
+                        context.contentResolver,
+                        entry.id,
+                        MediaStore.Video.Thumbnails.MINI_KIND,
+                        null,
+                    )
+                }
+            }.getOrNull()
+        }
+    }
+    val frame = bitmap
+    if (frame != null) {
+        Image(
+            bitmap = frame.asImageBitmap(),
+            contentDescription = entry.name,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.fillMaxSize(),
+        )
+    } else {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Icon(
+                Icons.Default.Videocam,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}

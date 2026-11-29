@@ -3,7 +3,7 @@ name: vd-build
 on:
   workflow_dispatch:
   push:
-    branches: [ feature/virtual-display, feature/system-rules ]
+    branches: [ feature/virtual-display, feature/system-rules, feature/media-gallery ]
 
 env:
   ANDROID_HOME: ${{ github.workspace }}/.android-sdk

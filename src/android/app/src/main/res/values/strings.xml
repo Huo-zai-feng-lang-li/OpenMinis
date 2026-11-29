@@ -2779,4 +2779,27 @@
     <string name="vd_btn_launch">Launch</string>
     <string name="vd_launch_ok">Launched %1$s</string>
     <string name="vd_launch_no_display">Create a display first</string>
+
+    <!-- [T-android-media-gallery] In-app album picker (MediaStore), the shape
+         the system picker cannot offer: album tabs, counts and a live counter. -->
+    <string name="media_gallery_close">Close</string>
+    <string name="media_gallery_more">More</string>
+    <string name="media_gallery_all_photos">All Photos</string>
+    <string name="media_gallery_system_picker">Use system picker</string>
+    <string name="media_gallery_settings">App settings</string>
+    <string name="media_gallery_partial_hint">Only the photos you selected are visible.</string>
+    <string name="media_gallery_manage_access">Manage</string>
+    <string name="media_gallery_permission_title">Allow photo access</string>
+    <string name="media_gallery_permission_body">Minis needs it to show your albums and recent shots here. Prefer per-item grants? Use the system picker from the menu instead.</string>
+    <string name="media_gallery_grant">Allow access</string>
+    <string name="media_gallery_empty">No photos here yet</string>
+    <string name="media_gallery_counter">Selected %1$d / %2$d</string>
+    <string name="media_gallery_cancel">Cancel</string>
+    <string name="media_block_camera">Camera</string>
+    <string name="media_block_album">Album</string>
+    <string name="media_block_file">Files</string>
+    <string name="media_gallery_swipe_hint">Swipe up for all photos</string>
+    <string name="media_gallery_clear">Clear</string>
+    <string name="media_gallery_collapse">Minimize</string>
+    <string name="media_gallery_confirm">Attach</string>
 </resources>

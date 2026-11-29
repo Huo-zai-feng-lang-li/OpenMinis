@@ -2577,4 +2577,26 @@
     <string name="vd_btn_launch">打开</string>
     <string name="vd_launch_ok">已启动 %1$s</string>
     <string name="vd_launch_no_display">请先创建屏幕</string>
+
+    <!-- [T-android-media-gallery] 应用内相册选择器（MediaStore）-->
+    <string name="media_gallery_close">关闭</string>
+    <string name="media_gallery_more">更多</string>
+    <string name="media_gallery_all_photos">所有照片</string>
+    <string name="media_gallery_system_picker">使用系统选择器</string>
+    <string name="media_gallery_settings">应用设置</string>
+    <string name="media_gallery_partial_hint">当前只显示你已授权的照片。</string>
+    <string name="media_gallery_manage_access">管理</string>
+    <string name="media_gallery_permission_title">允许访问照片</string>
+    <string name="media_gallery_permission_body">Minis 需要相册权限，才能在这里按相册浏览和选择照片。如果更习惯逐张授权，可从右上角菜单改用系统选择器。</string>
+    <string name="media_gallery_grant">允许访问</string>
+    <string name="media_gallery_empty">这里还没有照片</string>
+    <string name="media_gallery_counter">已选 %1$d / %2$d</string>
+    <string name="media_gallery_cancel">取消</string>
+    <string name="media_block_camera">相机</string>
+    <string name="media_block_album">相册</string>
+    <string name="media_block_file">文件</string>
+    <string name="media_gallery_swipe_hint">上滑查看全部照片</string>
+    <string name="media_gallery_clear">清空</string>
+    <string name="media_gallery_collapse">收起</string>
+    <string name="media_gallery_confirm">添加</string>
 </resources>

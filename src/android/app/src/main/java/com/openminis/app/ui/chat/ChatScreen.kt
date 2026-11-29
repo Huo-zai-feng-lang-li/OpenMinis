@@ -1036,7 +1036,9 @@ fun ChatScreen(
     // (opened by tapping the navbar thinking badge) is presented. Mirrors iOS
     // AIChatView.showThinkingLevelSheet.
     var showThinkingLevelSheet by remember { mutableStateOf(false) }
-    var showAttachMenu by remember { mutableStateOf(false) }
+    // [T-android-media-gallery] In-app album grid (MediaStore) replacing the
+    // system photo picker as the default "Choose Photos & Videos" route.
+    var showMediaGallery by remember { mutableStateOf(false) }
     var showChatMenu by remember { mutableStateOf(false) }
     // [T-speed-tier] The "Speed ›" submenu, opened from the chat menu.
     var showSpeedMenu by remember { mutableStateOf(false) }
@@ -1086,18 +1088,11 @@ fun ChatScreen(
         }
     }
 
-    // "Choose Photos & Videos" — uses the Photo Picker on Android 13+ via the
-    // PickMultipleVisualMedia contract; AndroidX falls back to
-    // ACTION_OPEN_DOCUMENT on older versions. Mirrors iOS PHPicker
-    // (.imagesAndVideos, selectionLimit=50). T129: switched from single to
-    // multi-select with a 50-item cap — picks above 50 are truncated and we
-    // toast the user so they aren't silently dropped.
-    val mediaPickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickMultipleVisualMedia(
-            maxItems = ATTACHMENT_PICK_LIMIT,
-        ),
-    ) { uris: List<Uri> ->
-        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+    // [T-android-media-gallery] Single attachment path shared by the in-app
+    // album grid and the system picker. Both hand back plain content Uris, so
+    // everything below (mime sniffing, display name, IMAGE vs DOCUMENT) has to
+    // stay in one place — otherwise the two entry points drift.
+    val attachPickedUris: (List<Uri>) -> Unit = { uris ->
         val limited = uris.take(ATTACHMENT_PICK_LIMIT)
         for (uri in limited) {
             val mimeType = context.contentResolver.getType(uri) ?: "image/jpeg"
@@ -1123,6 +1118,20 @@ fun ChatScreen(
                 android.widget.Toast.LENGTH_SHORT,
             ).show()
         }
+    }
+
+    // "Choose Photos & Videos" — the in-app MediaStore grid is the primary
+    // route (albums + counts, like every messenger); the system Photo Picker
+    // stays one tap away from the sheet's overflow so a user who prefers
+    // per-item grants is not locked out. AndroidX still owns the fallback on
+    // pre-API-33 devices when the system route is chosen.
+    val mediaPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickMultipleVisualMedia(
+            maxItems = ATTACHMENT_PICK_LIMIT,
+        ),
+    ) { uris: List<Uri> ->
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        attachPickedUris(uris)
     }
 
     // "Take Photo" — Bug 1 in the MIUI feedback report had this silently
@@ -1257,6 +1266,43 @@ fun ChatScreen(
                 android.widget.Toast.LENGTH_SHORT,
             ).show()
         }
+    }
+
+    // [T-android-media-gallery] The attach sheet opens straight from the "+"
+    // button: three entry cards over recent media, expanding into the full
+    // album grid. Both routes share `attachPickedUris` and the 50-item cap.
+    if (showMediaGallery) {
+        AttachSheet(
+            maxSelection = ATTACHMENT_PICK_LIMIT,
+            onDismiss = { showMediaGallery = false },
+            onPick = { uris -> attachPickedUris(uris) },
+            onTakePhoto = {
+                showMediaGallery = false
+                val granted = ContextCompat.checkSelfPermission(
+                    context,
+                    android.Manifest.permission.CAMERA,
+                ) == PackageManager.PERMISSION_GRANTED
+                if (granted) {
+                    launchCamera()
+                } else {
+                    cameraPermissionLauncher.launch(android.Manifest.permission.CAMERA)
+                }
+            },
+            onAddFile = {
+                showMediaGallery = false
+                filePickerLauncher.safeLaunchPicker(arrayOf("*/*"), context, "ChatScreen")
+            },
+            onUseSystemPicker = {
+                showMediaGallery = false
+                mediaPickerLauncher.safeLaunchPicker(
+                    androidx.activity.result.PickVisualMediaRequest(
+                        ActivityResultContracts.PickVisualMedia.ImageAndVideo,
+                    ),
+                    context,
+                    "ChatScreen",
+                )
+            },
+        )
     }
 
     // Android system permission launcher for agent tools (e.g. location).
@@ -7374,7 +7420,7 @@ fun ChatScreen(
                         // Left: + button (iOS: 34×34 circle, secondary bg)
                         Box {
                             InputCircleButton(
-                                onClick = { showAttachMenu = true },
+                                onClick = { showMediaGallery = true },
                             ) {
                                 Icon(
                                     Icons.Default.Add,
@@ -7383,54 +7429,7 @@ fun ChatScreen(
                                     modifier = Modifier.size(20.dp),
                                 )
                             }
-                            MinisMenu(
-                                expanded = showAttachMenu,
-                                onDismissRequest = { showAttachMenu = false },
-                            ) {
-                                // iOS parity: Take Photo / Choose Photos & Videos / Add File
-                                DropdownMenuItem(
-                                    text = { Text(stringResource(R.string.chat_attach_take_photo)) },
-                                    leadingIcon = { Icon(Icons.Default.CameraAlt, contentDescription = null) },
-                                    onClick = {
-                                        showAttachMenu = false
-                                        val granted = ContextCompat.checkSelfPermission(
-                                            context,
-                                            android.Manifest.permission.CAMERA,
-                                        ) == PackageManager.PERMISSION_GRANTED
-                                        if (granted) {
-                                            launchCamera()
-                                        } else {
-                                            cameraPermissionLauncher.launch(android.Manifest.permission.CAMERA)
-                                        }
-                                    },
-                                )
-                                DropdownMenuItem(
-                                    text = { Text(stringResource(R.string.chat_attach_choose_photos_videos)) },
-                                    leadingIcon = { Icon(Icons.Default.PhotoLibrary, contentDescription = null) },
-                                    onClick = {
-                                        showAttachMenu = false
-                                        mediaPickerLauncher.safeLaunchPicker(
-                                            androidx.activity.result.PickVisualMediaRequest(
-                                                ActivityResultContracts.PickVisualMedia.ImageAndVideo,
-                                            ),
-                                            context,
-                                            "ChatScreen",
-                                        )
-                                    },
-                                )
-                                DropdownMenuItem(
-                                    text = { Text(stringResource(R.string.chat_attach_add_file)) },
-                                    leadingIcon = { Icon(Icons.Default.Description, contentDescription = null) },
-                                    onClick = {
-                                        showAttachMenu = false
-                                        // OpenMultipleDocuments takes a mime-
-                                        // type array; "*/*" stays the wildcard.
-                                        filePickerLauncher.safeLaunchPicker(arrayOf("*/*"), context, "ChatScreen")
-                                    },
-                                )
-                            }
                         }
-
                         Spacer(modifier = Modifier.width(8.dp))
 
                         // Left: "/" slash command button (iOS: italic /, bold)
