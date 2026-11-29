@@ -406,12 +406,20 @@ fun AttachSheet(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false)
     // [T-android-attach-collapsed-first] The sheet always opens at the compact
     // height (three cards + recent strip); only an explicit swipe-up or the
     // Album card promotes it to the full grid. SheetValue alone cannot drive
     // this: with a compact content height the sheet *is* Expanded at rest.
     var pane by remember { mutableStateOf(AttachPane.Blocks) }
+    val sheetState = rememberModalBottomSheetState(
+        skipPartiallyExpanded = false,
+        // Dragging back down to the compact anchor means "back to the cards";
+        // otherwise a grid taller than the anchor would stay clipped.
+        confirmValueChange = { target ->
+            if (target == SheetValue.PartiallyExpanded) pane = AttachPane.Blocks
+            true
+        },
+    )
 
     var permissionTick by remember { mutableIntStateOf(0) }
     var hasAccess by remember(permissionTick) {
@@ -517,7 +525,7 @@ fun AttachSheet(
             AttachPane.Albums -> AlbumListPane(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .fillMaxHeight(0.94f),
+                    .fillMaxHeight(1f),
                 buckets = buckets,
                 allCover = items.firstOrNull()?.uri,
                 selectedBucket = selectedBucket,
@@ -541,7 +549,7 @@ fun AttachSheet(
             AttachPane.Grid -> GalleryPane(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .fillMaxHeight(0.94f),
+                    .fillMaxHeight(1f),
                 items = items,
                 loading = loading,
                 loadingMore = loadingMore,
@@ -600,15 +608,28 @@ private fun CollapsedPane(
     val swipeModifier = Modifier.pointerInput(Unit) {
         awaitEachGesture {
             var travelled = 0f
+            var promoted = false
             awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
             while (true) {
                 val event = awaitPointerEvent(PointerEventPass.Initial)
                 val change = event.changes.firstOrNull() ?: break
                 if (change.changedToUpIgnoreConsumed()) {
-                    if (travelled < -48.dp.toPx()) onSwipeUp()
+                    // A slow drag that never crossed the threshold on a move
+                    // still counts if it ends far enough up.
+                    if (!promoted && travelled < -48.dp.toPx()) onSwipeUp()
                     break
                 }
                 travelled += change.position.y - change.previousPosition.y
+                if (!promoted && travelled < -48.dp.toPx()) {
+                    // Claim the gesture on the Initial pass: the sheet's own
+                    // draggable never starts, so its partial-anchor settle can
+                    // not cancel the expand() that takes us full screen.
+                    change.consume()
+                    promoted = true
+                    onSwipeUp()
+                } else if (promoted) {
+                    change.consume()
+                }
             }
         }
     }
