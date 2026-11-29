@@ -957,10 +957,14 @@ private fun GalleryPane(
                                 if (!dragging) {
                                     val slop = viewConfiguration.touchSlop
                                     if (latestSelection.value.isEmpty()) {
-                                        val horizontal =
+                                        // Anything up to ~59° from vertical counts
+                                        // as a sweep, so a diagonal drag selects
+                                        // instead of scrolling; only a clearly
+                                        // vertical drag is handed to the grid.
+                                        val sweepWorthy =
                                             kotlin.math.abs(dx) > slop &&
-                                                kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.2f
-                                        if (horizontal) {
+                                                kotlin.math.abs(dx) > kotlin.math.abs(dy) * 0.6f
+                                        if (sweepWorthy) {
                                             dragging = true
                                         } else if (kotlin.math.abs(dy) > slop) {
                                             // Vertical → let the grid scroll.
