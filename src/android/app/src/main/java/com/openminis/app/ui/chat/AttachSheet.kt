@@ -747,6 +747,11 @@ private fun GalleryPane(
     val latestItems = androidx.compose.runtime.rememberUpdatedState(items)
     val latestToggle = androidx.compose.runtime.rememberUpdatedState(onSetSelected)
     val latestSelection = androidx.compose.runtime.rememberUpdatedState(selection)
+    // id → 1-based badge number; rebuilt only when the selection changes, so a
+    // 240-cell grid does not run indexOfFirst on every cell recomposition.
+    val selectedIndexById = remember(selection) {
+        selection.mapIndexed { index, entry -> entry.id to index + 1 }.toMap()
+    }
     var sweepMode by remember { mutableStateOf(true) }
     val swept = remember { mutableSetOf<Long>() }
 
@@ -951,7 +956,10 @@ private fun GalleryPane(
                             while (true) {
                                 val event = awaitPointerEvent(PointerEventPass.Initial)
                                 val change = event.changes.firstOrNull() ?: break
-                                if (change.changedToUpIgnoreConsumed()) break
+                                if (change.changedToUpIgnoreConsumed()) {
+                                    if (dragging) change.consume()
+                                    break
+                                }
                                 val dx = change.position.x - start.x
                                 val dy = change.position.y - start.y
                                 if (!dragging) {
@@ -999,10 +1007,9 @@ private fun GalleryPane(
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 items(items, key = { it.id }) { entry ->
-                    val index = selection.indexOfFirst { it.id == entry.id }
                     MediaCell(
                         entry = entry,
-                        selectedIndex = if (index >= 0) index + 1 else 0,
+                        selectedIndex = selectedIndexById[entry.id] ?: 0,
                         onClick = { onToggle(entry) },
                     )
                 }
@@ -1041,14 +1048,27 @@ private fun GalleryPane(
             )
             if (selection.isNotEmpty()) {
                 TextButton(onClick = onCancelSelection) {
-                    Text(stringResource(R.string.media_gallery_clear))
+                    Text(
+                        stringResource(R.string.media_gallery_clear),
+                        color = SelectAccent,
+                    )
                 }
             }
             TextButton(onClick = onCollapse) {
-                Text(stringResource(R.string.media_gallery_collapse))
+                Text(
+                    stringResource(R.string.media_gallery_collapse),
+                    color = SelectAccent,
+                )
             }
             Spacer(Modifier.width(6.dp))
-            Button(onClick = onPick, enabled = selection.isNotEmpty()) {
+            Button(
+                onClick = onPick,
+                enabled = selection.isNotEmpty(),
+                colors = androidx.compose.material3.ButtonDefaults.buttonColors(
+                    containerColor = SelectAccent,
+                    contentColor = Color(0xFF2A1A00),
+                ),
+            ) {
                 Text(stringResource(R.string.media_gallery_confirm))
             }
         }
@@ -1185,6 +1205,7 @@ private fun MediaCell(
             AsyncImage(
                 model = ImageRequest.Builder(LocalContext.current)
                     .data(entry.uri)
+                    .size(320)
                     .crossfade(false)
                     .build(),
                 contentDescription = entry.name,
