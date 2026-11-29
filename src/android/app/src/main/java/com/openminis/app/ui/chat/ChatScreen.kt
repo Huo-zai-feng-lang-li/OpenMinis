@@ -7875,18 +7875,10 @@ fun ChatScreen(
                         // RECOVERABLE states, explained inside the panel with a
                         // link to the relevant settings rather than by silently
                         // removing the control.
-                        if (com.openminis.app.speech.SpeechRecognitionManager.hasMicrophoneHardware) {
-                            MicButton(
-                                isRecording = !com.openminis.app.ui.chat.voice.VoiceModePrefs.isVoiceActive &&
-                                    (sttState == com.openminis.app.speech.RecognitionState.RECORDING ||
-                                        sttState == com.openminis.app.speech.RecognitionState.STARTING),
-                                localeBadge = null,
-                                onClick = { triggerVoiceInput() },
-                                onLongClick = { showLangSheet = true },
-                                isVoiceActive = com.openminis.app.ui.chat.voice.VoiceModePrefs.isVoiceActive,
-                            )
-                        }
-
+                        // [T-android-remove-voice-input] Voice input removed by
+                        // request: no mic button in the composer. The voice panel
+                        // and speech stack stay compiled for the app-icon
+                        // `minis://action/voice_chat` entry but the button is gone.
                         Spacer(modifier = Modifier.width(8.dp))
 
                         // Right: 3-state Send / Enqueue / Stop button (mirrors iOS sendButton).

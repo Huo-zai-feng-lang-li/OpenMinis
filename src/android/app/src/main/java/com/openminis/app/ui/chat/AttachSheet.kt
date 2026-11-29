@@ -2,12 +2,15 @@ package com.openminis.app.ui.chat
 
 import android.Manifest
 import android.content.ContentUris
+import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.database.Cursor
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.provider.MediaStore
 import android.provider.Settings
 import android.util.Size
@@ -52,6 +55,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -89,6 +93,7 @@ import androidx.core.content.ContextCompat
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.openminis.app.R
+import com.openminis.app.logging.AppLogger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -195,27 +200,21 @@ private object MediaGalleryRepository {
         } else {
             "$mediaTypeSelection AND $COL_BUCKET_ID = ?"
         }
-        val selectionArgs = if (bucketId == null) null else arrayOf(bucketId)
-        // ContentResolver has no LIMIT parameter; the media provider accepts it
-        // appended to the sort order (same trick every gallery app uses).
-        val sort = "${MediaStore.Files.FileColumns.DATE_ADDED} DESC LIMIT $limit OFFSET $offset"
+        val selectionArgs = if (bucketId == null) emptyArray<String>() else arrayOf(bucketId)
+        val sort = "${MediaStore.Files.FileColumns.DATE_ADDED} DESC"
         val out = ArrayList<MediaEntry>(limit)
-        runCatching {
-            context.contentResolver.query(
-                filesUri(),
-                projection,
-                selection,
-                selectionArgs,
-                sort,
-            )?.use { c ->
-                val idCol = c.getColumnIndexOrThrow(MediaStore.Files.FileColumns._ID)
-                val typeCol = c.getColumnIndexOrThrow(MediaStore.Files.FileColumns.MEDIA_TYPE)
-                val mimeCol = c.getColumnIndexOrThrow(MediaStore.Files.FileColumns.MIME_TYPE)
-                val nameCol = c.getColumnIndexOrThrow(MediaStore.Files.FileColumns.DISPLAY_NAME)
-                val dateCol = c.getColumnIndexOrThrow(MediaStore.Files.FileColumns.DATE_ADDED)
-                val bucketIdCol = c.getColumnIndexOrThrow(COL_BUCKET_ID)
-                val bucketNameCol = c.getColumnIndexOrThrow(COL_BUCKET_NAME)
-                while (c.moveToNext()) {
+
+        fun consume(cursor: Cursor?) {
+            cursor ?: return
+            val idCol = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns._ID)
+            val typeCol = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns.MEDIA_TYPE)
+            val mimeCol = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns.MIME_TYPE)
+            val nameCol = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns.DISPLAY_NAME)
+            val dateCol = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns.DATE_ADDED)
+            val bucketIdCol = cursor.getColumnIndexOrThrow(COL_BUCKET_ID)
+            val bucketNameCol = cursor.getColumnIndexOrThrow(COL_BUCKET_NAME)
+            cursor.use { c ->
+                while (c.moveToNext() && out.size < limit) {
                     val id = c.getLong(idCol)
                     val mediaType = c.getInt(typeCol)
                     val isVideo = mediaType == MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO
@@ -243,7 +242,90 @@ private object MediaGalleryRepository {
                 }
             }
         }
+
+        // LIMIT must ride in the query-args bundle, NOT appended to the sort
+        // order: Android 16's MediaProvider rejects that with
+        // "IllegalArgumentException: Invalid token LIMIT" (verified on device,
+        // 2026-11-29) and the old code swallowed the throw as an empty list.
+        val args = Bundle().apply {
+            putString(ContentResolver.QUERY_ARG_SQL_SELECTION, selection)
+            if (selectionArgs.isNotEmpty()) {
+                putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, selectionArgs)
+            }
+            putString(ContentResolver.QUERY_ARG_SQL_SORT_ORDER, sort)
+            putInt(ContentResolver.QUERY_ARG_LIMIT, limit)
+            putInt(ContentResolver.QUERY_ARG_OFFSET, offset)
+        }
+        try {
+            consume(context.contentResolver.query(filesUri(), projection, args, null))
+        } catch (t: Throwable) {
+            AppLogger.warning("MediaGallery", "query args rejected: ${t.message}")
+            // Fallback for providers that ignore QUERY_ARG_LIMIT: plain query,
+            // then slice the window locally.
+            try {
+                val all = ArrayList<MediaEntry>()
+                consumeInto(
+                    context,
+                    projection,
+                    selection,
+                    if (selectionArgs.isEmpty()) null else selectionArgs,
+                    sort,
+                    all,
+                )
+                out.clear()
+                out.addAll(all.drop(offset).take(limit))
+            } catch (t2: Throwable) {
+                AppLogger.warning("MediaGallery", "plain query failed: ${t2.message}")
+            }
+        }
         out
+    }
+
+    /** Reads every matching row; only used by the fallback path above. */
+    private fun consumeInto(
+        context: Context,
+        projection: Array<String>,
+        selection: String,
+        selectionArgs: Array<String>?,
+        sort: String,
+        into: MutableList<MediaEntry>,
+    ) {
+        context.contentResolver.query(filesUri(), projection, selection, selectionArgs, sort)
+            ?.use { c ->
+                val idCol = c.getColumnIndexOrThrow(MediaStore.Files.FileColumns._ID)
+                val typeCol = c.getColumnIndexOrThrow(MediaStore.Files.FileColumns.MEDIA_TYPE)
+                val mimeCol = c.getColumnIndexOrThrow(MediaStore.Files.FileColumns.MIME_TYPE)
+                val nameCol = c.getColumnIndexOrThrow(MediaStore.Files.FileColumns.DISPLAY_NAME)
+                val dateCol = c.getColumnIndexOrThrow(MediaStore.Files.FileColumns.DATE_ADDED)
+                val bucketIdCol = c.getColumnIndexOrThrow(COL_BUCKET_ID)
+                val bucketNameCol = c.getColumnIndexOrThrow(COL_BUCKET_NAME)
+                while (c.moveToNext()) {
+                    val id = c.getLong(idCol)
+                    val mediaType = c.getInt(typeCol)
+                    val isVideo = mediaType == MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO
+                    val mime = c.getString(mimeCol) ?: if (isVideo) "video/mp4" else "image/jpeg"
+                    val base = if (isVideo) {
+                        MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                    } else {
+                        MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                    }
+                    val bucket = c.getString(bucketIdCol) ?: ""
+                    val bucketName =
+                        c.getString(bucketNameCol)?.takeIf { it.isNotBlank() } ?: bucket
+                    into.add(
+                        MediaEntry(
+                            id = id,
+                            uri = ContentUris.withAppendedId(base, id),
+                            name = c.getString(nameCol) ?: "media",
+                            mimeType = mime,
+                            isVideo = isVideo,
+                            bucketId = bucket,
+                            bucketName = bucketName,
+                            dateAdded = c.getLong(dateCol),
+                        ),
+                    )
+                }
+            }
     }
 }
 
@@ -297,14 +379,16 @@ fun AttachSheet(
     var hasAccess by remember(permissionTick) {
         mutableStateOf(hasFullMediaAccess(context) || hasPartialMediaAccess(context))
     }
-    var partial by remember(permissionTick) { mutableStateOf(hasPartialMediaAccess(context)) }
+    var partial by remember(permissionTick) {
+        mutableStateOf(!hasFullMediaAccess(context) && hasPartialMediaAccess(context))
+    }
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions(),
     ) {
         // The result map is unreliable across OEMs (already-granted entries can
         // arrive as false or missing), so re-read the live state instead.
         hasAccess = hasFullMediaAccess(context) || hasPartialMediaAccess(context)
-        partial = hasPartialMediaAccess(context)
+        partial = !hasFullMediaAccess(context) && hasPartialMediaAccess(context)
         permissionTick++
     }
     val requestAccess = { permissionLauncher.launch(mediaPermissions()); Unit }
@@ -513,8 +597,8 @@ private fun CollapsedPane(
                     // square cells plus this ratio keep the strip at exactly
                     // RECENT_ROWS rows without measuring infinity.
                     .aspectRatio(GRID_COLUMNS.toFloat() / RECENT_ROWS),
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 items(items.take(RECENT_ROWS * GRID_COLUMNS), key = { it.id }) { entry ->
                     MediaCell(entry = entry, selectedIndex = 0, onClick = { onTapEntry(entry) })
@@ -554,11 +638,12 @@ private fun EntryBlock(
 ) {
     Column(
         modifier = modifier
-            .clip(RoundedCornerShape(16.dp))
+            .height(92.dp)
+            .clip(RoundedCornerShape(18.dp))
             .background(MaterialTheme.colorScheme.surfaceVariant)
-            .clickable(onClick = onClick)
-            .padding(vertical = 16.dp),
+            .clickable(onClick = onClick),
         horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
     ) {
         Icon(icon, contentDescription = null, modifier = Modifier.size(26.dp))
         Spacer(Modifier.height(8.dp))
@@ -778,10 +863,18 @@ private fun GalleryPane(
                 contentAlignment = Alignment.Center,
             ) { CircularProgressIndicator() }
 
-            items.isEmpty() -> Box(
+            items.isEmpty() -> Column(
                 modifier = Modifier.weight(1f),
-                contentAlignment = Alignment.Center,
+                verticalArrangement = Arrangement.Center,
+                horizontalAlignment = Alignment.CenterHorizontally,
             ) {
+                Icon(
+                    Icons.Default.PhotoLibrary,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
+                    modifier = Modifier.size(48.dp),
+                )
+                Spacer(Modifier.height(12.dp))
                 Text(
                     stringResource(R.string.media_gallery_empty),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -794,7 +887,7 @@ private fun GalleryPane(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .padding(horizontal = 2.dp)
+                    .padding(horizontal = 8.dp)
                     .pointerInput(selection.isNotEmpty()) {
                         // Once something is selected, a drag sweeps across the
                         // grid instead of scrolling: the first cell decides the
@@ -843,8 +936,8 @@ private fun GalleryPane(
                             }
                         }
                     },
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 items(items, key = { it.id }) { entry ->
                     val index = selection.indexOfFirst { it.id == entry.id }
@@ -867,6 +960,10 @@ private fun GalleryPane(
             }
         }
 
+        HorizontalDivider(
+            modifier = Modifier.padding(horizontal = 16.dp),
+            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+        )
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -952,7 +1049,7 @@ private fun MediaCell(
     Box(
         modifier = Modifier
             .aspectRatio(1f)
-            .clip(RoundedCornerShape(2.dp))
+            .clip(RoundedCornerShape(8.dp))
             .background(MaterialTheme.colorScheme.surfaceVariant)
             .clickable(onClick = onClick),
     ) {
@@ -993,7 +1090,7 @@ private fun MediaCell(
                     .border(
                         width = 2.dp,
                         color = MaterialTheme.colorScheme.primary,
-                        shape = RoundedCornerShape(2.dp),
+                        shape = RoundedCornerShape(8.dp),
                     ),
             )
             Box(
