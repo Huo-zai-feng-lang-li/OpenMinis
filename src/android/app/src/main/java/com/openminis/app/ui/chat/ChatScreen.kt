@@ -1278,7 +1278,19 @@ fun ChatScreen(
             onPick = { uris -> attachPickedUris(uris) },
             // [T-android-attach-immediate] Picking a cell appends to the composer
             // right away; unpicking inside the sheet pulls it back out.
-            onSelect = { uri -> attachPickedUris(listOf(uri)) },
+            // Build the attachment straight from the MediaStore row: no
+            // ContentResolver round-trips on the main thread per tap.
+            onSelect = { entry ->
+                viewModel.addAttachment(
+                    InputAttachment(
+                        fileName = entry.name,
+                        uri = entry.uri,
+                        mimeType = entry.mimeType,
+                        kind = if (entry.isVideo) InputAttachment.Kind.DOCUMENT
+                        else InputAttachment.Kind.IMAGE,
+                    ),
+                )
+            },
             onDeselect = { uri ->
                 viewModel.attachments.value
                     .firstOrNull { it.uri == uri }

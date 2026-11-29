@@ -397,7 +397,7 @@ fun AttachSheet(
     onDismiss: () -> Unit,
     onPick: (List<Uri>) -> Unit,
     /** Fired the moment a cell is picked so the composer updates live. */
-    onSelect: (Uri) -> Unit,
+    onSelect: (MediaEntry) -> Unit,
     /** Fired when the same cell is unpicked inside the sheet. */
     onDeselect: (Uri) -> Unit,
     onTakePhoto: () -> Unit,
@@ -438,6 +438,11 @@ fun AttachSheet(
     var loadingMore by remember { mutableStateOf(false) }
     var exhausted by remember { mutableStateOf(false) }
     var selection by remember { mutableStateOf<List<MediaEntry>>(emptyList()) }
+    // id -> 1-based pick order. The collapsed strip and the grid both read it so
+    // a tapped photo shows the same amber badge everywhere.
+    val selectedIndexById = remember(selection) {
+        selection.withIndex().associate { (i, e) -> e.id to i + 1 }
+    }
 
     fun setSelected(entry: MediaEntry, selected: Boolean) {
         val already = selection.any { it.id == entry.id }
@@ -445,7 +450,7 @@ fun AttachSheet(
             selected && !already -> {
                 if (selection.size >= maxSelection) return
                 selection = selection + entry
-                onSelect(entry.uri)
+                onSelect(entry)
             }
             !selected && already -> {
                 selection = selection.filterNot { it.id == entry.id }
@@ -504,6 +509,9 @@ fun AttachSheet(
                 },
                 onSwipeUp = { openPane(AttachPane.Grid) },
                 onRequestAccess = requestAccess,
+                selectedIndexById = selectedIndexById,
+                selectionCount = selection.size,
+                maxSelection = maxSelection,
             )
 
             AttachPane.Albums -> AlbumListPane(
@@ -582,6 +590,9 @@ private fun CollapsedPane(
     onTapEntry: (MediaEntry) -> Unit,
     onSwipeUp: () -> Unit,
     onRequestAccess: () -> Unit,
+    selectedIndexById: Map<Long, Int>,
+    selectionCount: Int,
+    maxSelection: Int,
 ) {
     // A short upward flick anywhere in the panel expands it, the same gesture
     // Doubao's sheet answers to. The handler runs on the Initial pass and never
@@ -655,7 +666,11 @@ private fun CollapsedPane(
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 items(items.take(RECENT_ROWS * GRID_COLUMNS), key = { it.id }) { entry ->
-                    MediaCell(entry = entry, selectedIndex = 0, onClick = { onTapEntry(entry) })
+                    MediaCell(
+                        entry = entry,
+                        selectedIndex = selectedIndexById[entry.id] ?: 0,
+                        onClick = { onTapEntry(entry) },
+                    )
                 }
             }
         }
@@ -668,9 +683,15 @@ private fun CollapsedPane(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = stringResource(R.string.media_gallery_swipe_hint),
+                text = if (selectionCount > 0) {
+                    stringResource(R.string.media_gallery_counter, selectionCount, maxSelection)
+                } else {
+                    stringResource(R.string.media_gallery_swipe_hint)
+                },
                 style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = if (selectionCount > 0) SelectAccent
+                else MaterialTheme.colorScheme.onSurfaceVariant,
+                fontWeight = if (selectionCount > 0) FontWeight.SemiBold else null,
                 modifier = Modifier.weight(1f),
             )
             Icon(
@@ -1241,12 +1262,16 @@ private fun MediaCell(
         if (entry.isVideo) {
             VideoThumb(entry)
         } else {
-            AsyncImage(
-                model = ImageRequest.Builder(LocalContext.current)
+            val ctx = LocalContext.current
+            val request = remember(entry.uri) {
+                ImageRequest.Builder(ctx)
                     .data(entry.uri)
                     .size(320)
                     .crossfade(false)
-                    .build(),
+                    .build()
+            }
+            AsyncImage(
+                model = request,
                 contentDescription = entry.name,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize(),
