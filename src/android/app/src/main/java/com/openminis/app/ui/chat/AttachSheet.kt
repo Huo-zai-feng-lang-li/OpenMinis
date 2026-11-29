@@ -411,15 +411,12 @@ fun AttachSheet(
     // Album card promotes it to the full grid. SheetValue alone cannot drive
     // this: with a compact content height the sheet *is* Expanded at rest.
     var pane by remember { mutableStateOf(AttachPane.Blocks) }
-    val sheetState = rememberModalBottomSheetState(
-        skipPartiallyExpanded = false,
-        // Dragging back down to the compact anchor means "back to the cards";
-        // otherwise a grid taller than the anchor would stay clipped.
-        confirmValueChange = { target ->
-            if (target == SheetValue.PartiallyExpanded) pane = AttachPane.Blocks
-            true
-        },
-    )
+    // [T-android-attach-single-anchor] Only Hidden + Expanded exist here: the
+    // content height *is* the resting height, so the compact pane sits at 52%
+    // and the grid at 100% without a partial anchor to settle against. The old
+    // two-anchor setup let the sheet's own settle cancel expand() and left the
+    // grid clipped until a second swipe.
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     var permissionTick by remember { mutableIntStateOf(0) }
     var hasAccess by remember(permissionTick) {
@@ -529,10 +526,7 @@ fun AttachSheet(
                 buckets = buckets,
                 allCover = items.firstOrNull()?.uri,
                 selectedBucket = selectedBucket,
-                onBack = {
-                    pane = AttachPane.Blocks
-                    scope.launch { sheetState.partialExpand() }
-                },
+                onBack = { pane = AttachPane.Blocks },
                 onClose = onDismiss,
                 onSelectAll = {
                     selectedBucket = null
@@ -1009,10 +1003,13 @@ private fun GalleryPane(
                                             // Vertical → let the grid scroll.
                                             return@awaitEachGesture
                                         }
-                                    } else if (kotlin.math.abs(dx) > slop ||
-                                        kotlin.math.abs(dy) > slop
+                                    } else if (kotlin.math.abs(dx) > slop &&
+                                        kotlin.math.abs(dx) > kotlin.math.abs(dy)
                                     ) {
                                         dragging = true
+                                    } else if (kotlin.math.abs(dy) > slop) {
+                                        // Vertical → the grid keeps the gesture.
+                                        return@awaitEachGesture
                                     }
                                 }
                                 if (!dragging) continue
