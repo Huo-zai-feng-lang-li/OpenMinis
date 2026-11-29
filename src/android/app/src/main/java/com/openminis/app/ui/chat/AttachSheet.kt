@@ -21,6 +21,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -957,73 +958,25 @@ private fun GalleryPane(
                     .fillMaxWidth()
                     .padding(horizontal = 8.dp)
                     .pointerInput(Unit) {
-                        // Sweep-to-select. The gesture starts on a cell:
-                        //  • starting on a picked cell → any direction sweeps
-                        //    (that is how you extend a run of photos);
-                        //  • starting elsewhere → only a sideways drag sweeps,
-                        //    a vertical one is handed to the grid so scrolling
-                        //    keeps working;
-                        //  • a sweep is additive, it never clears a pick.
-                        // The anchor is applied only once the gesture is
-                        // recognised as a drag; applying it on touch-down
-                        // double-toggled every ordinary tap (sweep handler +
-                        // clickable), which is why tapping a second photo
-                        // appeared to do nothing.
-                        awaitEachGesture {
-                            val down = awaitFirstDown(
-                                requireUnconsumed = false,
-                                pass = PointerEventPass.Initial,
-                            )
-                            val start = down.position
-                            // What the drag means depends on where it starts:
-                            // beginning on an already-picked cell is an explicit
-                            // "extend this selection", so any direction sweeps;
-                            // anywhere else a near-vertical drag belongs to the
-                            // grid (scrolling) and only a sideways drag sweeps.
-                            val startEntry = latestItems.value.getOrNull(gridIndexAt(gridState, start))
-                            val startSelected = startEntry != null &&
-                                latestSelection.value.any { it.id == startEntry.id }
-                            var dragging = false
-                            var anchorApplied = false
-                            var lastIndex = -1
-                            swept.clear()
-                            while (true) {
-                                val event = awaitPointerEvent(PointerEventPass.Initial)
-                                val change = event.changes.firstOrNull() ?: break
-                                if (change.changedToUpIgnoreConsumed()) {
-                                    if (dragging) change.consume()
-                                    break
-                                }
-                                val dx = change.position.x - start.x
-                                val dy = change.position.y - start.y
-                                if (!dragging) {
-                                    val slop = viewConfiguration.touchSlop
-                                    val past = kotlin.math.abs(dx) > slop ||
-                                        kotlin.math.abs(dy) > slop
-                                    if (past) {
-                                        val horizontalish =
-                                            kotlin.math.abs(dx) > kotlin.math.abs(dy) * 0.6f
-                                        dragging = startSelected || horizontalish
-                                        if (!dragging) return@awaitEachGesture
-                                    }
-                                }
-                                if (!dragging) continue
+                        // Sweep-to-select the way every gallery does it: press
+                        // and hold on a photo, then drag. A plain drag stays
+                        // with the grid so scrolling keeps working — the old
+                        // angle heuristics could never satisfy both at once.
+                        detectDragGesturesAfterLongPress(
+                            onDragStart = { swept.clear() },
+                            onDrag = { change, _ ->
                                 change.consume()
                                 val idx = gridIndexAt(gridState, change.position)
-                                if (idx < 0) continue
-                                val entry = latestItems.value.getOrNull(idx) ?: continue
-                                if (!anchorApplied) {
-                                    // Sweeping is additive — it never clears a pick.
-                                    latestToggle.value(entry, true)
-                                    swept.add(entry.id)
-                                    anchorApplied = true
-                                    lastIndex = idx
-                                } else if (idx != lastIndex && swept.add(entry.id)) {
-                                    lastIndex = idx
-                                    latestToggle.value(entry, true)
+                                if (idx >= 0) {
+                                    val entry = latestItems.value.getOrNull(idx)
+                                    if (entry != null && swept.add(entry.id)) {
+                                        latestToggle.value(entry, true)
+                                    }
                                 }
-                            }
-                        }
+                            },
+                            onDragEnd = { swept.clear() },
+                            onDragCancel = { swept.clear() },
+                        )
                     },
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
