@@ -5387,7 +5387,6 @@ fun ChatScreen(
                                     ) {
                                         UsageCapsule(
                                             usage = item.usage,
-                                            completedAt = item.completedAt,
                                             modelName = item.modelName,
                                         )
                                     }
@@ -7492,7 +7491,9 @@ fun ChatScreen(
                                             style = MaterialTheme.typography.titleMedium,
                                             modifier = Modifier.weight(1f),
                                         )
-                                        TextButton(onClick = { showFullscreenComposer = false }) {
+                                        androidx.compose.material3.TextButton(
+                                            onClick = { showFullscreenComposer = false },
+                                        ) {
                                             Text(stringResource(R.string.composer_fullscreen_done))
                                         }
                                     }
