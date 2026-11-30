@@ -2583,8 +2583,10 @@
     <string name="media_gallery_more">更多</string>
     <string name="media_gallery_all_photos">所有照片</string>
     <string name="media_multi_select">多选</string>
+    <string name="media_mode_scroll">滚动</string>
+    <string name="media_mode_select">选择</string>
     <string name="media_multi_done">完成</string>
-    <string name="media_multi_hint">拖动可连续选择 · 该模式下不滚动</string>
+    <string name="media_multi_hint">拖动即多选 · 划回去可取消</string>
     <string name="media_gallery_system_picker">使用系统选择器</string>
     <string name="media_gallery_settings">应用设置</string>
     <string name="media_gallery_partial_hint">当前只显示你已授权的照片。</string>

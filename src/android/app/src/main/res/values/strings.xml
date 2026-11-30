@@ -2786,8 +2786,10 @@
     <string name="media_gallery_more">More</string>
     <string name="media_gallery_all_photos">All Photos</string>
     <string name="media_multi_select">Select</string>
+    <string name="media_mode_scroll">Scroll</string>
+    <string name="media_mode_select">Select</string>
     <string name="media_multi_done">Done</string>
-    <string name="media_multi_hint">Drag across photos to select · scrolling is off in this mode</string>
+    <string name="media_multi_hint">Drag across photos to pick · drag back to undo</string>
     <string name="media_gallery_system_picker">Use system picker</string>
     <string name="media_gallery_settings">App settings</string>
     <string name="media_gallery_partial_hint">Only the photos you selected are visible.</string>

@@ -1664,15 +1664,11 @@ class AgentForegroundService : Service() {
             .setSmallIcon(smallIcon)
             .setContentTitle(titleText)
             .setContentText(collapsedText)
-            // 1.72: "off" drops the ProgressStyle entirely — no MIUI rail,
-            // no sliding handle — at the cost of the promoted island chip.
-            .setStyle(
-                if (railAccent == "off") {
-                    Notification.BigTextStyle().bigText(collapsedText)
-                } else {
-                    progressStyle
-                },
-            )
+            // 1.74: the rail is gone for good. MIUI paints its own track and
+            // ignores every tint/length we hand it, so the only way to lose the
+            // line is to drop the ProgressStyle - which also drops the promoted
+            // island chip. The clean card wins.
+            .setStyle(Notification.BigTextStyle().bigText(collapsedText))
             .apply { largeIcon?.let { setLargeIcon(it) } }
             // [T-island-plain-card] The native card, no custom RemoteViews:
             // a plain white card with title + status, no mixed dark inner

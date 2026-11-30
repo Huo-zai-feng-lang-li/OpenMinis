@@ -815,7 +815,9 @@ private fun GalleryPane(
     // plain drag belongs to us from the first pixel — the one gesture a bottom
     // sheet, a lazy grid and a ripple can never steal. Long-press + drag still
     // works outside the mode as a shortcut.
-    var multiSelect by remember { mutableStateOf(false) }
+    // Sweep mode is the default: open the sheet and drag. The button
+    // flips to plain scrolling for browsing.
+    var multiSelect by remember { mutableStateOf(true) }
     val swept = remember { mutableSetOf<Long>() }
 
     LaunchedEffect(hasAccess, items.size, exhausted, loading) {
@@ -870,7 +872,7 @@ private fun GalleryPane(
             ) {
                 Text(
                     text = stringResource(
-                        if (multiSelect) R.string.media_multi_done else R.string.media_multi_select,
+                        if (multiSelect) R.string.media_mode_scroll else R.string.media_mode_select,
                     ),
                     style = MaterialTheme.typography.labelLarge,
                     color = if (multiSelect) SelectAccent else MaterialTheme.colorScheme.onSurface,
@@ -997,61 +999,25 @@ private fun GalleryPane(
                             return latestItems.value.getOrNull(idx)
                         }
 
-                        fun isSelected(entry: MediaEntry) =
-                            latestSelection.value.any { it.id == entry.id }
-
-                        fun select(entry: MediaEntry?) {
-                            if (entry == null) return
-                            if (swept.add(entry.id)) latestToggle.value(entry, true)
-                        }
-
-                        // One gesture, three ways in, all decided before we
-                        // consume anything:
-                        //   * drag that starts on an already-picked photo keeps
-                        //     sweeping - tap one photo, then just drag the rest
-                        //   * hold still for the long-press timeout also sweeps
-                        //   * everything else stays a scroll
-                        // The press is taken with requireUnconsumed = false
-                        // because every cell's clickable eats it, and a stock
-                        // drag detector waits for an *unconsumed* down - that
-                        // is why 1.70-1.72 never started.
+                        // The press is taken with requireUnconsumed = false:
+                        // every cell's clickable eats the DOWN, and a stock
+                        // drag detector waits for an unconsumed one - that is
+                        // why 1.70-1.72 never started at all.
                         awaitEachGesture {
                             val down = awaitFirstDown(requireUnconsumed = false)
-                            val startEntry = hitAt(down.position)
-                            val startedSelected =
-                                startEntry != null && isSelected(startEntry)
-
-                            if (!multiSelect) {
-                                val waitMs = if (startedSelected) {
-                                    60_000L
-                                } else {
-                                    viewConfiguration.longPressTimeoutMillis
-                                }
-                                val verdict = withTimeoutOrNull(waitMs) {
-                                    while (true) {
-                                        val event = awaitPointerEvent()
-                                        val change = event.changes
-                                            .firstOrNull { it.id == down.id }
-                                            ?: return@withTimeoutOrNull 0
-                                        if (!change.pressed) return@withTimeoutOrNull 0
-                                        if ((change.position - down.position)
-                                                .getDistance() > viewConfiguration.touchSlop
-                                        ) {
-                                            return@withTimeoutOrNull 1
-                                        }
-                                    }
-                                    @Suppress("UNREACHABLE_CODE")
-                                    2
-                                }
-                                when (verdict) {
-                                    0 -> return@awaitEachGesture
-                                    1 -> if (!startedSelected) return@awaitEachGesture
-                                }
-                            }
-
-                            swept.clear()
-                            if (!startedSelected) select(startEntry)
-                            var moved = false
+                            if (!multiSelect) return@awaitEachGesture
+                            val start = hitAt(down.position) ?: return@awaitEachGesture
+                            val startSelected =
+                                latestSelection.value.any { it.id == start.id }
+                            // Paint with the opposite of the first photo's
+                            // state: start on an empty cell to select, start on
+                            // a picked one to clear. Crossing a cell a second
+                            // time puts it back, so dragging back over the
+                            // sweep undoes it.
+                            val paintTo = !startSelected
+                            val origin = HashMap<Long, Boolean>()
+                            origin[start.id] = startSelected
+                            latestToggle.value(start, paintTo)
                             while (true) {
                                 val event = awaitPointerEvent()
                                 val change = event.changes.firstOrNull { it.id == down.id }
@@ -1060,19 +1026,18 @@ private fun GalleryPane(
                                     change.consume()
                                     break
                                 }
-                                if (!moved &&
-                                    (change.position - down.position).getDistance() >
-                                    viewConfiguration.touchSlop
-                                ) {
-                                    moved = true
-                                }
                                 change.consume()
-                                select(hitAt(change.position))
+                                val entry = hitAt(change.position) ?: continue
+                                val before = origin[entry.id]
+                                if (before == null) {
+                                    origin[entry.id] = latestSelection.value
+                                        .any { it.id == entry.id }
+                                    latestToggle.value(entry, paintTo)
+                                } else {
+                                    latestToggle.value(entry, before)
+                                    origin.remove(entry.id)
+                                }
                             }
-                            if (!moved && multiSelect && startedSelected && startEntry != null) {
-                                latestToggle.value(startEntry, false)
-                            }
-                            swept.clear()
                         }
                     },
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
