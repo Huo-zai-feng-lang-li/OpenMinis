@@ -17,12 +17,14 @@ import android.util.Size
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -92,7 +94,9 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -1051,49 +1055,65 @@ private fun GalleryPane(
                 )
             }
 
-            else -> LazyVerticalGrid(
-                columns = GridCells.Fixed(GRID_COLUMNS),
-                state = gridState,
-                // [T-1.77-attach-drag-only] No scroll/select toggle any more:
-                // the grid never scrolls itself. A press on a photo paints the
-                // marquee, and holding at the top/bottom edge scrolls the grid
-                // while the range follows.
-                userScrollEnabled = false,
-                contentPadding = PaddingValues(horizontal = 8.dp),
+            // [T-1.80-attach-scrollbar] The grid still never scrolls itself, but
+            // it is no longer trapped at the top either: an explicit handle on
+            // the right edge scrolls it while the marquee keeps the whole grid.
+            else -> Box(
                 modifier = Modifier
                     .weight(1f)
-                    .fillMaxWidth()
-                    .marqueeGridSelection(
-                        gridState = gridState,
-                        itemsOf = { itemsState.value },
-                        pickedOf = { preselectedState.value },
-                        maxSelection = maxSelection,
-                        optimistic = optimistic,
-                        onEdgeSpeed = { edgeScrollPx = it },
-                        onDragState = {},
-                        onTap = { entry -> toggleState.value(entry) },
-                        onCommit = { added, removed -> commitState.value(added, removed) },
-                    ),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
+                    .fillMaxWidth(),
             ) {
-                items(items, key = { it.id }) { entry ->
-                    MediaCell(
-                        entry = entry,
-                        selectedIndex = optimistic[entry.id] ?: committedOrder[entry.id] ?: 0,
-                        onClick = { onToggle(entry) },
-                    )
-                }
-                if (loadingMore) {
-                    item(span = { GridItemSpan(GRID_COLUMNS) }) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(56.dp),
-                            contentAlignment = Alignment.Center,
-                        ) { CircularProgressIndicator(modifier = Modifier.size(20.dp)) }
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(GRID_COLUMNS),
+                    state = gridState,
+                    // [T-1.77-attach-drag-only] No scroll/select toggle any more:
+                    // the grid never scrolls itself. A press on a photo paints the
+                    // marquee, and holding at the top/bottom edge scrolls the grid
+                    // while the range follows.
+                    userScrollEnabled = false,
+                    contentPadding = PaddingValues(horizontal = 8.dp),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .marqueeGridSelection(
+                            gridState = gridState,
+                            itemsOf = { itemsState.value },
+                            pickedOf = { preselectedState.value },
+                            maxSelection = maxSelection,
+                            optimistic = optimistic,
+                            onEdgeSpeed = { edgeScrollPx = it },
+                            onDragState = {},
+                            onTap = { entry -> toggleState.value(entry) },
+                            onCommit = { added, removed -> commitState.value(added, removed) },
+                        ),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    items(items, key = { it.id }) { entry ->
+                        MediaCell(
+                            entry = entry,
+                            selectedIndex = optimistic[entry.id] ?: committedOrder[entry.id] ?: 0,
+                            onClick = { onToggle(entry) },
+                        )
+                    }
+                    if (loadingMore) {
+                        item(span = { GridItemSpan(GRID_COLUMNS) }) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(56.dp),
+                                contentAlignment = Alignment.Center,
+                            ) { CircularProgressIndicator(modifier = Modifier.size(20.dp)) }
+                        }
                     }
                 }
+                GridScrollbar(
+                    state = gridState,
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .fillMaxHeight()
+                        .width(20.dp)
+                        .padding(vertical = 8.dp),
+                )
             }
         }
 
@@ -1126,6 +1146,80 @@ private fun GalleryPane(
                 }
             }
         }
+    }
+}
+
+/**
+ * [T-1.80-attach-scrollbar] The album grid does not scroll itself — a press
+ * on a photo starts a marquee — so before this the only way further down the
+ * album was to hold the finger against the bottom edge and wait. The handle
+ * makes scrolling explicit: bars on the right, the grid never moves under a
+ * selection drag.
+ *
+ * The bar is sized and placed from the grid's own layout info, and dragging
+ * it feeds pixels straight to [androidx.compose.foundation.lazy.grid.LazyGridState.dispatchRawDelta],
+ * so it works even though `userScrollEnabled` is false.
+ */
+@Composable
+private fun GridScrollbar(
+    state: androidx.compose.foundation.lazy.grid.LazyGridState,
+    modifier: Modifier = Modifier,
+) {
+    val info = state.layoutInfo
+    val total = info.totalItemsCount
+    val visible = info.visibleItemsInfo
+    val viewport = info.viewportSize.height
+    if (total <= 1 || visible.isEmpty() || viewport <= 0) return
+
+    val spacingPx = with(LocalDensity.current) { 4.dp.toPx() }
+    val pitch = visible.first().size.height + spacingPx
+    if (pitch <= 0f) return
+    // Whole album already on screen: nothing to drag.
+    if (total * pitch <= viewport) return
+
+    val thumbFraction = (viewport / (total * pitch)).coerceIn(0.06f, 1f)
+    val progress = (
+        (state.firstVisibleItemIndex + state.firstVisibleItemScrollOffset / pitch) / total.toFloat()
+        ).coerceIn(0f, 1f)
+
+    var dragging by remember { mutableStateOf(false) }
+    var trackPx by remember { mutableFloatStateOf(0f) }
+    val accent = MaterialTheme.colorScheme.onSurfaceVariant
+
+    Canvas(
+        modifier = modifier
+            .onSizeChanged { trackPx = it.height.toFloat() }
+            .pointerInput(Unit) {
+                if (trackPx <= 0f) return@pointerInput
+                detectVerticalDragGestures(
+                    onDragStart = { dragging = true },
+                    onDragEnd = { dragging = false },
+                    onDragCancel = { dragging = false },
+                ) { change, dragAmount ->
+                    change.consume()
+                    // Live numbers: the album pages in while the handle is held.
+                    val li = state.layoutInfo
+                    val vis = li.visibleItemsInfo
+                    if (vis.isEmpty() || trackPx <= 0f) return@detectVerticalDragGestures
+                    val rowPitch = vis.first().size.height + 4.dp.toPx()
+                    val rows = li.totalItemsCount
+                    val vp = li.viewportSize.height.toFloat()
+                    val thumb = (trackPx * (vp / (rows * rowPitch)))
+                        .coerceIn(36.dp.toPx(), trackPx)
+                    val travel = (trackPx - thumb).coerceAtLeast(1f)
+                    state.dispatchRawDelta(dragAmount / travel * rows * rowPitch)
+                }
+            },
+    ) {
+        val thumbHeight = (size.height * thumbFraction)
+            .coerceIn(36.dp.toPx(), size.height)
+        val top = progress * (size.height - thumbHeight)
+        drawRoundRect(
+            color = accent.copy(alpha = if (dragging) 0.55f else 0.28f),
+            topLeft = Offset(size.width - 4.dp.toPx(), top),
+            size = androidx.compose.ui.geometry.Size(4.dp.toPx(), thumbHeight),
+            cornerRadius = androidx.compose.ui.geometry.CornerRadius(2.dp.toPx()),
+        )
     }
 }
 
