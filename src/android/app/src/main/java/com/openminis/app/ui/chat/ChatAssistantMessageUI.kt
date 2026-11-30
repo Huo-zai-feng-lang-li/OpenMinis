@@ -362,24 +362,25 @@ internal fun formatReplyClock(
 }
 
 @Composable
-internal fun UsageCapsule(usage: ChatTokenUsage?, completedAt: Long?) {
+internal fun UsageCapsule(usage: ChatTokenUsage?, modelName: String? = null) {
     if (usage == null) return
-    // Counts only. The time is a separate Text so it can be pushed to the far
-    // edge; concatenating it made the whole line read as one run of digits.
-    val summary = remember(usage) {
+    // [T-1.77-usage-line] One line, in the order the user asked for it:
+    // elapsed · input → output · model. The finish clock and the cache split
+    // moved out of this footnote — the usage sheet still carries both.
+    val summary = remember(usage, modelName) {
         buildString {
-            if (usage.latestContextTokens > 0) append("ctx:${formatTokenCount(usage.latestContextTokens)} ")
-            append("in:${formatTokenCount(usage.inputTokens)}")
-            append(" out:${formatTokenCount(usage.outputTokens)}")
-            if (usage.cacheReadTokens > 0) append(" cache:${formatTokenCount(usage.cacheReadTokens)}")
-            if (usage.cacheCreationTokens > 0) append(" +cache:${formatTokenCount(usage.cacheCreationTokens)}")
+            usage.durationMs?.let {
+                append(formatElapsedMs(it))
+                append(" · ")
+            }
+            append(formatTokenCount(usage.inputTokens))
+            append(" → ")
+            append(formatTokenCount(usage.outputTokens))
+            modelName?.takeIf { it.isNotBlank() }?.let {
+                append(" · ")
+                append(it)
+            }
         }
-    }
-    // [UI-261025-11] Keyed on today's date too, so a chat left open past
-    // midnight moves yesterday's replies onto a dated label.
-    val today = java.time.LocalDate.now()
-    val clock = remember(completedAt, today) {
-        completedAt?.let { formatReplyClock(it, System.currentTimeMillis(), java.util.Locale.getDefault()) }
     }
     val ink = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f)
     Row(
@@ -425,20 +426,18 @@ internal fun UsageCapsule(usage: ChatTokenUsage?, completedAt: Long?) {
             color = ink,
             maxLines = 1,
         )
-        clock?.let {
-            // Pushed to the trailing edge so the finish time reads as its own
-            // fact rather than another number in the counts.
-            Spacer(Modifier.width(8.dp))
-            Text(
-                text = it,
-                fontSize = 10.sp,
-                lineHeight = 11.sp,
-                fontFamily = FontFamily.Monospace,
-                color = ink,
-                maxLines = 1,
-            )
-        }
     }
+}
+
+/**
+ * [T-1.77-usage-line] Elapsed for the footnote:
+ *   830ms → "830ms", 12400ms → "12.4s", 125000ms → "2m05s".
+ */
+private fun formatElapsedMs(ms: Long): String {
+    if (ms < 1000) return "${ms.coerceAtLeast(0)}ms"
+    if (ms < 60_000) return String.format(java.util.Locale.US, "%.1fs", ms / 1000.0)
+    val total = ms / 1000
+    return String.format(java.util.Locale.US, "%dm%02ds", total / 60, total % 60)
 }
 
 /**
@@ -576,7 +575,7 @@ internal fun AssistantMessageView(
             enter = fadeIn(),
             exit = fadeOut(),
         ) {
-            UsageCapsule(message.tokenUsage, message.completedAt)
+            UsageCapsule(message.tokenUsage, message.modelName)
         }
     }
 }

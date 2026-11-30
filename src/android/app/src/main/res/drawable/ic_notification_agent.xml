@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  [T-1.77-notif-icon] The agent's own small icon: a 24 dp chat bubble that
+  fills the status-bar box. The launcher monochrome mark (108 dp artwork with
+  the glyph on a third of the canvas) rendered as a speck at 24 dp, which is
+  what "the small icon is not a proper monochrome one" was about.
+
+  Small icons are alpha masks — the system keeps only alpha and tints it — so
+  this is a single solid path, no strokes, no colours.
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24"
+    android:tint="?android:attr/colorControlNormal">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M20,2H4C2.9,2 2,2.9 2,4v18l4,-4h14c1.1,0 2,-0.9 2,-2V4C22,2.9 21.1,2 20,2z" />
+</vector>

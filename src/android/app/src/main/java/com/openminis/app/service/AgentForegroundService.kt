@@ -1044,11 +1044,12 @@ class AgentForegroundService : Service() {
                     // deadline ticks its per-second countdown.
                     val asking = askingNow()
                     if (asking != null && asking.expiresAtMs == null) return@launch
-                    // [T-island-coarse-timer] RUNNING re-posts on the coarse
-                    // 5 s cadence so the chip's timer text stays visibly
-                    // live without the per-second island re-compose; the
-                    // deadline-ASKING countdown keeps its 1 s tick.
-                    if (asking == null) CHIP_COARSE_TICK_MS else CHIP_TICK_MS
+                    // [T-1.77-notif-no-second-tick] Even ASKING no longer
+                    // re-posts per second: the card's own Chronometer counts
+                    // down, and a once-a-second notify() is exactly the
+                    // traffic this release removes. The chip text refreshes on
+                    // the coarse cadence instead.
+                    CHIP_COARSE_TICK_MS
                 }
                 delay(delayMs)
                 if (!SessionActivityTracker.shouldRunServiceNow()) break
@@ -1358,12 +1359,16 @@ class AgentForegroundService : Service() {
             hasScheduledHold = SessionActivityTracker.scheduledSessions.value.isNotEmpty(),
         )
         val smallIcon = notificationSmallIconFor(phase, toolName, waitHasClock = scheduledWait?.nextRunMs != null)
-        val soulName = SoulStore.cachedMetadata.value.name.ifBlank { SoulMetadata.DEFAULT.name }
+        // [T-1.77-notif-action-title] The title says WHAT IS HAPPENING, not
+        // which app is doing it — the shade already carries the app name. A
+        // tool row keeps the tool's own label ("Execute Shell" / "Read file"),
+        // which is the same idea at a finer grain.
         val titleText = when (phase) {
             AgentPhase.COMPLETED -> getString(R.string.bg_service_notification_title_completed)
             AgentPhase.TOOL -> toolRowTitle(toolName!!, toolTitle)
-            AgentPhase.THINKING, AgentPhase.GENERATING -> soulName
-            AgentPhase.IDLE -> getString(R.string.bg_service_notification_title)
+            AgentPhase.THINKING -> getString(R.string.agent_notif_thinking)
+            AgentPhase.GENERATING -> getString(R.string.agent_notif_generating)
+            AgentPhase.IDLE -> getString(R.string.agent_notif_idle)
             // iOS's waiting card is titled with the conversation.
             AgentPhase.WAITING -> scheduledWait?.chatTitle
                 ?: scheduledWait?.label?.takeIf { it.isNotBlank() }
@@ -1494,8 +1499,8 @@ class AgentForegroundService : Service() {
             .setSmallIcon(smallIcon)
             .setLargeIcon(islandLargeIcon())
             // [T-island-dark-card] Same dark card on the compat path.
-            .setCustomContentView(islandCardViews(titleText, collapsedText, smallIcon))
-            .setCustomBigContentView(islandCardViews(titleText, collapsedText, smallIcon))
+            .setCustomContentView(islandCardViews(titleText, collapsedText, smallIcon, clock))
+            .setCustomBigContentView(islandCardViews(titleText, collapsedText, smallIcon, clock))
             .setContentTitle(titleText)
             .setContentText(collapsedText)
             .setStyle(NotificationCompat.BigTextStyle().bigText(collapsedText))
@@ -1520,13 +1525,15 @@ class AgentForegroundService : Service() {
         // wants a minimal dark card (icon + title + subtitle); stopping
         // happens in the app (the sub-agent pill / the chat).
 
-        if (isToolRunning) {
-            // Tools rarely report determinate progress (shell/browser/a11y
-            // are open-ended). Always indeterminate while a tool is in
-            // flight; explicitly drop progress when not, so the bar
-            // disappears at idle/between-turn moments.
-            builder.setProgress(0, 0, true)
-        }
+        // [T-1.77-notif-stop] Stop lives in the notification's ACTION area —
+        // the single collapsed row stays icon + title + subtitle, and Android
+        // reveals actions when the row is expanded. No custom button on the
+        // card, which is what "默认折叠在通知里面" asks for.
+        builder.addAction(0, getString(R.string.agent_notif_stop), stopPendingIntent)
+
+        // [T-1.77-notif-no-progress] No indeterminate bar: a tool is
+        // open-ended, so the bar only ever read as a stalled download. The
+        // chronometer and the title carry the "working" signal instead.
 
         return builder.build()
     }
@@ -1651,14 +1658,11 @@ class AgentForegroundService : Service() {
         // own grey track (segment colors ignored) and a parked handle
         // reads as a dead bar. Final form: no end dots, light-tinted
         // track (best effort), small sliding handle.
-        val progressStyle = Notification.ProgressStyle()
-            .addProgressSegment(Notification.ProgressStyle.Segment(100).setColor(railTrackColor))
-            .setStyledByProgress(false)
-            .setProgressStartIcon(android.graphics.drawable.Icon.createWithBitmap(progressRailDot(railAccentColor)))
-            .setProgressEndIcon(android.graphics.drawable.Icon.createWithBitmap(progressRailDot(railAccentColor)))
-            .setProgressTrackerIcon(android.graphics.drawable.Icon.createWithBitmap(progressRailCapsule(railAccentColor)))
-            .setProgressIndeterminate(true)
-            .setProgress(0)
+        // [T-1.77-notif-no-progress] ProgressStyle is gone for good: MIUI
+        // always paints the track and ignores every tint/length, so the only
+        // way to lose the bar is to stop using the style — accepting that the
+        // notification may no longer be promoted to the status-bar chip. A
+        // clean card beats a permanently stuck "download".
 
         val builder = Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(smallIcon)
@@ -1692,8 +1696,11 @@ class AgentForegroundService : Service() {
         // the same number would contradict it.
         if (shortCritical != null) builder.setShortCriticalText(shortCritical)
 
-        // [T-island-dark-card] No Stop action on the card (see the compat
-        // branch): a minimal dark card; stopping happens in the app.
+        // [T-1.77-notif-stop] Same Stop action as the compat branch.
+        builder.addAction(0, getString(R.string.agent_notif_stop), stopIntent)
+
+        // [T-island-dark-card] No custom RemoteViews on the promoted card and
+        // no progress rail: title + subtitle + system chronometer only.
 
         // [T-android-dynamic-island] Request the always-visible "dynamic island"
         // promotion. The public builder method `setRequestPromotedOngoing(true)`
@@ -1789,13 +1796,31 @@ class AgentForegroundService : Service() {
      * title, subtitle) via RemoteViews. The blue progress line and the
      * Stop row stay GONE on purpose - minimal and dark, per the user.
      */
-    private fun islandCardViews(title: String, subtitle: String, iconRes: Int): android.widget.RemoteViews {
+    private fun islandCardViews(
+        title: String,
+        subtitle: String,
+        iconRes: Int,
+        clock: NotificationClock,
+    ): android.widget.RemoteViews {
         val rv = android.widget.RemoteViews(applicationContext.packageName, R.layout.notification_agent_island)
         rv.setImageViewResource(R.id.notification_island_icon, iconRes)
         rv.setTextViewText(R.id.notification_island_title, title)
         rv.setTextViewText(R.id.notification_island_subtitle, subtitle)
         rv.setViewVisibility(R.id.notification_island_progress, android.view.View.GONE)
         rv.setViewVisibility(R.id.notification_island_stop, android.view.View.GONE)
+        // [T-1.77-notif-chronometer] RemoteViews owns a real Chronometer: the
+        // system process ticks it locally, so the card shows seconds without
+        // this service posting a single update. Completed freezes at whenMs
+        // (started=false), running counts up, waiting counts down.
+        if (clock.showWhen) {
+            rv.setViewVisibility(R.id.notification_island_clock, android.view.View.VISIBLE)
+            rv.setChronometer(R.id.notification_island_clock, clock.whenMs, null, clock.usesChronometer)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                rv.setChronometerCountDown(R.id.notification_island_clock, clock.countDown)
+            }
+        } else {
+            rv.setViewVisibility(R.id.notification_island_clock, android.view.View.GONE)
+        }
         return rv
     }
 

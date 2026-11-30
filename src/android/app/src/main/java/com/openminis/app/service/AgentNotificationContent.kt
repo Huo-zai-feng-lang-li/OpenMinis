@@ -70,7 +70,10 @@ internal fun notificationSmallIconFor(phase: AgentPhase, toolName: String?, wait
     AgentPhase.TOOL -> toolIconResFor(toolName)
     AgentPhase.THINKING -> R.drawable.ic_tool_psychology
     AgentPhase.ASKING -> R.drawable.ic_notification_question
-    AgentPhase.GENERATING, AgentPhase.IDLE -> R.drawable.ic_launcher_monochrome
+    // [T-1.77-notif-icon] A real 24 dp mask instead of the 108 dp launcher
+    // mark, whose glyph only occupied a third of its canvas and shrank to a
+    // speck in the status bar.
+    AgentPhase.GENERATING, AgentPhase.IDLE -> R.drawable.ic_notification_agent
 }
 
 /**

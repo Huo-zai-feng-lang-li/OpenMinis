@@ -16211,7 +16211,7 @@ class ChatViewModel(
                 // used to assign a possibly-null value, so the capsule vanished
                 // live and came back after a reload. Same rule on both paths now.
                 _messages.value = _messages.value.map { m ->
-                    if (m.id == uiAssistantId) { hit = true; m.copy(tokenUsage = stampedUsage ?: m.tokenUsage, completedAt = entity.createdAt) } else m
+                    if (m.id == uiAssistantId) { hit = true; m.copy(tokenUsage = stampedUsage ?: m.tokenUsage, completedAt = entity.createdAt, modelName = entity.modelDisplayName ?: m.modelName) } else m
                 }
                 // One line per turn. `hit=false` means the bubble id was not in
                 // the list — the exact silent failure this fix exists to end.
@@ -18494,6 +18494,11 @@ Scheduled tasks: crontab / at / nohup loops will stop when the app is suspended,
                     ChatTokenUsage.parse(entity.tokenUsage)
                 } else null,
                 completedAt = if (entity.role == "assistant") entity.createdAt else null,
+                // [T-1.77-usage-line] The model snapshot written with the row,
+                // so a later provider switch never rewrites history.
+                modelName = if (entity.role == "assistant") {
+                    entity.modelDisplayName?.takeIf { it.isNotBlank() }
+                } else null,
                 // [T-error-persist-android] Restore the persisted terminal error
                 // so the inline error banner + Retry button survive a reload.
                 // Coalesce a blank value to null: the UI gate is `error?.let`, so
@@ -18547,6 +18552,8 @@ Scheduled tasks: crontab / at / nohup loops will stop when the app is suspended,
                         // larger than any single request carried.
                         tokenUsage = msg.tokenUsage ?: prev.tokenUsage,
                         completedAt = msg.completedAt ?: prev.completedAt,
+                        // [T-1.77-usage-line] Last turn's model name, same rule.
+                        modelName = msg.modelName ?: prev.modelName,
                     )
                 } else {
                     merged.add(msg)

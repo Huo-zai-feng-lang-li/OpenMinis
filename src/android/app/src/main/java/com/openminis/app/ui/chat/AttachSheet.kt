@@ -73,7 +73,9 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -400,11 +402,16 @@ private enum class AttachPane { Blocks, Albums, Grid }
 fun AttachSheet(
     maxSelection: Int,
     onDismiss: () -> Unit,
-    onPick: (List<Uri>) -> Unit,
-    /** Fired the moment a cell is picked so the composer updates live. */
-    onSelect: (MediaEntry) -> Unit,
-    /** Fired when the same cell is unpicked inside the sheet. */
-    onDeselect: (Uri) -> Unit,
+    /**
+     * [T-1.77-attach-ssot] The composer's attachments, uri → 1-based order.
+     * This is the sheet's ONLY selection state: closing and reopening the
+     * panel, or removing a chip above the keyboard, both land here.
+     */
+    preselected: Map<String, Int>,
+    /** One commit for a whole marquee gesture, in display order. */
+    onSelect: (List<MediaEntry>) -> Unit,
+    /** One commit for a whole marquee gesture, every uri it un-picked. */
+    onDeselect: (List<Uri>) -> Unit,
     onTakePhoto: () -> Unit,
     onAddFile: () -> Unit,
     onUseSystemPicker: (() -> Unit)? = null,
@@ -447,25 +454,20 @@ fun AttachSheet(
     var loading by remember { mutableStateOf(false) }
     var loadingMore by remember { mutableStateOf(false) }
     var exhausted by remember { mutableStateOf(false) }
-    var selection by remember { mutableStateOf<List<MediaEntry>>(emptyList()) }
-    // id -> 1-based pick order. The collapsed strip and the grid both read it so
-    // a tapped photo shows the same amber badge everywhere.
-    val selectedIndexById = remember(selection) {
-        selection.withIndex().associate { (i, e) -> e.id to i + 1 }
+    // id → badge for the cells the composer already holds. Derived, never
+    // stored: the composer is the single source of truth.
+    val selectedIndexById = remember(preselected, items) {
+        val out = HashMap<Long, Int>(preselected.size * 2)
+        for (entry in items) preselected[entry.uri.toString()]?.let { out[entry.id] = it }
+        out
     }
 
-    fun setSelected(entry: MediaEntry, selected: Boolean) {
-        val already = selection.any { it.id == entry.id }
-        when {
-            selected && !already -> {
-                if (selection.size >= maxSelection) return
-                selection = selection + entry
-                onSelect(entry)
-            }
-            !selected && already -> {
-                selection = selection.filterNot { it.id == entry.id }
-                onDeselect(entry.uri)
-            }
+    fun toggle(entry: MediaEntry) {
+        val uri = entry.uri.toString()
+        if (preselected.containsKey(uri)) {
+            onDeselect(listOf(entry.uri))
+        } else if (preselected.size < maxSelection) {
+            onSelect(listOf(entry))
         }
     }
 
@@ -481,12 +483,6 @@ fun AttachSheet(
         items = first
         exhausted = first.size < PAGE_SIZE
         loading = false
-    }
-
-    fun toggle(entry: MediaEntry) {
-        // Immediate-append model: the composer owns the attachments, the sheet
-        // only mirrors which cells are already in it.
-        setSelected(entry, !selection.any { it.id == entry.id })
     }
 
     fun openPane(target: AttachPane) {
@@ -520,7 +516,7 @@ fun AttachSheet(
                 onSwipeUp = { openPane(AttachPane.Grid) },
                 onRequestAccess = requestAccess,
                 selectedIndexById = selectedIndexById,
-                selectionCount = selection.size,
+                selectionCount = preselected.size,
                 maxSelection = maxSelection,
             )
 
@@ -567,18 +563,22 @@ fun AttachSheet(
                 },
                 hasAccess = hasAccess,
                 partial = partial,
-                selection = selection,
+                preselected = preselected,
                 maxSelection = maxSelection,
                 onToggle = { toggle(it) },
-                onSetSelected = { entry, selected -> setSelected(entry, selected) },
+                onCommit = { added, removed ->
+                    // Order matters: drop first so a re-pick cannot bounce off
+                    // the 50-item cap, then append the gesture's picks at once.
+                    if (removed.isNotEmpty()) onDeselect(removed)
+                    if (added.isNotEmpty()) onSelect(added)
+                },
                 onRequestAccess = requestAccess,
                 onManagePartial = { permissionLauncher.launch(mediaPermissions()) },
                 onClose = onDismiss,
                 onSystemPicker = onUseSystemPicker,
                 onOpenAlbums = { pane = AttachPane.Albums },
                 onClearSelection = {
-                    selection.forEach { onDeselect(it.uri) }
-                    selection = emptyList()
+                    onDeselect(preselected.keys.map(Uri::parse))
                 },
             )
         }
@@ -785,10 +785,20 @@ private fun GalleryPane(
     onLoadMore: () -> Unit,
     hasAccess: Boolean,
     partial: Boolean,
-    selection: List<MediaEntry>,
+    /**
+     * [T-1.77-attach-ssot] The composer's attachments, uri → 1-based order.
+     * The sheet keeps NO selection of its own: reopened, every badge comes
+     * back from here, and a chip removed in the composer un-checks its cell.
+     */
+    preselected: Map<String, Int>,
     maxSelection: Int,
     onToggle: (MediaEntry) -> Unit,
-    onSetSelected: (MediaEntry, Boolean) -> Unit,
+    /**
+     * [T-1.77-attach-batch] One commit per gesture. The drag paints a local
+     * optimistic overlay; on finger-up the whole delta goes to the ViewModel
+     * exactly once, instead of a write per cell per frame.
+     */
+    onCommit: (added: List<MediaEntry>, removed: List<Uri>) -> Unit,
     onRequestAccess: () -> Unit,
     onManagePartial: () -> Unit,
     onClose: () -> Unit,
@@ -800,25 +810,35 @@ private fun GalleryPane(
     val gridState = rememberLazyGridState()
     var showOverflow by remember { mutableStateOf(false) }
 
-    // Drag-to-select reads these through updated-state holders so the gesture
-    // coroutine always sees the current list/selection instead of the values
-    // captured when the pointer handler was installed.
-    val latestItems = androidx.compose.runtime.rememberUpdatedState(items)
-    val latestToggle = androidx.compose.runtime.rememberUpdatedState(onSetSelected)
-    val latestSelection = androidx.compose.runtime.rememberUpdatedState(selection)
-    // id → 1-based badge number; rebuilt only when the selection changes, so a
-    // 240-cell grid does not run indexOfFirst on every cell recomposition.
-    val selectedIndexById = remember(selection) {
-        selection.mapIndexed { index, entry -> entry.id to index + 1 }.toMap()
+    val committedCount = preselected.size
+    // id → 1-based badge number for cells the composer already holds.
+    val committedOrder = remember(preselected, items) {
+        val out = HashMap<Long, Int>(preselected.size * 2)
+        for (entry in items) preselected[entry.uri.toString()]?.let { out[entry.id] = it }
+        out
     }
-    // Explicit multi-select. While it is on, the grid stops scrolling so a
-    // plain drag belongs to us from the first pixel — the one gesture a bottom
-    // sheet, a lazy grid and a ripple can never steal. Long-press + drag still
-    // works outside the mode as a shortcut.
-    // Sweep mode is the default: open the sheet and drag. The button
-    // flips to plain scrolling for browsing.
-    var multiSelect by remember { mutableStateOf(true) }
-    val swept = remember { mutableSetOf<Long>() }
+    // The drag's private overlay: id → badge (0 = being unpicked). Only this
+    // map changes while the finger moves; nothing outside the sheet is written
+    // until the gesture ends.
+    val optimistic = remember { mutableStateMapOf<Long, Int>() }
+    // The pointer handler is installed once, so it must read the live list and
+    // selection through holders rather than the composition-time captures.
+    val itemsState = androidx.compose.runtime.rememberUpdatedState(items)
+    val preselectedState = androidx.compose.runtime.rememberUpdatedState(preselected)
+    val commitState = androidx.compose.runtime.rememberUpdatedState(onCommit)
+    // [T-1.77-attach-edge-scroll] The edge auto-scroll lives in its own
+    // coroutine: the pointer handler only publishes a speed, and this loop
+    // turns it into pixels every frame. That keeps the gesture free of any
+    // timed await (a restricted-suspend-scope trap) and keeps scrolling while
+    // the finger rests on the border without producing a single move event.
+    var edgeScrollPx by remember { mutableFloatStateOf(0f) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            val speed = edgeScrollPx
+            if (speed != 0f) gridState.dispatchRawDelta(speed)
+            kotlinx.coroutines.delay(16)
+        }
+    }
 
     LaunchedEffect(hasAccess, items.size, exhausted, loading) {
         if (!hasAccess || loading || loadingMore || exhausted) return@LaunchedEffect
@@ -864,20 +884,6 @@ private fun GalleryPane(
                     )
                 }
             }
-            TextButton(
-                onClick = {
-                    multiSelect = !multiSelect
-                    swept.clear()
-                },
-            ) {
-                Text(
-                    text = stringResource(
-                        if (multiSelect) R.string.media_mode_scroll else R.string.media_mode_select,
-                    ),
-                    style = MaterialTheme.typography.labelLarge,
-                    color = if (multiSelect) SelectAccent else MaterialTheme.colorScheme.onSurface,
-                )
-            }
             Box {
                 IconButton(onClick = { showOverflow = true }) {
                     Icon(
@@ -916,16 +922,14 @@ private fun GalleryPane(
             }
         }
 
-        if (multiSelect) {
-            Text(
-                text = stringResource(R.string.media_multi_hint),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 2.dp),
-            )
-        }
+        Text(
+            text = stringResource(R.string.media_multi_hint),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 2.dp),
+        )
 
         if (partial) {
             Row(
@@ -988,56 +992,121 @@ private fun GalleryPane(
             else -> LazyVerticalGrid(
                 columns = GridCells.Fixed(GRID_COLUMNS),
                 state = gridState,
-                userScrollEnabled = !multiSelect,
+                // [T-1.77-attach-drag-only] No scroll/select toggle any more:
+                // the grid never scrolls itself. A press on a photo paints the
+                // marquee, and holding at the top/bottom edge scrolls the grid
+                // while the range follows.
+                userScrollEnabled = false,
                 contentPadding = PaddingValues(horizontal = 8.dp),
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .pointerInput(multiSelect) {
-                        fun hitAt(position: Offset): MediaEntry? {
-                            val idx = gridIndexAt(gridState, position)
-                            return latestItems.value.getOrNull(idx)
-                        }
+                    .pointerInput(Unit) {
+                        val edgeBand = 64.dp.toPx()
 
-                        // The press is taken with requireUnconsumed = false:
-                        // every cell's clickable eats the DOWN, and a stock
-                        // drag detector waits for an unconsumed one - that is
-                        // why 1.70-1.72 never started at all.
-                        awaitEachGesture {
-                            val down = awaitFirstDown(requireUnconsumed = false)
-                            if (!multiSelect) return@awaitEachGesture
-                            val start = hitAt(down.position) ?: return@awaitEachGesture
-                            val startSelected =
-                                latestSelection.value.any { it.id == start.id }
-                            // Paint with the opposite of the first photo's
-                            // state: start on an empty cell to select, start on
-                            // a picked one to clear. Crossing a cell a second
-                            // time puts it back, so dragging back over the
-                            // sweep undoes it.
-                            val paintTo = !startSelected
-                            val origin = HashMap<Long, Boolean>()
-                            origin[start.id] = startSelected
-                            latestToggle.value(start, paintTo)
-                            while (true) {
-                                val event = awaitPointerEvent()
-                                val change = event.changes.firstOrNull { it.id == down.id }
-                                    ?: break
-                                if (!change.pressed) {
-                                    change.consume()
-                                    break
-                                }
-                                change.consume()
-                                val entry = hitAt(change.position) ?: continue
-                                val before = origin[entry.id]
-                                if (before == null) {
-                                    origin[entry.id] = latestSelection.value
-                                        .any { it.id == entry.id }
-                                    latestToggle.value(entry, paintTo)
-                                } else {
-                                    latestToggle.value(entry, before)
-                                    origin.remove(entry.id)
+                        fun atIndex(position: Offset): Int =
+                            gridIndexAt(gridState, position)
+                                .takeIf { it in itemsState.value.indices } ?: -1
+
+                        /**
+                         * [T-1.77-attach-marquee] Repaint the rectangle between
+                         * the anchor cell and the finger's cell. Everything
+                         * inside it takes the drag's state, everything that
+                         * falls out of it reverts to what the composer holds —
+                         * that is what makes dragging back un-pick cell by cell,
+                         * with the anchor cell as the fixed corner.
+                         */
+                        fun paint(anchor: Int, focus: Int, to: Boolean) {
+                            if (anchor < 0 || focus < 0) return
+                            val list = itemsState.value
+                            val picked = preselectedState.value
+                            val aRow = anchor / GRID_COLUMNS
+                            val aCol = anchor % GRID_COLUMNS
+                            val fRow = focus / GRID_COLUMNS
+                            val fCol = focus % GRID_COLUMNS
+                            val target = LinkedHashMap<Long, Int>()
+                            var badge = picked.size
+                            for (r in minOf(aRow, fRow)..maxOf(aRow, fRow)) {
+                                for (c in minOf(aCol, fCol)..maxOf(aCol, fCol)) {
+                                    val entry = list.getOrNull(r * GRID_COLUMNS + c) ?: continue
+                                    val committed = picked.containsKey(entry.uri.toString())
+                                    if (to) {
+                                        if (committed) continue
+                                        if (badge >= maxSelection) continue
+                                        badge++
+                                        target[entry.id] = badge
+                                    } else if (committed) {
+                                        target[entry.id] = 0
+                                    }
                                 }
                             }
+                            // One snapshot write per move; Compose recomposes
+                            // only the cells that read this map.
+                            if (optimistic.keys != target.keys) {
+                                optimistic.clear()
+                                optimistic.putAll(target)
+                            }
+                        }
+
+                        /** Finger-up: hand the whole delta over in one call. */
+                        fun commit() {
+                            if (optimistic.isEmpty()) return
+                            val list = itemsState.value
+                            val added = optimistic.entries
+                                .filter { it.value > 0 }
+                                .sortedBy { it.value }
+                                .mapNotNull { e -> list.firstOrNull { it.id == e.key } }
+                            val removed = optimistic.entries
+                                .filter { it.value == 0 }
+                                .mapNotNull { e -> list.firstOrNull { it.id == e.key }?.uri }
+                            optimistic.clear()
+                            commitState.value(added, removed)
+                        }
+
+                        awaitEachGesture {
+                            val down = awaitFirstDown(
+                                requireUnconsumed = false,
+                                pass = PointerEventPass.Initial,
+                            )
+                            val anchor = atIndex(down.position)
+                            if (anchor < 0) return@awaitEachGesture
+                            // Consuming the DOWN kills the cell's own click, so
+                            // one press can never both paint and toggle.
+                            down.consume()
+                            val to = !preselectedState.value
+                                .containsKey(itemsState.value[anchor].uri.toString())
+                            var focus = anchor
+                            var last = down.position
+                            paint(anchor, focus, to)
+
+                            fun edgeSpeed(position: Offset): Float {
+                                val height = size.height.toFloat()
+                                val fromTop = edgeBand - position.y
+                                val fromBottom = position.y - (height - edgeBand)
+                                val depth = maxOf(fromTop, fromBottom)
+                                if (depth <= 0f) return 0f
+                                val strength = (depth / edgeBand).coerceIn(0f, 1f)
+                                val step = 14.dp.toPx() * strength
+                                return if (fromTop > fromBottom) -step else step
+                            }
+
+                            try {
+                                while (true) {
+                                    val event = awaitPointerEvent(PointerEventPass.Main)
+                                    val change = event.changes
+                                        .firstOrNull { it.id == down.id } ?: break
+                                    change.consume()
+                                    if (!change.pressed) break
+                                    last = change.position
+                                    edgeScrollPx = edgeSpeed(last)
+                                    val moved = atIndex(last)
+                                    if (moved >= 0) focus = moved
+                                    paint(anchor, focus, to)
+                                }
+                            } finally {
+                                edgeScrollPx = 0f
+                            }
+                            commit()
                         }
                     },
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -1046,7 +1115,7 @@ private fun GalleryPane(
                 items(items, key = { it.id }) { entry ->
                     MediaCell(
                         entry = entry,
-                        selectedIndex = selectedIndexById[entry.id] ?: 0,
+                        selectedIndex = optimistic[entry.id] ?: committedOrder[entry.id] ?: 0,
                         onClick = { onToggle(entry) },
                     )
                 }
@@ -1076,14 +1145,14 @@ private fun GalleryPane(
             Text(
                 text = stringResource(
                     R.string.media_gallery_counter,
-                    selection.size,
+                    committedCount + optimistic.count { it.value > 0 },
                     maxSelection,
                 ),
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.weight(1f),
             )
-            if (selection.isNotEmpty()) {
+            if (committedCount > 0) {
                 TextButton(onClick = onClearSelection) {
                     Text(
                         stringResource(R.string.media_gallery_clear),

@@ -131,11 +131,18 @@
     <string name="a11y_repair_failed">恢复失败——请到系统设置中开启</string>
     <string name="a11y_repair_footer_shizuku">每次应用被强行停止，Android 都会移除无障碍授权，且不会自动恢复。Shizuku 可以直接写回该授权。</string>
     <string name="a11y_repair_footer_manual">每次应用被强行停止，Android 都会移除无障碍授权，且不会自动恢复。安装并授权 Shizuku 后，今后可一键恢复。</string>
+    <string name="composer_fullscreen_title">编辑</string>
+    <string name="composer_fullscreen_done">完成</string>
+    <string name="composer_expand_a11y">放大输入框</string>
+    <string name="agent_notif_thinking">思考中</string>
+    <string name="agent_notif_generating">生成回复</string>
+    <string name="agent_notif_idle">待命</string>
+    <string name="agent_notif_stop">停止</string>
     <string name="bg_service_notification_title">Minis Agent 运行中</string>
     <string name="bg_service_notification_text">%1$s | %2$s | %3$s</string>
-    <string name="bg_service_notification_text_running">%1$s | %2$s</string>
+    <string name="bg_service_notification_text_running">%2$s · %1$s</string>
     <string name="bg_service_notification_title_completed">任务已完成</string>
-    <string name="bg_service_notification_text_completed">%1$s | 用时 %2$s</string>
+    <string name="bg_service_notification_text_completed">%1$s · 用时 %2$s</string>
     <string name="bg_service_stop_action">停止</string>
     <!-- [T-vd-island-resident] 虚拟屏活动、无 agent 任务时的常驻岛副标题 -->
     <string name="vd_island_running">虚拟屏运行中</string>

@@ -526,6 +526,8 @@ internal sealed class FlatChatItem {
         val messageId: String,
         val usage: ChatTokenUsage,
         val completedAt: Long?,
+        // [T-1.77-usage-line] Model that answered, from the row's snapshot.
+        val modelName: String? = null,
     ) : FlatChatItem() {
         override val key = "usage:$messageId"
         override val contentType = "usage"
@@ -1049,7 +1051,7 @@ internal fun buildFlatChatItems(
         // not finished.
         message.tokenUsage?.let { u ->
             if (!message.isStreaming) {
-                out.add(dedupe(FlatChatItem.AssistantUsage(message.id, u, message.completedAt)))
+                out.add(dedupe(FlatChatItem.AssistantUsage(message.id, u, message.completedAt, message.modelName)))
             }
         }
     }

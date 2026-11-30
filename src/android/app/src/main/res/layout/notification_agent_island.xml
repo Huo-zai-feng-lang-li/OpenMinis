@@ -47,15 +47,36 @@
             android:layout_weight="1"
             android:orientation="vertical">
 
-            <TextView
-                android:id="@+id/notification_island_title"
+            <!-- [T-1.77-notif-chronometer] The title row carries a system
+                 Chronometer, not a text we rewrite: the framework ticks it
+                 once a second inside the system process, so the card stays
+                 live with zero notify() traffic. -->
+            <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:maxLines="1"
-                android:ellipsize="end"
-                android:textColor="@color/notification_island_title"
-                android:textSize="16sp"
-                android:textStyle="bold" />
+                android:baselineAligned="true"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:id="@+id/notification_island_title"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:maxLines="1"
+                    android:ellipsize="end"
+                    android:textColor="@color/notification_island_title"
+                    android:textSize="16sp"
+                    android:textStyle="bold" />
+
+                <Chronometer
+                    android:id="@+id/notification_island_clock"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="8dp"
+                    android:textColor="@color/notification_island_subtitle"
+                    android:textSize="12sp"
+                    android:visibility="gone" />
+            </LinearLayout>
 
             <TextView
                 android:id="@+id/notification_island_subtitle"

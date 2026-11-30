@@ -125,8 +125,24 @@ internal fun ChatViewModel.addAttachment(attachment: InputAttachment) {
     _attachments.value = _attachments.value + attachment
 }
 
+/**
+ * [T-1.77-attach-batch] One write for a whole marquee gesture. The sheet
+ * commits on finger-up, so a 40-cell sweep must not emit 40 states.
+ */
+internal fun ChatViewModel.addAttachments(items: List<InputAttachment>) {
+    if (items.isEmpty()) return
+    _attachments.value = _attachments.value + items
+}
+
 internal fun ChatViewModel.removeAttachment(id: String) {
     _attachments.value = _attachments.value.filter { it.id != id }
+}
+
+/** [T-1.77-attach-batch] Mirror of [addAttachments], for the un-pick half. */
+internal fun ChatViewModel.removeAttachmentsByIds(ids: List<String>) {
+    if (ids.isEmpty()) return
+    val doomed = ids.toSet()
+    _attachments.value = _attachments.value.filterNot { it.id in doomed }
 }
 
 internal fun ChatViewModel.clearAttachments() {

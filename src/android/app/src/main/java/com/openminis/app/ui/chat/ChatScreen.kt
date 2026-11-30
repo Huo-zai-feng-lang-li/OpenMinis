@@ -36,6 +36,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Compress
+import androidx.compose.material.icons.filled.OpenInFull
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.VerticalAlignTop
@@ -912,6 +913,10 @@ fun ChatScreen(
     var inputFieldValue by remember {
         mutableStateOf(androidx.compose.ui.text.input.TextFieldValue(""))
     }
+    // [T-1.77-composer-fullscreen] The full-screen editor shares the very same
+    // TextFieldValue as the composer, so there is nothing to sync on open or
+    // close — typing in either place IS typing in the other.
+    var showFullscreenComposer by remember { mutableStateOf(false) }
     // T217-2: suppress IME commits arriving briefly after send. clearFocus
     // triggers finishComposingText, which makes voice/Pinyin IMEs commit
     // their pending candidate back through onValueChange even after we
@@ -1275,26 +1280,32 @@ fun ChatScreen(
         AttachSheet(
             maxSelection = ATTACHMENT_PICK_LIMIT,
             onDismiss = { showMediaGallery = false },
-            onPick = { uris -> attachPickedUris(uris) },
-            // [T-android-attach-immediate] Picking a cell appends to the composer
-            // right away; unpicking inside the sheet pulls it back out.
-            // Build the attachment straight from the MediaStore row: no
-            // ContentResolver round-trips on the main thread per tap.
-            onSelect = { entry ->
-                viewModel.addAttachment(
-                    InputAttachment(
-                        fileName = entry.name,
-                        uri = entry.uri,
-                        mimeType = entry.mimeType,
-                        kind = if (entry.isVideo) InputAttachment.Kind.DOCUMENT
-                        else InputAttachment.Kind.IMAGE,
-                    ),
+            // [T-1.77-attach-ssot] The composer's attachments ARE the sheet's
+            // selection: uri → 1-based badge. Close and reopen, or remove a
+            // chip above the keyboard, and the grid follows.
+            preselected = attachments.mapIndexed { index, a ->
+                a.uri.toString() to (index + 1)
+            }.toMap(),
+            // [T-1.77-attach-batch] A whole drag arrives at finger-up, as one
+            // list, in display order — never one callback per cell per frame.
+            onSelect = { entries ->
+                viewModel.addAttachments(
+                    entries.map { entry ->
+                        InputAttachment(
+                            fileName = entry.name,
+                            uri = entry.uri,
+                            mimeType = entry.mimeType,
+                            kind = if (entry.isVideo) InputAttachment.Kind.DOCUMENT
+                            else InputAttachment.Kind.IMAGE,
+                        )
+                    },
                 )
             },
-            onDeselect = { uri ->
-                viewModel.attachments.value
-                    .firstOrNull { it.uri == uri }
-                    ?.let { viewModel.removeAttachment(it.id) }
+            onDeselect = { uris ->
+                val current = viewModel.attachments.value
+                viewModel.removeAttachmentsByIds(
+                    uris.mapNotNull { uri -> current.firstOrNull { it.uri == uri }?.id },
+                )
             },
             onTakePhoto = {
                 showMediaGallery = false
@@ -5374,7 +5385,11 @@ fun ChatScreen(
                                         enter = androidx.compose.animation.fadeIn(),
                                         exit = androidx.compose.animation.fadeOut(),
                                     ) {
-                                        UsageCapsule(usage = item.usage, completedAt = item.completedAt)
+                                        UsageCapsule(
+                                            usage = item.usage,
+                                            completedAt = item.completedAt,
+                                            modelName = item.modelName,
+                                        )
                                     }
                                 }
                             }
@@ -7422,9 +7437,87 @@ fun ChatScreen(
                                         horizontal = 12.dp,
                                         vertical = 7.dp,
                                     ),
+                                    // [T-1.77-composer-fullscreen] Top-right
+                                    // expand affordance: the composer is a
+                                    // 6-line box, long text deserves the whole
+                                    // screen. 16 dp glyph keeps it from
+                                    // competing with the text.
+                                    trailingIcon = {
+                                        IconButton(
+                                            onClick = { showFullscreenComposer = true },
+                                            modifier = Modifier.size(28.dp),
+                                        ) {
+                                            Icon(
+                                                Icons.Default.OpenInFull,
+                                                contentDescription = stringResource(R.string.composer_expand_a11y),
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
+                                                modifier = Modifier.size(15.dp),
+                                            )
+                                        }
+                                    },
                                 )
                             },
                         )
+                    }
+
+                    // [T-1.77-composer-fullscreen] Full-screen editor: the
+                    // same TextFieldValue, the same viewModel text, a whole
+                    // screen of room. Nothing is copied in or out, so closing
+                    // the dialog can never lose (or duplicate) a character.
+                    if (showFullscreenComposer) {
+                        val fullscreenFocus = remember { androidx.compose.ui.focus.FocusRequester() }
+                        androidx.compose.ui.window.Dialog(
+                            onDismissRequest = { showFullscreenComposer = false },
+                            properties = androidx.compose.ui.window.DialogProperties(
+                                usePlatformDefaultWidth = false,
+                                decorFitsSystemWindows = true,
+                            ),
+                        ) {
+                            androidx.compose.material3.Surface(
+                                modifier = Modifier.fillMaxSize(),
+                                color = MaterialTheme.colorScheme.surface,
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .imePadding()
+                                        .padding(horizontal = 20.dp, vertical = 10.dp),
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Text(
+                                            stringResource(R.string.composer_fullscreen_title),
+                                            style = MaterialTheme.typography.titleMedium,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        TextButton(onClick = { showFullscreenComposer = false }) {
+                                            Text(stringResource(R.string.composer_fullscreen_done))
+                                        }
+                                    }
+                                    BasicTextField(
+                                        value = inputFieldValue,
+                                        onValueChange = { tfv ->
+                                            inputFieldValue = tfv
+                                            viewModel.setInputText(tfv.text)
+                                        },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .weight(1f)
+                                            .focusRequester(fullscreenFocus),
+                                        textStyle = MaterialTheme.typography.bodyLarge.copy(
+                                            fontSize = 17.sp,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                        ),
+                                        cursorBrush = androidx.compose.ui.graphics.SolidColor(
+                                            MaterialTheme.colorScheme.primary,
+                                        ),
+                                    )
+                                }
+                            }
+                            LaunchedEffect(Unit) { fullscreenFocus.requestFocus() }
+                        }
                     }
 
                     // Button row below text field (iOS layout: + / ... mic send)

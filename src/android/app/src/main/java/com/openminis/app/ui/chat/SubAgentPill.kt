@@ -36,6 +36,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -69,6 +70,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
+import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -435,7 +437,7 @@ private fun SubAgentPillCard(
                     .shadow(6.dp, CircleShape, clip = false, ambientColor = Color.Black.copy(alpha = 0.08f), spotColor = Color.Black.copy(alpha = 0.08f))
                     .background(MaterialTheme.colorScheme.surface, CircleShape)
                     .background(accent.copy(alpha = 0.06f), CircleShape)
-                    .border(0.75.dp, accent.copy(alpha = 0.28f), CircleShape)
+                    .border(1.dp, accent.copy(alpha = 0.5f), CircleShape)
                     .combinedClickable(
                         onClick = onOpen,
                         onLongClick = {
@@ -473,9 +475,22 @@ private fun SubAgentPillCard(
                         Text(
                             "$total",
                             fontSize = 11.sp,
+                            // [T-1.77-pill-badge] Digits have no descender, so
+                            // the font's bottom padding (and the default line
+                            // height) pushed them visibly low in the 20 dp
+                            // disc. A tight line box plus no font padding puts
+                            // the glyph's optical centre on the disc's centre.
+                            lineHeight = 11.sp,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.surface,
                             maxLines = 1,
+                            softWrap = false,
+                            textAlign = TextAlign.Center,
+                            style = TextStyle(
+                                fontFeatureSettings = "tnum",
+                                platformStyle = PlatformTextStyle(includeFontPadding = false),
+                            ),
+                            modifier = Modifier.fillMaxWidth(),
                         )
                     }
                 }
@@ -776,7 +791,7 @@ private fun SubAgentPillRing(running: Boolean, accent: Color) {
             val stroke = 2.5.dp.toPx()
             val inset = stroke / 2
             drawCircle(accent.copy(alpha = 0.15f))
-            drawCircle(accent.copy(alpha = 0.18f), radius = size.minDimension / 2 - inset, style = Stroke(stroke))
+            drawCircle(accent.copy(alpha = 0.4f), radius = size.minDimension / 2 - inset, style = Stroke(stroke))
             if (running) {
                 drawArc(
                     color = accent,

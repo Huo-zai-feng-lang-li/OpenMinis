@@ -1615,7 +1615,7 @@ internal fun HelperTranscript(
                             enter = androidx.compose.animation.fadeIn(),
                             exit = androidx.compose.animation.fadeOut(),
                         ) {
-                            UsageCapsule(item.usage, item.completedAt)
+                            UsageCapsule(item.usage, item.modelName)
                         }
                     }
                 }

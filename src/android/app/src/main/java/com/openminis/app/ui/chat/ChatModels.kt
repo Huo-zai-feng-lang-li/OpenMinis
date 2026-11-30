@@ -116,6 +116,12 @@ data class ChatTokenUsage(
     val cacheCreationTokens: Int,
     val cacheReadTokens: Int,
     val latestContextTokens: Int,
+    /**
+     * [T-1.77-usage-line] Wall-clock ms the turn spent producing the reply.
+     * `turnMs` when the row carries it, else `streamMs` (the older key, which
+     * only covers model streaming); null when neither exists.
+     */
+    val durationMs: Long? = null,
 ) {
     companion object {
         fun parse(json: String?): ChatTokenUsage? {
@@ -128,6 +134,8 @@ data class ChatTokenUsage(
                     cacheCreationTokens = o.optInt("cacheCreationTokens", 0),
                     cacheReadTokens = o.optInt("cacheReadTokens", 0),
                     latestContextTokens = o.optInt("latestContextTokens", 0),
+                    durationMs = o.optLong("turnMs", 0L).takeIf { it > 0 }
+                        ?: o.optLong("streamMs", 0L).takeIf { it > 0 },
                 )
                 // An all-zero row carries nothing worth a capsule.
                 if (u.inputTokens == 0 && u.outputTokens == 0 &&
@@ -199,6 +207,13 @@ data class ChatMessage(
     // only when usage is present.
     val tokenUsage: ChatTokenUsage? = null,
     val completedAt: Long? = null,
+    /**
+     * [T-1.77-usage-line] The model that actually answered this turn, from the
+     * message row's write-time snapshot (`model_display_name`). Null for user
+     * rows, a still-streaming bubble, and rows written before the column
+     * existed — the line simply omits it then.
+     */
+    val modelName: String? = null,
 ) {
     /**
      * [T-bridge-message-ui-leak-android] True when this UI message is the
