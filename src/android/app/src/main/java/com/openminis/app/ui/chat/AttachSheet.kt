@@ -27,6 +27,7 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -103,6 +104,7 @@ import com.openminis.app.logging.AppLogger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * [T-android-media-gallery] The composer's attach sheet, rebuilt to match the
@@ -985,52 +987,92 @@ private fun GalleryPane(
                 columns = GridCells.Fixed(GRID_COLUMNS),
                 state = gridState,
                 userScrollEnabled = !multiSelect,
+                contentPadding = PaddingValues(horizontal = 8.dp),
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .padding(horizontal = 8.dp)
                     .pointerInput(multiSelect) {
                         fun hitAt(position: Offset): MediaEntry? {
                             val idx = gridIndexAt(gridState, position)
                             return latestItems.value.getOrNull(idx)
                         }
 
-                        fun addAt(position: Offset) {
-                            val entry = hitAt(position) ?: return
+                        fun isSelected(entry: MediaEntry) =
+                            latestSelection.value.any { it.id == entry.id }
+
+                        fun select(entry: MediaEntry?) {
+                            if (entry == null) return
                             if (swept.add(entry.id)) latestToggle.value(entry, true)
                         }
 
-                        if (multiSelect) {
-                            // Scroll is off, so nothing can out-bid us for the
-                            // drag: sweeping starts on the first touch point.
-                            detectDragGestures(
-                                onDragStart = { pos ->
-                                    swept.clear()
-                                    addAt(pos)
-                                },
-                                onDrag = { change, _ ->
-                                    change.consume()
-                                    addAt(change.position)
-                                },
-                                onDragEnd = { swept.clear() },
-                                onDragCancel = { swept.clear() },
-                            )
-                        } else {
-                            detectDragGesturesAfterLongPress(
-                                onDragStart = { swept.clear() },
-                                onDrag = { change, _ ->
-                                    change.consume()
-                                    val idx = gridIndexAt(gridState, change.position)
-                                    if (idx >= 0) {
-                                        val entry = latestItems.value.getOrNull(idx)
-                                        if (entry != null && swept.add(entry.id)) {
-                                            latestToggle.value(entry, true)
+                        // One gesture, three ways in, all decided before we
+                        // consume anything:
+                        //   * drag that starts on an already-picked photo keeps
+                        //     sweeping - tap one photo, then just drag the rest
+                        //   * hold still for the long-press timeout also sweeps
+                        //   * everything else stays a scroll
+                        // The press is taken with requireUnconsumed = false
+                        // because every cell's clickable eats it, and a stock
+                        // drag detector waits for an *unconsumed* down - that
+                        // is why 1.70-1.72 never started.
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            val startEntry = hitAt(down.position)
+                            val startedSelected =
+                                startEntry != null && isSelected(startEntry)
+
+                            if (!multiSelect) {
+                                val waitMs = if (startedSelected) {
+                                    60_000L
+                                } else {
+                                    viewConfiguration.longPressTimeoutMillis
+                                }
+                                val verdict = withTimeoutOrNull(waitMs) {
+                                    while (true) {
+                                        val event = awaitPointerEvent()
+                                        val change = event.changes
+                                            .firstOrNull { it.id == down.id }
+                                            ?: return@withTimeoutOrNull 0
+                                        if (!change.pressed) return@withTimeoutOrNull 0
+                                        if ((change.position - down.position)
+                                                .getDistance() > viewConfiguration.touchSlop
+                                        ) {
+                                            return@withTimeoutOrNull 1
                                         }
                                     }
-                                },
-                                onDragEnd = { swept.clear() },
-                                onDragCancel = { swept.clear() },
-                            )
+                                    @Suppress("UNREACHABLE_CODE")
+                                    2
+                                }
+                                when (verdict) {
+                                    0 -> return@awaitEachGesture
+                                    1 -> if (!startedSelected) return@awaitEachGesture
+                                }
+                            }
+
+                            swept.clear()
+                            if (!startedSelected) select(startEntry)
+                            var moved = false
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == down.id }
+                                    ?: break
+                                if (!change.pressed) {
+                                    change.consume()
+                                    break
+                                }
+                                if (!moved &&
+                                    (change.position - down.position).getDistance() >
+                                    viewConfiguration.touchSlop
+                                ) {
+                                    moved = true
+                                }
+                                change.consume()
+                                select(hitAt(change.position))
+                            }
+                            if (!moved && multiSelect && startedSelected && startEntry != null) {
+                                latestToggle.value(startEntry, false)
+                            }
+                            swept.clear()
                         }
                     },
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
