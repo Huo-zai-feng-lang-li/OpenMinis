@@ -700,6 +700,10 @@ private fun CollapsedPane(
                 val stripHolder = androidx.compose.runtime.rememberUpdatedState(strip)
                 val pickedHolder = androidx.compose.runtime.rememberUpdatedState(preselected)
                 val commitHolder = androidx.compose.runtime.rememberUpdatedState(onCommit)
+                // Same stale-closure trap as the full grid: the tap must reach
+                // the latest `toggle`, not the one alive when the strip was
+                // first composed with an empty selection.
+                val tapHolder = androidx.compose.runtime.rememberUpdatedState(onTapEntry)
                 LazyVerticalGrid(
                     columns = GridCells.Fixed(GRID_COLUMNS),
                     state = stripState,
@@ -720,7 +724,11 @@ private fun CollapsedPane(
                             // No scrolling at this height, so no edge band.
                             onEdgeSpeed = {},
                             onDragState = { stripDrag[0] = it },
-                            onTap = onTapEntry,
+                            // A quick upward flick still promotes the sheet to
+                            // full screen; a slow drag across the strip picks a
+                            // range instead.
+                            onSwipeUp = onSwipeUp,
+                            onTap = { entry -> tapHolder.value(entry) },
                             onCommit = { added, removed -> commitHolder.value(added, removed) },
                         ),
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -852,6 +860,11 @@ private fun GalleryPane(
     val context = LocalContext.current
     val gridState = rememberLazyGridState()
     var showOverflow by remember { mutableStateOf(false) }
+    // [T-1.78-tap-stale] The marquee is installed once (pointerInput(Unit)),
+    // so a callback captured at that moment would keep the sheet's first
+    // composition forever: with an empty selection every tap re-picked the
+    // cell and nothing could ever be un-picked. Route the tap through a holder.
+    val toggleState = androidx.compose.runtime.rememberUpdatedState(onToggle)
 
     val committedCount = preselected.size
     // id → 1-based badge number for cells the composer already holds.
@@ -1058,7 +1071,7 @@ private fun GalleryPane(
                         optimistic = optimistic,
                         onEdgeSpeed = { edgeScrollPx = it },
                         onDragState = {},
-                        onTap = onToggle,
+                        onTap = { entry -> toggleState.value(entry) },
                         onCommit = { added, removed -> commitState.value(added, removed) },
                     ),
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -1146,6 +1159,12 @@ private fun Modifier.marqueeGridSelection(
     optimistic: androidx.compose.runtime.snapshots.SnapshotStateMap<Long, Int>,
     onEdgeSpeed: (Float) -> Unit,
     onDragState: (Boolean) -> Unit,
+    /**
+     * [T-1.78-attach-strip-flick] Set only where an upward flick means
+     * "promote the sheet": a fast up-fling expands instead of painting a
+     * one-column selection. Null in the full grid, which has nowhere to go.
+     */
+    onSwipeUp: (() -> Unit)? = null,
     onTap: (MediaEntry) -> Unit,
     onCommit: (added: List<MediaEntry>, removed: List<Uri>) -> Unit,
 ): Modifier = this.pointerInput(Unit) {
@@ -1215,7 +1234,16 @@ private fun Modifier.marqueeGridSelection(
         val to = !pickedOf().containsKey(entry.uri.toString())
         var focus = anchor
         var travelled = 0f
-        paint(anchor, focus, to)
+        // [T-1.78-attach-strip-flick] Nothing is painted until the finger has
+        // actually travelled a slop: a tap must not flash a badge, and a flick
+        // must not flash a column on its way to full screen.
+        var painting = false
+        // [T-1.78-attach-strip-flick] A drag that leaves the strip through its
+        // TOP edge is a pull-up, not a selection: by then the finger is over
+        // the blocks row, so arming expand costs nothing.
+        var pulledUp = false
+        val tracker = androidx.compose.ui.input.pointer.util.VelocityTracker()
+        tracker.addPosition(down.uptimeMillis, down.position)
 
         fun edgeSpeed(position: Offset): Float {
             val height = size.height.toFloat()
@@ -1233,19 +1261,38 @@ private fun Modifier.marqueeGridSelection(
                 val event = awaitPointerEvent(PointerEventPass.Main)
                 val change = event.changes.firstOrNull { it.id == down.id } ?: break
                 change.consume()
+                // Track the UP sample too: the fling calculator needs two
+                // points even for a tap that never moved.
+                tracker.addPosition(change.uptimeMillis, change.position)
                 if (!change.pressed) break
                 travelled += (change.position - change.previousPosition).getDistance()
-                onEdgeSpeed(edgeSpeed(change.position))
+                if (onSwipeUp != null && !pulledUp &&
+                    change.position.y < -24.dp.toPx()
+                ) {
+                    pulledUp = true
+                    optimistic.clear()
+                }
+                if (pulledUp) continue
                 val moved = atIndex(change.position)
                 if (moved >= 0) focus = moved
+                if (!painting && travelled >= viewConfiguration.touchSlop) painting = true
+                if (!painting) continue
+                onEdgeSpeed(edgeSpeed(change.position))
                 paint(anchor, focus, to)
             }
         } finally {
             onEdgeSpeed(0f)
             onDragState(false)
         }
-        // A press that never travelled is a tap, not a one-cell marquee.
-        if (travelled < 12.dp.toPx()) {
+        val fling = tracker.calculateVelocity()
+        val flicksUp = fling.y < -900f && -fling.y > kotlin.math.abs(fling.x) * 1.4f
+        if (onSwipeUp != null && (flicksUp || pulledUp)) {
+            // A quick upward flick — or a pull past the strip's top edge — is
+            // the sheet's expand gesture, not a pick.
+            optimistic.clear()
+            onSwipeUp()
+        } else if (travelled < 12.dp.toPx()) {
+            // A press that never travelled is a tap, not a one-cell marquee.
             optimistic.clear()
             onTap(entry)
         } else {
