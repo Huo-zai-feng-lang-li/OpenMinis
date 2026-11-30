@@ -1521,15 +1521,9 @@ class AgentForegroundService : Service() {
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
 
-        // [T-island-dark-card] No Stop action row on the card: the user
-        // wants a minimal dark card (icon + title + subtitle); stopping
+        // [T-1.78-notif-no-stop] No action row and no Stop: the card is one
+        // glance — icon, action title, detail line, ticking clock. Stopping
         // happens in the app (the sub-agent pill / the chat).
-
-        // [T-1.77-notif-stop] Stop lives in the notification's ACTION area —
-        // the single collapsed row stays icon + title + subtitle, and Android
-        // reveals actions when the row is expanded. No custom button on the
-        // card, which is what "默认折叠在通知里面" asks for.
-        builder.addAction(0, getString(R.string.agent_notif_stop), stopPendingIntent)
 
         // [T-1.77-notif-no-progress] No indeterminate bar: a tool is
         // open-ended, so the bar only ever read as a stalled download. The
@@ -1544,9 +1538,10 @@ class AgentForegroundService : Service() {
      * Notification.Builder (androidx.core 1.15 lacks these APIs). Requires
      * API >= 36 — callers gate on Build.VERSION.SDK_INT before invoking.
      *
-     * Uses Notification.ProgressStyle with an indeterminate segment while a
-     * tool is running (tools are open-ended: shell/browser/a11y rarely report
-     * determinate progress), and requests promotion via FLAG_PROMOTED_ONGOING.
+     * Uses the native Notification.Builder (androidx.core 1.15 lacks these
+     * APIs), no ProgressStyle: the title carries the action, the subtext the
+     * detail, and the system chronometer the elapsed time. Requires API >= 36
+     * — callers gate on Build.VERSION.SDK_INT before invoking.
      */
     @androidx.annotation.RequiresApi(Build.VERSION_CODES.BAKLAVA)
     private fun buildPromotedNotification(
@@ -1696,8 +1691,7 @@ class AgentForegroundService : Service() {
         // the same number would contradict it.
         if (shortCritical != null) builder.setShortCriticalText(shortCritical)
 
-        // [T-1.77-notif-stop] Same Stop action as the compat branch.
-        builder.addAction(0, getString(R.string.agent_notif_stop), stopIntent)
+        // [T-1.78-notif-no-stop] Same as the compat branch: no action row.
 
         // [T-island-dark-card] No custom RemoteViews on the promoted card and
         // no progress rail: title + subtitle + system chronometer only.

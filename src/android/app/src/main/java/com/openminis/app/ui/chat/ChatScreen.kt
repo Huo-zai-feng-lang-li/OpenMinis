@@ -620,9 +620,8 @@ fun ChatScreen(
     // Callers needing the full history (compact / fork / regenerate / send)
     // continue to read viewModel.messages directly inside the VM.
     val messages by viewModel.uiMessages.collectAsState()
-    // [T-android-usage-capsule-style] Which replies currently show their usage
-    // capsule. Empty by default — it is revealed by tapping the reply's tail.
-    val revealedUsageIds by viewModel.revealedUsageIds.collectAsState()
+    // [T-1.78-usage-always] The usage line no longer needs a reveal set to be
+    // read; the ViewModel keeps it for the classic renderer only.
     val hasOlderMessages by viewModel.hasOlderMessages.collectAsState()
     val isStreaming by viewModel.isStreaming.collectAsState()
     // [T-android-jankdiag] Tag frame summaries with "a reply is streaming".
@@ -1283,9 +1282,14 @@ fun ChatScreen(
             // [T-1.77-attach-ssot] The composer's attachments ARE the sheet's
             // selection: uri → 1-based badge. Close and reopen, or remove a
             // chip above the keyboard, and the grid follows.
-            preselected = attachments.mapIndexed { index, a ->
-                a.uri.toString() to (index + 1)
-            }.toMap(),
+            // [T-1.78-attach-jank] Remembered so a composer recomposition
+            // (every streamed token) cannot hand the sheet a fresh map and
+            // re-arm its whole grid mid-animation.
+            preselected = remember(attachments) {
+                attachments.mapIndexed { index, a ->
+                    a.uri.toString() to (index + 1)
+                }.toMap()
+            },
             // [T-1.77-attach-batch] A whole drag arrives at finger-up, as one
             // list, in display order — never one callback per cell per frame.
             onSelect = { entries ->
@@ -5361,35 +5365,18 @@ fun ChatScreen(
                             }
                             // [T-android-usage-capsule-time] Same composable the
                             // classic renderer uses, so the two paths cannot drift.
-                            // [T-android-usage-capsule-style] Hidden until the
-                            // user taps the blank strip at the end of the reply,
-                            // matching iOS. The item still occupies its slot so
-                            // there is something to tap; only the capsule inside
-                            // it fades in and out.
+                            // [T-1.78-usage-always] The usage line is part of
+                            // every finished reply now — elapsed · in → out ·
+                            // model — instead of an easter egg behind a blank
+                            // tap.
                             is FlatChatItem.AssistantUsage -> {
-                                val msgId = originalMessageId(item.messageId)
-                                val shown = msgId in revealedUsageIds
-                                // [T-android-usage-capsule-blank-tap-margin]
-                                // Dismiss-only, exact bounds (UsageCapsuleRow):
-                                // hidden, the zero-height row used to catch taps
-                                // ~24dp above it through the 48dp touch-target
-                                // expansion and reveal the capsule beside the
-                                // reply's last line, bypassing every rule.
-                                UsageCapsuleRow(
-                                    shown = shown,
-                                    onToggle = { viewModel.toggleUsageCapsule(msgId) },
+                                androidx.compose.foundation.layout.Box(
                                     modifier = Modifier.fillMaxWidth(),
                                 ) {
-                                    androidx.compose.animation.AnimatedVisibility(
-                                        visible = shown,
-                                        enter = androidx.compose.animation.fadeIn(),
-                                        exit = androidx.compose.animation.fadeOut(),
-                                    ) {
-                                        UsageCapsule(
-                                            usage = item.usage,
-                                            modelName = item.modelName,
-                                        )
-                                    }
+                                    UsageCapsule(
+                                        usage = item.usage,
+                                        modelName = item.modelName,
+                                    )
                                 }
                             }
                             is FlatChatItem.AssistantError -> InlineErrorBanner(

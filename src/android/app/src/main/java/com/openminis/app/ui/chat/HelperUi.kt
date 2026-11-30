@@ -1536,12 +1536,8 @@ internal fun HelperTranscript(
 ) {
     val messages by vm.messages.collectAsState()
     val streaming by vm.streamingById.collectAsState()
-    // [T-android-usage-capsule-tint] The capsule is tap-to-reveal here too.
-    // This renderer showed it unconditionally, so a child transcript carried a
-    // permanent stats line under every reply while the main chat kept it
-    // hidden — the same easter egg behaving differently depending on which
-    // screen you were on.
-    val revealedUsage by vm.revealedUsageIds.collectAsState()
+    // [T-1.78-usage-always] The capsule is unconditional everywhere now, so
+    // the child transcript and the main chat agree by construction.
     // [T-android-row-keys-stable] Same as the main list: rows of a message
     // seen live here stay split, so the reversed list keeps its anchor.
     val liveMessageTracker = remember(vm) { LiveMessageTracker() }
@@ -1595,28 +1591,14 @@ internal fun HelperTranscript(
                 is FlatChatItem.AssistantTyping -> TypingIndicator()
                 is FlatChatItem.AssistantError -> InlineErrorBanner(item.error)
                 is FlatChatItem.AssistantUsage -> {
-                    // Strip the "#n" the flattener appends to keep duplicate
-                    // keys unique (ChatFlatItems dedupe): the toggle is keyed
-                    // by MESSAGE, so the suffix would make a re-rendered row
-                    // toggle a different id than the one the tap set.
-                    val msgId = item.messageId.substringBefore('#')
-                    // [T-android-usage-capsule-blank-tap-margin] Dismiss-only, exact
-                    // bounds (UsageCapsuleRow); revealing is the text's job.
-                    val shown = msgId in revealedUsage
-                    UsageCapsuleRow(
-                        shown = shown,
-                        onToggle = { vm.toggleUsageCapsule(msgId) },
+                    // [T-1.78-usage-always] Always visible once the turn ends:
+                    // a footnote, not a hidden panel.
+                    androidx.compose.foundation.layout.Box(
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(min = 12.dp),
                     ) {
-                        androidx.compose.animation.AnimatedVisibility(
-                            visible = shown,
-                            enter = androidx.compose.animation.fadeIn(),
-                            exit = androidx.compose.animation.fadeOut(),
-                        ) {
-                            UsageCapsule(item.usage, item.modelName)
-                        }
+                        UsageCapsule(item.usage, item.modelName)
                     }
                 }
                 is FlatChatItem.AssistantLegacyContent -> UsageTapBandRowScope(messageId = item.messageId, inFinalTextBlock = true, isLastRow = true) {

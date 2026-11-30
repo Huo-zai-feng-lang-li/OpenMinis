@@ -559,19 +559,10 @@ internal fun AssistantMessageView(
             InlineErrorBanner(error = message.error, onRetry = onRetry)
         }
 
-        // [T-android-usage-capsule-time] Last line of the turn, after the error
-        // banner: the usage belongs to the run as a whole, including a run that
-        // ended badly.
-        // Same !isStreaming gate the flat path applies, so both renderers
-        // reveal the capsule at the same moment.
-        //
-        // [T-android-usage-capsule-style] Revealed only while the user has
-        // toggled this message on. The tap that sets it lives in the flat
-        // renderer, which is the path that actually runs; this legacy view
-        // honours the same state so a future revival cannot regress to the
-        // always-visible footer.
+        // [T-1.78-usage-always] Always on for a finished turn — the line is
+        // info, not an easter egg. Both renderers now agree on that.
         AnimatedVisibility(
-            visible = !message.isStreaming && revealed,
+            visible = !message.isStreaming,
             enter = fadeIn(),
             exit = fadeOut(),
         ) {
