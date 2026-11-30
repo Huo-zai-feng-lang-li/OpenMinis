@@ -1,0 +1,391 @@
+package com.openminis.app.speech.doubao
+
+import android.content.Context
+import android.util.Log
+import java.io.File
+import java.io.FileOutputStream
+import java.lang.reflect.Field
+import java.lang.reflect.Method
+import java.lang.reflect.Proxy
+import java.net.HttpURLConnection
+import java.net.URL
+import java.nio.charset.StandardCharsets
+import java.util.Locale
+import java.util.UUID
+
+/**
+ * 豆包（输入法）流式 ASR 引擎的独立封装。
+ *
+ * 纯反射调用 `com.mammon.audiosdk.*`，所以编译期不依赖 dex 里的任何类；
+ * dex 从 assets 解出后用 [dalvik.system.DexClassLoader] 挂载，
+ * native 库走 APK 的 jniLibs（见 README 的“接入步骤”）。
+ *
+ * 线程模型：[start] / [feed] / [stop] 都会阻塞（取 token、建连、flush），
+ * 调用方必须在工作线程上用，回调线程由 SDK 决定，本类只做事件翻译。
+ */
+internal class DoubaoAsr(private val appContext: Context) {
+
+    companion object {
+        private const val TAG = "DoubaoAsr"
+        private const val TOKEN_URL = "https://ime.doubao.com/api/v1/user/get_config"
+        private const val APP_KEY = "OrnqKvSSrs"
+        private const val WS_URL = "wss://frontierx-audio-ime.doubao.com/api/v1/ws"
+        private const val ASSET_DEX = "doubao-asr/sami-sdk.dex"
+
+        /** 进程内只装一次；失败后不再重试，避免每次说话都等一次 IO。 */
+        @Volatile private var installed = false
+        @Volatile private var installFailed = false
+        @Volatile private var sdkLoader: ClassLoader? = null
+
+        @Synchronized
+        fun ensureInstalled(context: Context): Boolean {
+            if (installed) return true
+            if (installFailed) return false
+            return try {
+                val app = context.applicationContext
+                val dex = File(app.codeCacheDir, "doubao-asr/sami-sdk.dex")
+                if (!dex.exists() || dex.length() == 0L) {
+                    dex.parentFile?.mkdirs()
+                    app.assets.open(ASSET_DEX).use { input ->
+                        FileOutputStream(dex).use { out -> input.copyTo(out, 64 * 1024) }
+                    }
+                }
+                sdkLoader = dalvik.system.DexClassLoader(
+                    dex.absolutePath,
+                    null,
+                    app.applicationInfo.nativeLibraryDir,
+                    app.classLoader,
+                )
+                // 触发 SDK 静态块：SpeechAudioLoader.load() + createSAMICoreBridge()
+                Class.forName("com.mammon.audiosdk.SAMICore", true, sdkLoader)
+                installed = true
+                true
+            } catch (t: Throwable) {
+                Log.e(TAG, "install failed", t)
+                installFailed = true
+                false
+            }
+        }
+
+        fun isSupported(): Boolean =
+            android.os.Build.SUPPORTED_ABIS.contains("arm64-v8a") &&
+                android.os.Build.VERSION.SDK_INT >= 26
+    }
+
+    /** 回调；都在 SDK 线程上，调用方自己切线程。 */
+    interface Listener {
+        fun onPartial(text: String)
+        fun onFinal(text: String)
+        fun onError(code: Int, message: String?)
+    }
+
+    private var core: Any? = null
+    private var block: Any? = null
+    private var audioBin: Any? = null
+    private var audioBinArray: Any? = null
+    private var clsBlock: Class<*>? = null
+    @Volatile private var running = false
+
+    @Volatile private var pending = StringBuilder()
+    @Volatile private var lastText: String = ""
+
+    /**
+     * 建连。返回 0 表示成功；非 0 见 [Listener.onError]。
+     * 阻塞：内部有一次 HTTPS 取 token。
+     */
+    fun start(listener: Listener): Int {
+        if (!ensureInstalled(appContext)) return -10
+        val loader = sdkLoader ?: return -10
+        return try {
+            val token = TokenCache.get(appContext)
+            val did = TokenCache.deviceId(appContext)
+
+            val clsCore = loader.loadClass("com.mammon.audiosdk.SAMICore")
+            clsBlock = loader.loadClass("com.mammon.audiosdk.structures.SAMICoreBlock")
+            val clsBin = loader.loadClass("com.mammon.audiosdk.structures.SAMICoreAudioBin")
+            val clsIdentify = loader.loadClass("com.mammon.audiosdk.enums.SAMICoreIdentify")
+            val clsDataType = loader.loadClass("com.mammon.audiosdk.enums.SAMICoreDataType")
+
+            val param = buildParam(loader, token, did)
+            val coreObj = clsCore.getDeclaredConstructor().newInstance()
+
+            // 监听器：SDK 用接口回调，语言层用动态代理接住
+            val iface = loader.loadClass("com.mammon.audiosdk.SAMICoreCallBackListener")
+            val proxy = Proxy.newProxyInstance(loader, arrayOf(iface)) { _, method, args ->
+                if (method.name == "onMessageReceived" && args != null && args.size >= 2) {
+                    dispatch(args[0], args[1], listener)
+                }
+                null
+            }
+            coreObj.javaClass.getMethod("setListener", iface).invoke(coreObj, proxy)
+
+            val identify = enumOf(clsIdentify, "SAMICoreIdentify_Streaming_ASR_V2")
+            val rc = coreObj.javaClass
+                .getMethod("SAMICoreCreateHandleByIdentify", clsIdentify, Any::class.java)
+                .invoke(coreObj, identify, param) as Int
+            if (rc != 0) {
+                listener.onError(rc, "createHandle rc=$rc")
+                return rc
+            }
+
+            val blk = clsBlock!!.getDeclaredConstructor().newInstance()
+            val bin = clsBin.getDeclaredConstructor().newInstance()
+            setField(blk, "dataType", enumOf(clsDataType, "SAMICoreDataType_AudioBin"))
+            setField(blk, "numberAudioData", 1)
+
+            core = coreObj
+            block = blk
+            audioBin = bin
+            audioBinArray = java.lang.reflect.Array.newInstance(clsBin, 1)
+            pending = StringBuilder()
+            lastText = ""
+            running = true
+            0
+        } catch (t: Throwable) {
+            Log.e(TAG, "start failed", t)
+            listener.onError(-11, t.message)
+            -11
+        }
+    }
+
+    /** 送一帧 PCM（16k / mono / s16le），建议 20ms = 640 字节。 */
+    fun feed(pcm: ByteArray): Int {
+        if (!running) return -3
+        val c = core ?: return -3
+        return try {
+            setField(audioBin!!, "audioData", pcm)
+            (audioBinArray as Array<Any>)[0] = audioBin!!
+            setField(block!!, "audioData", audioBinArray)
+            c.javaClass
+                .getMethod("SAMICoreProcess", clsBlock!!, clsBlock!!)
+                .invoke(c, block, null) as Int
+        } catch (t: Throwable) {
+            Log.w(TAG, "feed failed: ${t.message}")
+            -4
+        }
+    }
+
+    /** 收尾；最终结果通过 [Listener.onFinal] 回来。 */
+    fun stop() {
+        if (!running) return
+        running = false
+        val c = core ?: return
+        try {
+            setField(audioBin!!, "audioData", ByteArray(0))
+            (audioBinArray as Array<Any>)[0] = audioBin!!
+            setField(block!!, "audioData", audioBinArray)
+            c.javaClass.getMethod("SAMICoreProcess", clsBlock!!, clsBlock!!).invoke(c, block, null)
+        } catch (_: Throwable) {
+        }
+        try {
+            c.javaClass.getMethod("SAMICoreDestroyHandle").invoke(c)
+        } catch (_: Throwable) {
+        }
+        core = null
+    }
+
+    fun cancel() {
+        running = false
+        val c = core ?: return
+        try {
+            c.javaClass.getMethod("SAMICoreDestroyHandle").invoke(c)
+        } catch (_: Throwable) {
+        }
+        core = null
+    }
+
+    fun bestText(): String = lastText
+
+    // ── 回调翻译 ─────────────────────────────────────────────────────────
+
+    private fun dispatch(event: Any?, blk: Any?, listener: Listener) {
+        val name = event?.toString().orEmpty()
+        val text = extractText(blk)
+        when {
+            name.contains("GetResulted") || name.contains("TaskResponse") -> {
+                if (!text.isNullOrEmpty()) {
+                    lastText = text
+                    listener.onPartial(text)
+                }
+            }
+            name.contains("Finished") -> {
+                listener.onFinal(if (!text.isNullOrEmpty()) text else lastText)
+            }
+            name.contains("Failed") -> {
+                listener.onError(-2, name)
+            }
+        }
+    }
+
+    private fun extractText(blk: Any?): String? {
+        if (blk == null) return null
+        val extra = getField(blk, "extra") as? String
+        if (!extra.isNullOrEmpty()) {
+            pickJsonText(extra)?.let { return it }
+        }
+        val data = getField(blk, "data") as? ByteArray
+        if (data != null && data.isNotEmpty()) {
+            return String(data, StandardCharsets.UTF_8)
+        }
+        return null
+    }
+
+    private fun pickJsonText(json: String): String? {
+        for (key in arrayOf("\"text\"", "\"result\"", "\"transcript\"", "\"rec_text\"")) {
+            val i = json.indexOf(key)
+            if (i < 0) continue
+            val colon = json.indexOf(':', i + key.length)
+            if (colon < 0) continue
+            val q1 = json.indexOf('"', colon + 1)
+            if (q1 < 0) continue
+            val sb = StringBuilder()
+            var j = q1 + 1
+            while (j < json.length) {
+                val ch = json[j]
+                if (ch == '\\') {
+                    j++
+                    if (j < json.length) sb.append(json[j])
+                } else if (ch == '"') {
+                    break
+                } else {
+                    sb.append(ch)
+                }
+                j++
+            }
+            val s = sb.toString()
+            if (s.isNotEmpty() && s != "null") return s
+        }
+        return null
+    }
+
+    // ── 参数 ────────────────────────────────────────────────────────────
+
+    private fun buildParam(loader: ClassLoader, token: String, did: String): Any {
+        val cls = loader.loadClass("com.mammon.audiosdk.structures.SAMICoreAsrContextCreateParameter")
+        val p = cls.getDeclaredConstructor().newInstance()
+        val tokenType = loader.loadClass("com.mammon.audiosdk.enums.SAMICoreTokenType")
+        setField(p, "url", WS_URL)
+        setField(p, "appKey", APP_KEY)
+        setField(p, "token", token)
+        setField(p, "tokenType", enumOf(tokenType, "TOKEN_TO_C_D"))
+        setField(
+            p, "header",
+            "{\"proto-version\":\"v2\",\"sdk-version\":\"2\",\"x-tt-e-k\":\"$did\",\"x-tt-token\":\"$token\"}",
+        )
+        setField(p, "taskId", UUID.randomUUID().toString())
+        setField(p, "format", "speech_opus")
+        setField(p, "sampleRate", 16000)
+        setField(p, "channel", 1)
+        setField(p, "enable_punctuation", 1)
+        setField(p, "enable_audio_cache", 1)
+        setField(p, "audio_cache_size", 320000)
+        setField(p, "retry_mode", 1)
+        setField(p, "retry_count", 7)
+        setField(p, "max_retry_time_ms", 9500)
+        setField(p, "retry_interval_time_ms", intArrayOf(200, 400, 800, 1000))
+        setField(p, "connect_timeout", 4000)
+        setField(p, "finish_wait_timeout", 3000)
+        setField(p, "max_buffer_count", 15000)
+        setField(p, "enable_net_transport_compress", 1)
+        setField(p, "frame_time_ms", 20)
+        setField(p, "extra", "{}")
+
+        val clsCommon = loader.loadClass("com.mammon.audiosdk.structures.SAMICoreAppCommonParameter")
+        val common = clsCommon.getDeclaredConstructor().newInstance()
+        setField(common, "appId", 401734)
+        setField(common, "fpId", 0x435)
+        setField(common, "deviceId", did)
+        setField(common, "devicePlatform", 1)
+        setField(common, "appVersion", "1.5.7")
+        setField(common, "appUpdateVersion", "0x5fd9d82")
+        setField(common, "appChannel", "googleplay")
+        setField(p, "appCommonParameter", common)
+        return p
+    }
+
+    // ── 反射工具 ────────────────────────────────────────────────────────
+
+    private fun setField(target: Any, name: String, value: Any?) {
+        findField(target.javaClass, name)?.apply { isAccessible = true; set(target, value) }
+    }
+
+    private fun getField(target: Any, name: String): Any? =
+        findField(target.javaClass, name)?.apply { isAccessible = true }?.get(target)
+
+    private fun findField(cls: Class<*>, name: String): Field? {
+        var c: Class<*>? = cls
+        while (c != null) {
+            try {
+                return c.getDeclaredField(name)
+            } catch (_: NoSuchFieldException) {
+                c = c.superclass
+            }
+        }
+        return null
+    }
+
+    private fun enumOf(cls: Class<*>, name: String): Any =
+        cls.enumConstants.first { (it as Enum<*>).name == name }
+}
+
+/** token 短缓存：JWT 24h，进程内复用即可；跨进程靠 SharedPreferences。 */
+internal object TokenCache {
+    private const val PREF = "doubao_asr"
+    private const val KEY_TOKEN = "token"
+    private const val KEY_TOKEN_AT = "token_at"
+    private const val KEY_DID = "did"
+    private const val TTL_MS = 20L * 60 * 60 * 1000
+
+    fun deviceId(context: Context): String {
+        val sp = context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+        sp.getString(KEY_DID, null)?.let { return it }
+        val did = buildString {
+            append("76")
+            repeat(14) { append((0..9).random()) }
+        }
+        sp.edit().putString(KEY_DID, did).apply()
+        return did
+    }
+
+    @Synchronized
+    fun get(context: Context): String {
+        val sp = context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+        val cached = sp.getString(KEY_TOKEN, null)
+        val at = sp.getLong(KEY_TOKEN_AT, 0L)
+        if (!cached.isNullOrEmpty() && System.currentTimeMillis() - at < TTL_MS) return cached
+        val fresh = fetch(context)
+        sp.edit().putString(KEY_TOKEN, fresh).putLong(KEY_TOKEN_AT, System.currentTimeMillis()).apply()
+        return fresh
+    }
+
+    private fun fetch(context: Context): String {
+        val did = deviceId(context)
+        val body = """{"sami_app_key":"OrnqKvSSrs","uid":"","did":"$did",""" +
+            """"app_name":"com.bytedance.android.doubaoime","app_version":"1.5.7",""" +
+            """"sdk_version":"","platform":"android","experience_improve":false}"""
+        val conn = URL("https://ime.doubao.com/api/v1/user/get_config").openConnection() as HttpURLConnection
+        conn.requestMethod = "POST"
+        conn.connectTimeout = 8000
+        conn.readTimeout = 8000
+        conn.doOutput = true
+        conn.setRequestProperty("Content-Type", "application/json")
+        conn.setRequestProperty("X-Api-App-Key", "OrnqKvSSrs")
+        conn.setRequestProperty("app_id", "401734")
+        conn.setRequestProperty("app_version", "1.5.7")
+        conn.setRequestProperty("os_type", "Android")
+        conn.outputStream.use { it.write(body.toByteArray(StandardCharsets.UTF_8)) }
+        val code = conn.responseCode
+        val text = (if (code >= 400) conn.errorStream else conn.inputStream)
+            ?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() }.orEmpty()
+        if (code != 200) throw IllegalStateException("token http $code: $text")
+        val marker = "\"sami_token\""
+        val i = text.indexOf(marker)
+        if (i < 0) throw IllegalStateException("no sami_token in response")
+        val q1 = text.indexOf('"', text.indexOf(':', i) + 1)
+        val q2 = text.indexOf('"', q1 + 1)
+        if (q1 < 0 || q2 < 0) throw IllegalStateException("malformed token json")
+        val token = text.substring(q1 + 1, q2)
+        if (token.isEmpty()) throw IllegalStateException("empty token")
+        return token
+    }
+}

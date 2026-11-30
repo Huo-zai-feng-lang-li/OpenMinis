@@ -171,6 +171,9 @@ object SpeechRecognitionManager {
         prefs = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
         engines.clear()
+        // [doubao-asr] 排在第一位 ⇒ pickDefaultEngineId() 在 arm64 机器上会默认选中它。
+        // 想保留系统识别为默认，把这一行移到 ProviderSpeechRecognitionEngine 之后即可。
+        engines.add(DoubaoSpeechRecognitionEngine(appContext))
         engines.add(SystemSpeechRecognitionEngine(appContext))
         engines.add(ProviderSpeechRecognitionEngine(appContext))
 

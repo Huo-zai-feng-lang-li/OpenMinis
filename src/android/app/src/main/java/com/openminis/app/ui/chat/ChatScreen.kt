@@ -1,5 +1,7 @@
 package com.openminis.app.ui.chat
 
+import com.openminis.app.ui.chat.voice.PulsingDot
+import com.openminis.app.ui.chat.voice.holdToTalk
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
@@ -6799,6 +6801,38 @@ fun ChatScreen(
                     // InlineVoiceInputView). The legacy in-composer waveform
                     // branch below only serves captures started OUTSIDE the
                     // panel (none today, kept as a safety net).
+                    // [doubao-asr] 按住输入框说话的状态必须挂在分支外面：
+                    // 一开始录音 SpeechRecognitionManager 就进入 RECORDING，
+                    // 若状态定义在下面的文本分支里，分支一换组件就被销毁，
+                    // 手势协程被取消、onStop 永远等不到，麦克风会一直开着。
+                    var holdToTalkPrefix by remember { mutableStateOf("") }
+                    var holdToTalkActive by remember { mutableStateOf(false) }
+                    val startHoldToTalk: () -> Unit = start@{
+                        if (holdToTalkActive || inputText.isNotBlank()) return@start
+                        coroutineScope.launch {
+                            if (!ensureMicPermissionFlow()) return@launch
+                            holdToTalkPrefix = inputText
+                            holdToTalkActive = true
+                            com.openminis.app.speech.SpeechRecognitionManager.startRecording(
+                                onPartialOrFinal = { text, _ ->
+                                    viewModel.setInputText(holdToTalkPrefix + text)
+                                },
+                                onError = { error, message ->
+                                    holdToTalkActive = false
+                                    android.util.Log.w(
+                                        "DoubaoASR",
+                                        "hold-to-talk failed: $error $message",
+                                    )
+                                },
+                            )
+                        }
+                    }
+                    val stopHoldToTalk: () -> Unit = {
+                        if (holdToTalkActive) {
+                            holdToTalkActive = false
+                            com.openminis.app.speech.SpeechRecognitionManager.stopRecording()
+                        }
+                    }
                     if (com.openminis.app.ui.chat.voice.VoiceModePrefs.isVoiceActive) {
                         // [T-readaloud-volume-bar] The read-aloud volume is no
                         // longer a standing row here: it opens above the TTS
@@ -6833,7 +6867,7 @@ fun ChatScreen(
                             contextUsageHint = contextUsageHint,
                             onEditProvider = onEditProviderClick,
                         )
-                    } else if (recIsRecording) {
+                    } else if (recIsRecording && !holdToTalkActive) {
                         val levels by com.openminis.app.speech.SpeechRecognitionManager
                             .audioLevels.collectAsState()
                         val partial by com.openminis.app.speech.SpeechRecognitionManager
@@ -7021,6 +7055,33 @@ fun ChatScreen(
                             }
                             true
                         }
+                        // [doubao-asr] 按住说话时的实时动画：波形取 SDK 每帧回传的
+                        // audioLevels，尾随一句「松手结束」，让用户知道手指该什么时候抬。
+                        if (holdToTalkActive) {
+                            val holdLevels by com.openminis.app.speech.SpeechRecognitionManager
+                                .audioLevels.collectAsState()
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 12.dp, end = 12.dp, top = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                PulsingDot()
+                                Spacer(modifier = Modifier.width(8.dp))
+                                AudioWaveformView(
+                                    levels = holdLevels,
+                                    modifier = Modifier.weight(1f),
+                                    barColor = Color.Red.copy(alpha = 0.8f),
+                                    heightDp = 22,
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = stringResource(R.string.composer_hold_to_talk_hint),
+                                    fontSize = 12.sp,
+                                    color = ChatColors.secondaryText,
+                                )
+                            }
+                        }
                         BasicTextField(
                             value = inputFieldValue,
                             onValueChange = { tfv ->
@@ -7165,6 +7226,11 @@ fun ChatScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .heightIn(min = 25.dp)
+                                .holdToTalk(
+                                    enabled = inputText.isBlank(),
+                                    onStart = startHoldToTalk,
+                                    onStop = stopHoldToTalk,
+                                )
                                 .focusRequester(inputFocusRequester)
                                 .onFocusChanged {
                                     // [T-android-composer-placeholder-rotation]

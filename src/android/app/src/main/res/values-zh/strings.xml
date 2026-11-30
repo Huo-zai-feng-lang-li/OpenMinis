@@ -2612,4 +2612,5 @@
     <string name="media_gallery_collapse">收起</string>
     <string name="media_gallery_album_count">%1$d 项</string>
     <string name="media_gallery_confirm">添加</string>
+    <string name="composer_hold_to_talk_hint">松手结束</string>
 </resources>

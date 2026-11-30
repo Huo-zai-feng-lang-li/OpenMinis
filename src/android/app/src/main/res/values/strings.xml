@@ -2815,4 +2815,5 @@
     <string name="media_gallery_collapse">Minimize</string>
     <string name="media_gallery_album_count">%1$d items</string>
     <string name="media_gallery_confirm">Attach</string>
+    <string name="composer_hold_to_talk_hint">Release to finish</string>
 </resources>
