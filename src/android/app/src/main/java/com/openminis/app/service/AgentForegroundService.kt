@@ -1498,9 +1498,9 @@ class AgentForegroundService : Service() {
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(smallIcon)
             .setLargeIcon(islandLargeIcon())
-            // [T-island-dark-card] Same dark card on the compat path.
-            .setCustomContentView(islandCardViews(titleText, collapsedText, smallIcon, clock))
-            .setCustomBigContentView(islandCardViews(titleText, collapsedText, smallIcon, clock))
+            // [T-1.81-notif-theme-card] 用户要求通知别再是那块黑底卡片：去掉自定义的
+            // RemoteViews（notification_agent_island 的深色底板），交回系统默认卡片。
+            // 系统卡片跟随 App / 系统的深浅色，锁屏和通知中心都不会再出现一块黑砖。
             .setContentTitle(titleText)
             .setContentText(collapsedText)
             .setStyle(NotificationCompat.BigTextStyle().bigText(collapsedText))
@@ -1784,40 +1784,6 @@ class AgentForegroundService : Service() {
      * launcher icon, centre-cropped to a square and shown where a media card
      * shows artwork. Decoded once per process.
      */
-    /**
-     * [T-island-dark-card] The dark shade card: the repo's
-     * notification_agent_island layout (rounded dark plate, icon tile,
-     * title, subtitle) via RemoteViews. The blue progress line and the
-     * Stop row stay GONE on purpose - minimal and dark, per the user.
-     */
-    private fun islandCardViews(
-        title: String,
-        subtitle: String,
-        iconRes: Int,
-        clock: NotificationClock,
-    ): android.widget.RemoteViews {
-        val rv = android.widget.RemoteViews(applicationContext.packageName, R.layout.notification_agent_island)
-        rv.setImageViewResource(R.id.notification_island_icon, iconRes)
-        rv.setTextViewText(R.id.notification_island_title, title)
-        rv.setTextViewText(R.id.notification_island_subtitle, subtitle)
-        rv.setViewVisibility(R.id.notification_island_progress, android.view.View.GONE)
-        rv.setViewVisibility(R.id.notification_island_stop, android.view.View.GONE)
-        // [T-1.77-notif-chronometer] RemoteViews owns a real Chronometer: the
-        // system process ticks it locally, so the card shows seconds without
-        // this service posting a single update. Completed freezes at whenMs
-        // (started=false), running counts up, waiting counts down.
-        if (clock.showWhen) {
-            rv.setViewVisibility(R.id.notification_island_clock, android.view.View.VISIBLE)
-            rv.setChronometer(R.id.notification_island_clock, clock.whenMs, null, clock.usesChronometer)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                rv.setChronometerCountDown(R.id.notification_island_clock, clock.countDown)
-            }
-        } else {
-            rv.setViewVisibility(R.id.notification_island_clock, android.view.View.GONE)
-        }
-        return rv
-    }
-
     private fun islandLargeIcon(): android.graphics.Bitmap? {
         islandLargeIconCache?.let { return it }
         val bmp = runCatching {

@@ -32,6 +32,15 @@ internal class DoubaoAsr(private val appContext: Context) {
         private const val WS_URL = "wss://frontierx-audio-ime.doubao.com/api/v1/ws"
         private const val ASSET_DEX = "doubao-asr/sami-sdk.dex"
 
+        /**
+         * mammon 的 `SAMICore` 静态块会调 `SpeechAudioLoader.load()` 和
+         * `createSAMICoreBridge()`，但这两个类只被引用、没有定义在 sami-sdk.dex 里
+         * （它们属于豆包 App 的另一份 dex，原版实现还拖进 librarian / mira / 日志一堆东西）。
+         * 这里补一个同名的极简实现，只做 mammon 真正需要的事：加载 libaudioeffect.so，
+         * 返回 SAMICoreHostBridge。必须和 sami-sdk.dex 进同一个 ClassLoader。
+         */
+        private const val ASSET_LOADER_DEX = "doubao-asr/sami-loader-stub.dex"
+
         /** 进程内只装一次；失败后不再重试，避免每次说话都等一次 IO。 */
         @Volatile private var installed = false
         @Volatile private var installFailed = false
@@ -48,20 +57,20 @@ internal class DoubaoAsr(private val appContext: Context) {
             if (installFailed) return false
             return try {
                 val app = context.applicationContext
-                val dex = File(app.codeCacheDir, "doubao-asr/sami-sdk.dex")
-                if (!dex.exists() || dex.length() == 0L) {
-                    dex.parentFile?.mkdirs()
-                    app.assets.open(ASSET_DEX).use { input ->
-                        FileOutputStream(dex).use { out -> input.copyTo(out, 64 * 1024) }
-                    }
-                }
+                val dir = File(app.codeCacheDir, "doubao-asr")
+                val stub = copyAsset(app, ASSET_LOADER_DEX, File(dir, "sami-loader-stub.dex"))
+                val dex = copyAsset(app, ASSET_DEX, File(dir, "sami-sdk.dex"))
                 // Android 14 起禁止从可写位置加载 dex：
                 // SecurityException: Writable dex file '...' is not allowed.
                 // 把文件降成只读（0444）就满足校验；每次启动都调一次，防止
                 // 老版本留下的可写拷贝继续挡路。
+                stub.setReadOnly()
                 dex.setReadOnly()
+                // 两条路径用 File.pathSeparator 拼成一个 dexPath，DexClassLoader 会在
+                // 同一个 ClassLoader 里同时看到 stub 和 SDK —— 跨 ClassLoader 的话
+                // stub 解析不到 mammon 的 SAMICoreBridge/SAMICoreHostBridge。
                 sdkLoader = dalvik.system.DexClassLoader(
-                    dex.absolutePath,
+                    stub.absolutePath + File.pathSeparator + dex.absolutePath,
                     null,
                     app.applicationInfo.nativeLibraryDir,
                     app.classLoader,
@@ -73,14 +82,18 @@ internal class DoubaoAsr(private val appContext: Context) {
             } catch (t: Throwable) {
                 installError = "${t.javaClass.simpleName}: ${t.message}"
                 Log.e(TAG, "install failed", t)
-                // 退一步：完全不落盘，直接从内存加载同一个 dex。
+                // 退一步：完全不落盘，从内存加载同样两份 dex（API 27+ 支持数组构造器）。
                 return try {
                     val app = context.applicationContext
-                    val bytes = app.assets.open(ASSET_DEX).use { it.readBytes() }
-                    val buffer = java.nio.ByteBuffer.allocateDirect(bytes.size)
-                    buffer.put(bytes)
-                    buffer.position(0)
-                    sdkLoader = dalvik.system.InMemoryDexClassLoader(buffer, app.classLoader)
+                    val buffers = arrayOf(
+                        directBuffer(app.assets.open(ASSET_LOADER_DEX).use { it.readBytes() }),
+                        directBuffer(app.assets.open(ASSET_DEX).use { it.readBytes() }),
+                    )
+                    if (android.os.Build.VERSION.SDK_INT >= 27) {
+                        sdkLoader = dalvik.system.InMemoryDexClassLoader(buffers, app.classLoader)
+                    } else {
+                        throw IllegalStateException("in-memory dex needs API 27")
+                    }
                     Class.forName("com.mammon.audiosdk.SAMICore", true, sdkLoader)
                     installError = null
                     installed = true
@@ -95,6 +108,22 @@ internal class DoubaoAsr(private val appContext: Context) {
                 }
             }
         }
+
+        private fun copyAsset(app: Context, asset: String, target: File): File {
+            if (!target.exists() || target.length() == 0L) {
+                target.parentFile?.mkdirs()
+                app.assets.open(asset).use { input ->
+                    FileOutputStream(target).use { out -> input.copyTo(out, 64 * 1024) }
+                }
+            }
+            return target
+        }
+
+        private fun directBuffer(bytes: ByteArray): java.nio.ByteBuffer =
+            java.nio.ByteBuffer.allocateDirect(bytes.size).apply {
+                put(bytes)
+                position(0)
+            }
 
         fun isSupported(): Boolean =
             android.os.Build.SUPPORTED_ABIS.contains("arm64-v8a") &&

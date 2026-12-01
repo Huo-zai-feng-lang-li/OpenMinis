@@ -74,3 +74,18 @@ rm -f src/android/app/src/main/jniLibs/arm64-v8a/lib{audioeffect,sscronet,ttbori
   3. 长按触发瞬间给 LongPress 触感反馈；12s 未进 RECORDING、松手后 6s 仍 FINISHING 都由看门狗收摊。
   4. `holdToTalkActive` 保持到 final/error，避免 FINISHING 期间旧的波形分支抢走 composer。
 - 新增字符串：`composer_hold_to_talk_starting/_finishing/_denied/_failed`（values + values-zh）。
+
+## v4：补缺失类 + 通知去掉黑底（2026-12-01）
+- 真机 v3 报 `NoClassDefFoundError: Failed resolution of: Lcom/...`。
+- 根因：`sami-sdk.dex`（= 豆包 App 16.0.0 的 classes27.dex）里 `com.mammon.audiosdk.SAMICore`
+  静态块调用 `com.bytedance.speech.speechaudio.SpeechAudioLoader.load()/createSAMICoreBridge()`，
+  但该类只被引用、不在本 dex；原实现位于豆包 App 的 classes23.dex，且依赖 librarian / mira / 日志等一堆类。
+- 处理：读原实现（jadx）后确认 mammon 只需要三件事——`getInstance()`、`load()`（加载
+  `libaudioeffect.so`）、`createSAMICoreBridge()`（返回 `SAMICoreHostBridge`）。用 smali 写了
+  2 KB 的同名替身类，汇编成 `assets/doubao-asr/sami-loader-stub.dex`；与 `sami-sdk.dex`
+  用 `File.pathSeparator` 拼成一个 dexPath 交给同一个 `DexClassLoader`（跨 loader 会解析不到
+  mammon 的 bridge 类型）。内存兜底同样改成两份 ByteBuffer（API 27+）。
+- 通知：用户要求不要黑底卡片。移除 `AgentForegroundService` compat 分支的自定义 RemoteViews
+  （`notification_agent_island` 深色底板），交回系统默认卡片，跟随 App/系统深浅色；
+  同时删掉不再使用的 `islandCardViews()`。
+- 失败提示 `maxLines` 2 → 4，长类名不再被截断。
