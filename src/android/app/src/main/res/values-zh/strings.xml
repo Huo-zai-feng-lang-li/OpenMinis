@@ -2613,4 +2613,8 @@
     <string name="media_gallery_album_count">%1$d 项</string>
     <string name="media_gallery_confirm">添加</string>
     <string name="composer_hold_to_talk_hint">松手结束</string>
+    <string name="composer_hold_to_talk_starting">正在连接…</string>
+    <string name="composer_hold_to_talk_finishing">正在识别…</string>
+    <string name="composer_hold_to_talk_denied">需要麦克风权限</string>
+    <string name="composer_hold_to_talk_failed">语音启动失败：%1$s</string>
 </resources>

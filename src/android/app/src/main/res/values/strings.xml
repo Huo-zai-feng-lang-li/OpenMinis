@@ -2816,4 +2816,8 @@
     <string name="media_gallery_album_count">%1$d items</string>
     <string name="media_gallery_confirm">Attach</string>
     <string name="composer_hold_to_talk_hint">Release to finish</string>
+    <string name="composer_hold_to_talk_starting">Connecting…</string>
+    <string name="composer_hold_to_talk_finishing">Recognizing…</string>
+    <string name="composer_hold_to_talk_denied">Microphone permission is required</string>
+    <string name="composer_hold_to_talk_failed">Voice input failed: %1$s</string>
 </resources>

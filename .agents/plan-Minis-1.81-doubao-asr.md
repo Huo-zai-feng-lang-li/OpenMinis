@@ -59,3 +59,18 @@ rm -rf src/android/app/src/main/java/com/openminis/app/speech/doubao \
        src/android/app/src/main/assets/doubao-asr
 rm -f src/android/app/src/main/jniLibs/arm64-v8a/lib{audioeffect,sscronet,ttboringssl,ttcrypto,iesapplogger,ttffmpeg,bytenn}.so
 ```
+
+## v2：真机「按了没反应」修复（2026-11-30 晚）
+- 现象：真机长按输入卡，无任何动画。
+- 定位：手势原本挂在 `BasicTextField` 的 modifier 上，而输入卡可视高度 ≈97dp，文本行只有 ≈28dp；
+  按在卡内文本行以下的空白/内边距区域时，长按事件到不了文本控件 —— 手感就是「死按没反应」。
+  另有一处静默失败：`SpeechRecognitionManager.startRecording` 在无引擎/上一轮未收尾时只打日志、
+  不回调 `onError`，UI 会永远停在「正在连接」且没有任何反馈。
+- 改法：
+  1. `holdToTalk` 移到最后整块输入卡的外层 `Box`（`enabled = inputText.isBlank()`，只观察不消费，
+     卡内 + / `/` / 发送按钮照常可点；输入框非空时整条手势不启用，所以不会和发送键长按选「回车行为」打架）。
+  2. 状态提升到 composer 分支外，并加显式阶段文案：正在连接 → 松手结束 → 正在识别；失败时红字
+     显示 `语音启动失败：<原因>` 3.5s（没引擎 / 权限 / install failed / connect timeout / recognize timeout）。
+  3. 长按触发瞬间给 LongPress 触感反馈；12s 未进 RECORDING、松手后 6s 仍 FINISHING 都由看门狗收摊。
+  4. `holdToTalkActive` 保持到 final/error，避免 FINISHING 期间旧的波形分支抢走 composer。
+- 新增字符串：`composer_hold_to_talk_starting/_finishing/_denied/_failed`（values + values-zh）。

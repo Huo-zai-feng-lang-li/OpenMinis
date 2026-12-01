@@ -6343,6 +6343,119 @@ fun ChatScreen(
                 // carried it into the next chat. Same gate as iOS
                 // hasMovableShareContent [T-ios-moveto-empty-content].
                 val showMoveCapsule = shareInjected && hasMovableShareContent(inputText, attachments.size)
+                // [doubao-asr] 按住说话的状态必须挂在 composer 分支之外：
+                // 录音一开始 SpeechRecognitionManager 进入 RECORDING，若这些
+                // 状态定义在文本分支里，分支一换组件就被销毁、手势协程被取消，
+                // 松手永远触发不了 onStop，麦克风会一直开着。
+                //
+                // 手势也挂在「整块输入卡」上而不是 BasicTextField 上：输入卡
+                // 的可视高度比文本行高得多，按在文本行以外的空白处时长按根本
+                // 到不了文本控件 —— 这正是「按了半天没反应」的直接原因。
+                var holdToTalkActive by remember { mutableStateOf(false) }
+                var holdToTalkPrefix by remember { mutableStateOf("") }
+                var holdToTalkNotice by remember { mutableStateOf<String?>(null) }
+                var holdNoticeGen by remember { mutableIntStateOf(0) }
+                val holdHaptics = androidx.compose.ui.platform.LocalHapticFeedback.current
+                val showHoldNotice: (String) -> Unit = { message ->
+                    holdToTalkNotice = message
+                    holdNoticeGen += 1
+                    val gen = holdNoticeGen
+                    coroutineScope.launch {
+                        kotlinx.coroutines.delay(3_500)
+                        if (holdNoticeGen == gen) holdToTalkNotice = null
+                    }
+                }
+                val startHoldToTalk: () -> Unit = start@{
+                    if (holdToTalkActive || inputText.isNotBlank()) return@start
+                    holdToTalkActive = true
+                    holdToTalkNotice = null
+                    holdHaptics.performHapticFeedback(
+                        androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress,
+                    )
+                    coroutineScope.launch {
+                        if (!ensureMicPermissionFlow()) {
+                            holdToTalkActive = false
+                            showHoldNotice(context.getString(R.string.composer_hold_to_talk_denied))
+                            return@launch
+                        }
+                        // 权限弹窗期间手指已经抬起来了：别再开麦。
+                        if (!holdToTalkActive) return@launch
+                        holdToTalkPrefix = inputText
+                        com.openminis.app.speech.SpeechRecognitionManager.startRecording(
+                            onPartialOrFinal = { text, isFinal ->
+                                viewModel.setInputText(holdToTalkPrefix + text)
+                                if (isFinal) holdToTalkActive = false
+                            },
+                            onError = { error, message ->
+                                holdToTalkActive = false
+                                showHoldNotice(
+                                    context.getString(
+                                        R.string.composer_hold_to_talk_failed,
+                                        message ?: error.name,
+                                    ),
+                                )
+                            },
+                        )
+                        // startRecording 被拒（没有可用引擎 / 上一轮还没收尾）
+                        // 时它只打日志、不回调 onError，这里兜住，否则界面会
+                        // 停在一个永远「正在连接」的状态。
+                        if (com.openminis.app.speech.SpeechRecognitionManager.state.value ==
+                            com.openminis.app.speech.RecognitionState.IDLE
+                        ) {
+                            holdToTalkActive = false
+                            showHoldNotice(
+                                context.getString(
+                                    R.string.composer_hold_to_talk_failed,
+                                    com.openminis.app.speech.SpeechRecognitionManager
+                                        .lastError.value?.name ?: "no engine",
+                                ),
+                            )
+                        }
+                    }
+                }
+                // 松手只负责收尾：保持 holdToTalkActive 直到 final / error，
+                // 否则 FINISHING 期间旧的波形分支会抢走 composer。
+                val stopHoldToTalk: () -> Unit = {
+                    if (holdToTalkActive) {
+                        com.openminis.app.speech.SpeechRecognitionManager.stopRecording()
+                    }
+                }
+                // 看门狗：token 接口最慢 8s，12s 还没进 RECORDING 就判失败；
+                // 松手后 6s 还停在 FINISHING（引擎没回调 final/error）也收摊，
+                // 免得界面卡在「正在连接 / 正在识别」。
+                LaunchedEffect(holdToTalkActive) {
+                    if (!holdToTalkActive) return@LaunchedEffect
+                    kotlinx.coroutines.delay(12_000)
+                    var st = com.openminis.app.speech.SpeechRecognitionManager.state.value
+                    if (holdToTalkActive &&
+                        (st == com.openminis.app.speech.RecognitionState.STARTING ||
+                            st == com.openminis.app.speech.RecognitionState.IDLE)
+                    ) {
+                        com.openminis.app.speech.SpeechRecognitionManager.cancelRecording()
+                        holdToTalkActive = false
+                        showHoldNotice(
+                            context.getString(
+                                R.string.composer_hold_to_talk_failed,
+                                "connect timeout",
+                            ),
+                        )
+                        return@LaunchedEffect
+                    }
+                    kotlinx.coroutines.delay(6_000)
+                    st = com.openminis.app.speech.SpeechRecognitionManager.state.value
+                    if (holdToTalkActive &&
+                        st == com.openminis.app.speech.RecognitionState.FINISHING
+                    ) {
+                        com.openminis.app.speech.SpeechRecognitionManager.cancelRecording()
+                        holdToTalkActive = false
+                        showHoldNotice(
+                            context.getString(
+                                R.string.composer_hold_to_talk_failed,
+                                "recognize timeout",
+                            ),
+                        )
+                    }
+                }
                 // Mirrors iOS swipe-up-to-send: drag the input bar upward —
                 // if it holds text, a floating send-arrow + "Release to send"
                 // capsule track the finger; releasing past `swipeArmFraction`
@@ -6352,6 +6465,13 @@ fun ChatScreen(
                 // coordinate space without disturbing the bar's own layout.
                 Box(modifier = Modifier
                     .fillMaxWidth()
+                    // [doubao-asr] 整块输入卡都能按住说话（含文本行上下的空白）。
+                    // 只观察不消费，卡里的 + / / / 发送按钮照常可点。
+                    .holdToTalk(
+                        enabled = inputText.isBlank() && !holdToTalkActive,
+                        onStart = startHoldToTalk,
+                        onStop = stopHoldToTalk,
+                    )
                     .pointerInput(Unit) {
                         val slop = viewConfiguration.touchSlop
                         awaitEachGesture {
@@ -6801,38 +6921,8 @@ fun ChatScreen(
                     // InlineVoiceInputView). The legacy in-composer waveform
                     // branch below only serves captures started OUTSIDE the
                     // panel (none today, kept as a safety net).
-                    // [doubao-asr] 按住输入框说话的状态必须挂在分支外面：
-                    // 一开始录音 SpeechRecognitionManager 就进入 RECORDING，
-                    // 若状态定义在下面的文本分支里，分支一换组件就被销毁，
-                    // 手势协程被取消、onStop 永远等不到，麦克风会一直开着。
-                    var holdToTalkPrefix by remember { mutableStateOf("") }
-                    var holdToTalkActive by remember { mutableStateOf(false) }
-                    val startHoldToTalk: () -> Unit = start@{
-                        if (holdToTalkActive || inputText.isNotBlank()) return@start
-                        coroutineScope.launch {
-                            if (!ensureMicPermissionFlow()) return@launch
-                            holdToTalkPrefix = inputText
-                            holdToTalkActive = true
-                            com.openminis.app.speech.SpeechRecognitionManager.startRecording(
-                                onPartialOrFinal = { text, _ ->
-                                    viewModel.setInputText(holdToTalkPrefix + text)
-                                },
-                                onError = { error, message ->
-                                    holdToTalkActive = false
-                                    android.util.Log.w(
-                                        "DoubaoASR",
-                                        "hold-to-talk failed: $error $message",
-                                    )
-                                },
-                            )
-                        }
-                    }
-                    val stopHoldToTalk: () -> Unit = {
-                        if (holdToTalkActive) {
-                            holdToTalkActive = false
-                            com.openminis.app.speech.SpeechRecognitionManager.stopRecording()
-                        }
-                    }
+                    // 按住说话的状态与回调已提到 composer 容器外（见上面
+                    // holdToTalkActive 那一段），这里只剩分支本身。
                     if (com.openminis.app.ui.chat.voice.VoiceModePrefs.isVoiceActive) {
                         // [T-readaloud-volume-bar] The read-aloud volume is no
                         // longer a standing row here: it opens above the TTS
@@ -7056,8 +7146,10 @@ fun ChatScreen(
                             true
                         }
                         // [doubao-asr] 按住说话时的实时动画：波形取 SDK 每帧回传的
-                        // audioLevels，尾随一句「松手结束」，让用户知道手指该什么时候抬。
-                        if (holdToTalkActive) {
+                        // audioLevels；notice 非空时即使已松手也留着，把失败原因
+                        // （没引擎 / 连接超时 / 识别超时）显示出来 —— 静默失败比
+                        // 慢一点更难查。
+                        if (holdToTalkActive || holdToTalkNotice != null) {
                             val holdLevels by com.openminis.app.speech.SpeechRecognitionManager
                                 .audioLevels.collectAsState()
                             Row(
@@ -7076,9 +7168,20 @@ fun ChatScreen(
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text(
-                                    text = stringResource(R.string.composer_hold_to_talk_hint),
+                                    text = holdToTalkNotice ?: when (recSttState) {
+                                        com.openminis.app.speech.RecognitionState.STARTING ->
+                                            stringResource(R.string.composer_hold_to_talk_starting)
+                                        com.openminis.app.speech.RecognitionState.FINISHING ->
+                                            stringResource(R.string.composer_hold_to_talk_finishing)
+                                        else -> stringResource(R.string.composer_hold_to_talk_hint)
+                                    },
                                     fontSize = 12.sp,
-                                    color = ChatColors.secondaryText,
+                                    color = if (holdToTalkNotice != null) {
+                                        MaterialTheme.colorScheme.error
+                                    } else {
+                                        ChatColors.secondaryText
+                                    },
+                                    maxLines = 2,
                                 )
                             }
                         }
@@ -7226,11 +7329,6 @@ fun ChatScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .heightIn(min = 25.dp)
-                                .holdToTalk(
-                                    enabled = inputText.isBlank(),
-                                    onStart = startHoldToTalk,
-                                    onStop = stopHoldToTalk,
-                                )
                                 .focusRequester(inputFocusRequester)
                                 .onFocusChanged {
                                     // [T-android-composer-placeholder-rotation]
