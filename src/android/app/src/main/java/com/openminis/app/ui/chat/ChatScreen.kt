@@ -7145,45 +7145,36 @@ fun ChatScreen(
                             }
                             true
                         }
-                        // [doubao-asr] 按住说话时的实时动画：波形取 SDK 每帧回传的
-                        // audioLevels；notice 非空时即使已松手也留着，把失败原因
-                        // （没引擎 / 连接超时 / 识别超时）显示出来 —— 静默失败比
-                        // 慢一点更难查。
-                        if (holdToTalkActive || holdToTalkNotice != null) {
-                            val holdLevels by com.openminis.app.speech.SpeechRecognitionManager
-                                .audioLevels.collectAsState()
-                            Row(
+                        // [doubao-asr] 按住说话：整块渐变压条 + 实时波形（取自 SDK
+                        // 每帧回传的 audioLevels），文案跟着状态走。
+                        val holdLevels by com.openminis.app.speech.SpeechRecognitionManager
+                            .audioLevels.collectAsState()
+                        if (holdToTalkActive) {
+                            val holdStatus = when (recSttState) {
+                                com.openminis.app.speech.RecognitionState.STARTING ->
+                                    stringResource(R.string.composer_hold_to_talk_starting)
+                                com.openminis.app.speech.RecognitionState.FINISHING ->
+                                    stringResource(R.string.composer_hold_to_talk_finishing)
+                                else -> stringResource(R.string.composer_hold_to_talk_hint)
+                            }
+                            com.openminis.app.ui.chat.voice.VoiceHoldBanner(
+                                text = holdStatus,
+                                levels = holdLevels,
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(start = 12.dp, end = 12.dp, top = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                PulsingDot()
-                                Spacer(modifier = Modifier.width(8.dp))
-                                AudioWaveformView(
-                                    levels = holdLevels,
-                                    modifier = Modifier.weight(1f),
-                                    barColor = Color.Red.copy(alpha = 0.8f),
-                                    heightDp = 22,
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    text = holdToTalkNotice ?: when (recSttState) {
-                                        com.openminis.app.speech.RecognitionState.STARTING ->
-                                            stringResource(R.string.composer_hold_to_talk_starting)
-                                        com.openminis.app.speech.RecognitionState.FINISHING ->
-                                            stringResource(R.string.composer_hold_to_talk_finishing)
-                                        else -> stringResource(R.string.composer_hold_to_talk_hint)
-                                    },
-                                    fontSize = 12.sp,
-                                    color = if (holdToTalkNotice != null) {
-                                        MaterialTheme.colorScheme.error
-                                    } else {
-                                        ChatColors.secondaryText
-                                    },
-                                    maxLines = 2,
-                                )
-                            }
+                                    .padding(start = 10.dp, end = 10.dp, top = 6.dp, bottom = 2.dp),
+                            )
+                        } else if (holdToTalkNotice != null) {
+                            // 失败原因留 3.5s，静默失败比慢一点更难查。
+                            Text(
+                                text = holdToTalkNotice!!,
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.error,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 12.dp, end = 12.dp, top = 6.dp),
+                                maxLines = 2,
+                            )
                         }
                         BasicTextField(
                             value = inputFieldValue,

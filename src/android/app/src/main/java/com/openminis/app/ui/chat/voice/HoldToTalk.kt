@@ -1,26 +1,44 @@
 package com.openminis.app.ui.chat.voice
 
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlin.math.PI
+import kotlin.math.sin
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
@@ -96,4 +114,90 @@ fun PulsingDot(
             .size(diameter * scale)
             .background(color, CircleShape),
     )
+}
+
+/**
+ * 按住说话的整块压条：蓝色渐变底 + 一排细柱波形 + 一行状态文案。
+ *
+ * 柱高取 [levels]（SDK 每 20ms 回传的音量，已归一化到 0..1）；安静时用一条
+ * 缓慢流动的正弦波撑住画面，否则「没声音 = 一排死点」，看起来像卡住。
+ */
+@Composable
+fun VoiceHoldBanner(
+    text: String,
+    levels: List<Float>,
+    modifier: Modifier = Modifier,
+) {
+    val transition = rememberInfiniteTransition(label = "voiceHoldBanner")
+    val phase by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = (2 * PI).toFloat(),
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1800, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "voiceHoldBannerPhase",
+    )
+    val silent = levels.none { it > 0.02f }
+
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(20.dp))
+            .background(
+                Brush.verticalGradient(
+                    listOf(
+                        Color(0xFF4FB2FF).copy(alpha = 0.96f),
+                        Color(0xFF0A5BFF).copy(alpha = 0.92f),
+                    ),
+                ),
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Text(
+                text = text,
+                color = Color.White.copy(alpha = 0.92f),
+                fontSize = 12.sp,
+                maxLines = 1,
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+            Canvas(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(34.dp),
+            ) {
+                val count = 56
+                val slot = size.width / count
+                val barWidth = (slot * 0.34f).coerceAtLeast(1.5f)
+                val minHeight = 3.dp.toPx()
+                for (i in 0 until count) {
+                    val idx = if (levels.isEmpty()) {
+                        0
+                    } else {
+                        (i * levels.size / count).coerceIn(0, levels.lastIndex)
+                    }
+                    val raw = levels.getOrElse(idx) { 0f }.coerceIn(0f, 1f)
+                    val wobble = if (silent) {
+                        0.18f + 0.14f * sin(i * 0.55f + phase)
+                    } else {
+                        0f
+                    }
+                    val level = maxOf(raw, wobble).coerceIn(0f, 1f)
+                    val barHeight = minHeight + level * (size.height - minHeight)
+                    val x = i * slot + (slot - barWidth) / 2f
+                    drawRoundRect(
+                        color = Color.White.copy(alpha = 0.9f),
+                        topLeft = Offset(x, (size.height - barHeight) / 2f),
+                        size = Size(barWidth, barHeight),
+                        cornerRadius = CornerRadius(barWidth / 2f, barWidth / 2f),
+                    )
+                }
+            }
+        }
+    }
 }

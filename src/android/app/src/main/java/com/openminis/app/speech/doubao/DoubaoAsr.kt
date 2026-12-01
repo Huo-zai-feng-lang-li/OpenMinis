@@ -55,6 +55,11 @@ internal class DoubaoAsr(private val appContext: Context) {
                         FileOutputStream(dex).use { out -> input.copyTo(out, 64 * 1024) }
                     }
                 }
+                // Android 14 起禁止从可写位置加载 dex：
+                // SecurityException: Writable dex file '...' is not allowed.
+                // 把文件降成只读（0444）就满足校验；每次启动都调一次，防止
+                // 老版本留下的可写拷贝继续挡路。
+                dex.setReadOnly()
                 sdkLoader = dalvik.system.DexClassLoader(
                     dex.absolutePath,
                     null,
@@ -68,8 +73,26 @@ internal class DoubaoAsr(private val appContext: Context) {
             } catch (t: Throwable) {
                 installError = "${t.javaClass.simpleName}: ${t.message}"
                 Log.e(TAG, "install failed", t)
-                installFailed = true
-                false
+                // 退一步：完全不落盘，直接从内存加载同一个 dex。
+                return try {
+                    val app = context.applicationContext
+                    val bytes = app.assets.open(ASSET_DEX).use { it.readBytes() }
+                    val buffer = java.nio.ByteBuffer.allocateDirect(bytes.size)
+                    buffer.put(bytes)
+                    buffer.position(0)
+                    sdkLoader = dalvik.system.InMemoryDexClassLoader(buffer, app.classLoader)
+                    Class.forName("com.mammon.audiosdk.SAMICore", true, sdkLoader)
+                    installError = null
+                    installed = true
+                    Log.w(TAG, "installed via in-memory dex loader")
+                    true
+                } catch (t2: Throwable) {
+                    installError = "${t.javaClass.simpleName}: ${t.message} / " +
+                        "${t2.javaClass.simpleName}: ${t2.message}"
+                    Log.e(TAG, "install failed (fallback)", t2)
+                    installFailed = true
+                    false
+                }
             }
         }
 
