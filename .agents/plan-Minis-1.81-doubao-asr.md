@@ -187,3 +187,33 @@ v12 与 v10 的差异只剩「ime sdk + loader2 + context 注入 + InitTTNetDyna
 - 去掉 `InitTTNetDynamicContext()`：native 入口、参数 null，是 v12 里唯一新增的 native 调用，
   先排除它；`ContextUtils.initApplicationContext` 保留（纯 Java，不会崩）。
 - 若仍崩，下次启动红字里的 `[上次中断于 …]` 会指出是 `start.createHandle` 还是更早。
+
+## v14：修「长按无反应 / 20 ms 空音频 / token 解析失败」
+
+真机日志（2026-12-01 17:34，1.80(111)）给出完整链路：
+
+- 17:34:21.787 按下 → 22.096 `manager.start.rejected state=RECORDING`：
+  上一轮的状态机泄漏，用户按下去就被自己拒掉。
+- 17:34:30.455 才建 ASR → 30.468 `parse the token failed <JWT>` →
+  `init websocket failed: 100001`；30.468 开麦、30.488 关麦，只录到 20 ms。
+- 抬手 4.85 s 后 ASR 才建连：`asr.start()`（取 token + createHandle）在
+  `AudioRecord.startRecording()` 之前，长按 3 s 的用户永远录不到音。
+
+改法（4 个文件）：
+
+1. `DoubaoSpeechRecognitionEngine`：先开麦并立刻 `ready()`（波形立即有数据），
+   ASR 在 `doubao-asr-connect` 线程并行建连；未连上时 PCM 进 60 s 有界缓冲，
+   连上后按序补发；抬手最多等 3 s 建连，连不上报真实原因。
+   新增 `generation` + `Signals`（一次会话最多一个 final/error，旧回调丢弃），
+   并且清理字段前校验 generation，避免旧收尾线程把新会话的 AudioRecord/asr 置空。
+2. `SpeechRecognitionManager`：`sessionGen` / `stateSince` / watchdog；
+   STARTING 8 s、FINISHING 15 s、RECORDING 65 s 或 `!isCapturing` 时复位；
+   `onReadyForSpeech` 只在 STARTING 置 RECORDING；旧会话回调全部丢弃。
+3. `SpeechRecognitionEngine`：接口加 `isCapturing`（默认 true）。
+4. `DoubaoAsr`：`abort` 让「抬手后才建完连」的会话自毁；token 包装成
+   `{"token","sami_token","device_id","iid"}`（native 把 token 当 JSON 解析）；
+   identify 顺序 650 → 670 → 653。
+
+未验证假设：native 取的是 `token` 还是 `sami_token` 字段；`iid` 暂用 device_id；
+650 链路是否仍受 Cronet -300 影响。下一次真机日志的 `parse the token failed`
+是否消失是第一个判据。

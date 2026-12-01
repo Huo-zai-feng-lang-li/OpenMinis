@@ -2,6 +2,9 @@ package com.openminis.app.speech
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -29,12 +32,61 @@ object SpeechRecognitionManager {
     private const val KEY_ENGINE_ID = "engineId"
     private const val KEY_LOCALE = "locale"
 
+    /** STARTING 超过这么久还没 ready，认为引擎卡死，强制复位。 */
+    private const val START_STALE_MS = 8_000L
+
+    /** 单次录音上限（引擎内部 60 s 自动停，再留一点余量）。 */
+    private const val RECORDING_STALE_MS = 65_000L
+
+    /** FINISHING 超过这么久还没终态，放弃这一次，回到 IDLE。 */
+    private const val FINISH_STALE_MS = 15_000L
+
     private lateinit var appContext: Context
     private lateinit var prefs: SharedPreferences
     private val engines = mutableListOf<SpeechRecognitionEngine>()
 
     private val _state = MutableStateFlow(RecognitionState.IDLE)
     val state: StateFlow<RecognitionState> = _state.asStateFlow()
+
+    /**
+     * [T-doubao-voice-state-leak] 每次 start/cancel 自增，listener 回调先比对
+     * generation。上一版没有这个：抬手 5 s 后迟到的 `onReadyForSpeech` 会把
+     * FINISHING 翻回 RECORDING，此后每次长按都被 `startRecording` 静默拒掉。
+     */
+    @Volatile private var sessionGen = 0L
+
+    /** 进入当前状态的时刻，给「卡死」判定用。 */
+    @Volatile private var stateSince = SystemClock.elapsedRealtime()
+
+    private val watchdogHandler by lazy { Handler(Looper.getMainLooper()) }
+    private val watchdog = Runnable { enforceWatchdog() }
+
+    /**
+     * 兜底：STARTING / FINISHING 卡住超过阈值就强制回 IDLE。
+     *
+     * 不能只靠引擎自己的超时：旧实现里 ASR 建连最长 8 s，而 FINISHING 的
+     * 等待只有 4 s，状态机和引擎的时钟对不上，就会长期停在「识别中」。
+     */
+    private fun enforceWatchdog() {
+        val age = SystemClock.elapsedRealtime() - stateSince
+        when (_state.value) {
+            RecognitionState.STARTING -> if (age >= START_STALE_MS) {
+                VoicePipelineLog.event("manager.watchdog.start", "age" to age)
+                sessionGen++
+                currentEngine()?.cancel()
+                setState(RecognitionState.IDLE)
+                _lastError.value = RecognitionError.TIMED_OUT
+            }
+            RecognitionState.FINISHING -> if (age >= FINISH_STALE_MS) {
+                VoicePipelineLog.event("manager.watchdog.finish", "age" to age)
+                sessionGen++
+                currentEngine()?.cancel()
+                setState(RecognitionState.IDLE)
+                resetLevels()
+            }
+            else -> {}
+        }
+    }
 
     /**
      * [T-android-tts-stop-on-capture] Resume read-aloud the moment capture
@@ -54,6 +106,14 @@ object SpeechRecognitionManager {
     private fun setState(next: RecognitionState) {
         val prev = _state.value
         _state.value = next
+        stateSince = SystemClock.elapsedRealtime()
+        watchdogHandler.removeCallbacks(watchdog)
+        val delay = when (next) {
+            RecognitionState.STARTING -> START_STALE_MS
+            RecognitionState.FINISHING -> FINISH_STALE_MS
+            else -> 0L
+        }
+        if (delay > 0) watchdogHandler.postDelayed(watchdog, delay)
         if (next == RecognitionState.IDLE && prev != RecognitionState.IDLE) {
             VoiceOutputState.resumeAllAfterCapture()
         }
@@ -367,12 +427,22 @@ object SpeechRecognitionManager {
         // engine kept (instead of [onError]). Null keeps the old behaviour.
         onFailedAudio: ((FailedAudio) -> Unit)? = null,
     ) {
-        if (_state.value != RecognitionState.IDLE) {
-            Log.d(TAG, "startRecording ignored; state=${_state.value}")
-            VoicePipelineLog.event("manager.start.rejected", "state" to _state.value)
-            return
-        }
         val engine = currentEngine()
+        if (_state.value != RecognitionState.IDLE) {
+            val age = SystemClock.elapsedRealtime() - stateSince
+            if (!isStaleSession(engine, age)) {
+                Log.d(TAG, "startRecording ignored; state=${_state.value} age=$age")
+                VoicePipelineLog.event("manager.start.rejected", "state" to _state.value, "age" to age)
+                return
+            }
+            // [T-doubao-voice-state-leak] 状态说在录、麦克风其实没开，
+            // 或者 FINISHING 早就超时：复位后继续这一次，而不是把用户挡回去。
+            VoicePipelineLog.event("manager.start.reset", "state" to _state.value, "age" to age)
+            sessionGen++
+            engine?.cancel()
+            setState(RecognitionState.IDLE)
+            resetLevels()
+        }
         if (engine == null) {
             _lastError.value = RecognitionError.OEM_NO_SERVICE
             VoicePipelineLog.event("manager.start.noEngine")
@@ -391,13 +461,15 @@ object SpeechRecognitionManager {
         // racing the first audio frames.
         VoiceOutputState.suspendAllForCapture()
 
+        sessionGen++
+        val gen = sessionGen
         setState(RecognitionState.STARTING)
         _recognizedText.value = ""
         _lastError.value = null
         resetLevels()
         activeCallbacks = Callbacks(onPartialOrFinal, onError, onFailedAudio)
 
-        val listener = makeListener(engine.id, onPartialOrFinal, onError, onFailedAudio)
+        val listener = makeListener(gen, engine.id, onPartialOrFinal, onError, onFailedAudio)
 
         try {
             engine.start(_locale.value, listener)
@@ -405,6 +477,18 @@ object SpeechRecognitionManager {
             setState(RecognitionState.IDLE)
             _lastError.value = RecognitionError.UNKNOWN
             onError(RecognitionError.UNKNOWN, e.message)
+        }
+    }
+
+    private fun isStaleSession(engine: SpeechRecognitionEngine?, age: Long): Boolean {
+        return when (_state.value) {
+            // FINISHING 是等最终结果的短状态：刚松手时再按一下不应该丢掉
+            // 上一句的识别结果，所以只有超时才当卡死处理。
+            RecognitionState.FINISHING -> age >= FINISH_STALE_MS
+            RecognitionState.STARTING -> age >= START_STALE_MS
+            RecognitionState.RECORDING ->
+                !(engine?.isCapturing ?: true) || age >= RECORDING_STALE_MS
+            RecognitionState.IDLE -> false
         }
     }
 
@@ -433,10 +517,12 @@ object SpeechRecognitionManager {
             return true
         }
         VoicePipelineLog.event("manager.retry", "engine" to engine.id, "seconds" to "%.1f".format(failed.seconds))
+        sessionGen++
+        val gen = sessionGen
         setState(RecognitionState.FINISHING)
         _lastError.value = null
         retryEngine = engine
-        val listener = makeListener(engine.id, onPartialOrFinal, onError, onFailedAudio)
+        val listener = makeListener(gen, engine.id, onPartialOrFinal, onError, onFailedAudio)
         try {
             engine.transcribeRetained(failed.wav, _locale.value, listener)
         } catch (e: Throwable) {
@@ -448,6 +534,7 @@ object SpeechRecognitionManager {
     }
 
     private fun makeListener(
+        gen: Long,
         engineId: String,
         onPartialOrFinal: (text: String, isFinal: Boolean) -> Unit,
         onError: (RecognitionError, String?) -> Unit,
@@ -457,16 +544,30 @@ object SpeechRecognitionManager {
         // before its terminal onError.
         var retained: ByteArray? = null
         return object : SpeechRecognitionEngine.Listener {
+            /**
+             * [T-doubao-voice-state-leak] 旧会话的回调一律丢弃：只允许当前
+             * generation 的事件改状态、写文字。
+             */
+            private fun stale(): Boolean = gen != sessionGen
+
             override fun onReadyForSpeech() {
+                if (stale()) return
+                // 抬手后才到的 ready 不能把 FINISHING 翻回 RECORDING。
+                if (_state.value != RecognitionState.STARTING) {
+                    VoicePipelineLog.event("manager.ready.late", "state" to _state.value)
+                    return
+                }
                 setState(RecognitionState.RECORDING)
             }
 
             override fun onPartial(text: String) {
+                if (stale()) return
                 _recognizedText.value = text
                 onPartialOrFinal(text, false)
             }
 
             override fun onFinal(text: String) {
+                if (stale()) return
                 // Length only — never the recognised text itself.
                 VoicePipelineLog.event("manager.final", "chars" to text.length, "state" to _state.value)
                 retained = null
@@ -479,10 +580,12 @@ object SpeechRecognitionManager {
             }
 
             override fun onRetainedAudio(wav: ByteArray) {
+                if (stale()) return
                 retained = wav
             }
 
             override fun onError(error: RecognitionError, message: String?) {
+                if (stale()) return
                 VoicePipelineLog.event("manager.error", "kind" to error.name, "state" to _state.value)
                 _lastError.value = error
                 retryEngine = null
@@ -506,7 +609,10 @@ object SpeechRecognitionManager {
                 refreshAvailability()
             }
 
-            override fun onRmsDb(rms: Float) { pushLevel(rms) }
+            override fun onRmsDb(rms: Float) {
+                if (stale()) return
+                pushLevel(rms)
+            }
         }
     }
 
@@ -522,6 +628,8 @@ object SpeechRecognitionManager {
 
     fun cancelRecording() {
         VoicePipelineLog.event("manager.cancel", "state" to _state.value)
+        // 先让本次会话的回调过期，再通知引擎收尾。
+        sessionGen++
         // [T-voice-asr-failure-retry-prompt] A retry may run on an engine other
         // than the current selection; cancel that one too.
         retryEngine?.let { if (it !== currentEngine()) it.cancel() }

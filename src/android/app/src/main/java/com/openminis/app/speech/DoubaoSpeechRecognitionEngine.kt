@@ -11,6 +11,7 @@ import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.log10
 import kotlin.math.max
 import kotlin.math.sqrt
@@ -24,6 +25,12 @@ import kotlin.math.sqrt
  * 多数 ROM 自带的离线识别。
  *
  * 采集参数写死 16 kHz / 单声道 / PCM16：SDK 只吃这一种。
+ *
+ * [T-doubao-voice-latency] 麦克风必须**先开**，ASR 在后台并行建连。
+ * 旧实现把 `asr.start()`（取 token + createHandle，首次要 3–8 s）放在
+ * `record.startRecording()` 之前，长按 3 s 的用户在抬手时麦克风还没开，
+ * 结果只录到 20 ms 静音，必然 `no transcript before timeout`。现在按下即开麦、
+ * 立刻回调 ready（波形有数据），PCM 先进本地环形缓冲，连上后补发。
  */
 class DoubaoSpeechRecognitionEngine(private val appContext: Context) : SpeechRecognitionEngine {
 
@@ -32,7 +39,15 @@ class DoubaoSpeechRecognitionEngine(private val appContext: Context) : SpeechRec
         private const val SAMPLE_RATE = 16_000
         private const val FRAME_BYTES = 640          // 20 ms
         private const val MAX_TAKE_SECONDS = 60
+
+        /** 松手后等 ASR 建连的上限；第一次取 token 可能慢，但再久用户也等不了。 */
+        private const val CONNECT_WAIT_MS = 3_000L
+
+        /** 建连完成后等最终结果的上限。 */
         private const val FINAL_WAIT_MS = 4_000L
+
+        /** 未连上时最多缓存整段音频（60 s），超了丢最旧的，保证内存有界。 */
+        private const val MAX_BACKLOG_BYTES = SAMPLE_RATE * 2 * MAX_TAKE_SECONDS
     }
 
     override val id: String = "doubao"
@@ -51,19 +66,32 @@ class DoubaoSpeechRecognitionEngine(private val appContext: Context) : SpeechRec
     private val cancelled = AtomicBoolean(false)
     private val recording = AtomicBoolean(false)
 
+    /**
+     * [T-doubao-voice-state-leak] 每次 start/cancel 自增；所有回调先比对
+     * generation。旧会话迟到的 ready/final 不能再改新会话的状态 ——
+     * 上一版就是抬手 5 s 后迟到的 `onReadyForSpeech` 把 FINISHING 翻回
+     * RECORDING，之后每次长按都被状态机拒掉。
+     */
+    @Volatile private var generation = 0L
+
     @Volatile private var worker: Thread? = null
     @Volatile private var active: DoubaoAsr? = null
-    @Volatile private var activeListener: SpeechRecognitionEngine.Listener? = null
-    @Volatile private var finalLatch: CountDownLatch? = null
+    @Volatile private var currentSignals: Signals? = null
+    @Volatile private var audioRecord: AudioRecord? = null
+
+    /** 给管理器判断「状态说在录，麦克风到底有没有开」。 */
+    override val isCapturing: Boolean
+        get() = audioRecord?.recordingState == AudioRecord.RECORDSTATE_RECORDING
 
     override fun start(locale: Locale, listener: SpeechRecognitionEngine.Listener) {
         if (recording.get()) return
+        val gen = ++generation
         cancelled.set(false)
         recording.set(true)
-        activeListener = listener
-        finalLatch = CountDownLatch(1)
+        val signals = Signals(gen, listener)
+        currentSignals = signals
 
-        worker = Thread({ runCapture(listener) }, "doubao-asr").apply {
+        worker = Thread({ runCapture(gen, signals) }, "doubao-asr").apply {
             priority = Thread.NORM_PRIORITY + 1
             start()
         }
@@ -71,20 +99,20 @@ class DoubaoSpeechRecognitionEngine(private val appContext: Context) : SpeechRec
 
     override fun stop() {
         if (!recording.getAndSet(false)) return
+        val signals = currentSignals ?: return
+        val w = worker
         // 采集线程看到 recording=false 会退出循环并调 SDK 的 stop()（收尾）。
         // join/等待都在后台线程做：stopRecording() 是 UI 线程调的，不能在这里阻塞。
         Thread({
-            runCatching { worker?.join(1_500) }
-            val latch = finalLatch
-            if (latch != null && !latch.await(FINAL_WAIT_MS, TimeUnit.MILLISECONDS)) {
-                val l = activeListener
-                val best = active?.bestText().orEmpty()
+            runCatching { w?.join(CONNECT_WAIT_MS + 1_000) }
+            if (!signals.latch.await(FINAL_WAIT_MS, TimeUnit.MILLISECONDS)) {
+                val best = if (signals.gen == generation) active?.bestText().orEmpty() else ""
                 if (best.isNotEmpty()) {
-                    l?.onFinal(best)
+                    signals.final(best)
                 } else {
-                    l?.onError(RecognitionError.TIMED_OUT, "no transcript before timeout")
+                    signals.error(RecognitionError.TIMED_OUT, "no transcript before timeout")
                 }
-                cleanup()
+                cleanup(signals.gen)
             }
         }, "doubao-asr-stop").start()
     }
@@ -92,8 +120,10 @@ class DoubaoSpeechRecognitionEngine(private val appContext: Context) : SpeechRec
     override fun cancel() {
         cancelled.set(true)
         recording.set(false)
+        // 先让旧会话的回调全部过期，再 cancel 句柄。
+        generation++
         active?.cancel()
-        cleanup(notify = false)
+        cleanup(generation)
     }
 
     override fun markDegraded() {
@@ -107,7 +137,7 @@ class DoubaoSpeechRecognitionEngine(private val appContext: Context) : SpeechRec
     // ── 采集 ────────────────────────────────────────────────────────────
 
     @SuppressLint("MissingPermission")
-    private fun runCapture(listener: SpeechRecognitionEngine.Listener) {
+    private fun runCapture(gen: Long, signals: Signals) {
         var record: AudioRecord? = null
         try {
             val minBuf = AudioRecord.getMinBufferSize(
@@ -116,67 +146,90 @@ class DoubaoSpeechRecognitionEngine(private val appContext: Context) : SpeechRec
                 AudioFormat.ENCODING_PCM_16BIT,
             )
             if (minBuf <= 0) {
-                listener.onError(RecognitionError.AUDIO_ERROR, "AudioRecord unavailable")
-                cleanup()
+                signals.error(RecognitionError.AUDIO_ERROR, "AudioRecord unavailable")
                 return
             }
             val bufSize = max(minBuf, FRAME_BYTES * 8)
-            record = AudioRecord(
+            val rec = AudioRecord(
                 MediaRecorder.AudioSource.VOICE_RECOGNITION,
                 SAMPLE_RATE,
                 AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT,
                 bufSize,
             )
-            if (record.state != AudioRecord.STATE_INITIALIZED) {
-                listener.onError(RecognitionError.AUDIO_ERROR, "AudioRecord init failed")
-                cleanup()
+            record = rec
+            if (rec.state != AudioRecord.STATE_INITIALIZED) {
+                signals.error(RecognitionError.AUDIO_ERROR, "AudioRecord init failed")
                 return
             }
+
+            rec.startRecording()
+            if (rec.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                signals.error(RecognitionError.AUDIO_ERROR, "AudioRecord did not start")
+                return
+            }
+            if (gen != generation || cancelled.get()) {
+                // 开麦期间用户已经取消/重开：这一路直接退出，别去改新会话的字段。
+                runCatching { rec.stop() }
+                return
+            }
+            audioRecord = rec
+
+            // 先告诉 UI「已经在听」：波形从现在开始有真实振幅，
+            // 而不是等 ASR 连上（那可能是几秒之后）。
+            signals.ready()
 
             val asr = DoubaoAsr(appContext)
-            active = asr
-            val rc = asr.start(object : DoubaoAsr.Listener {
-                override fun onPartial(text: String) {
-                    if (!cancelled.get()) listener.onPartial(text)
-                }
-
-                override fun onFinal(text: String) {
-                    if (!cancelled.get()) listener.onFinal(text)
-                    finalLatch?.countDown()
-                }
-
-                override fun onError(code: Int, message: String?) {
-                    if (!cancelled.get()) {
-                        listener.onError(mapError(code), message)
-                    }
-                    finalLatch?.countDown()
-                }
-            })
-            if (rc != 0) {
-                val detail = if (rc == -10) {
-                    "sdk install failed: ${DoubaoAsr.lastInstallError() ?: "unknown"}"
-                } else {
-                    "createHandle=$rc @${DoubaoAsr.currentStage()}"
-                }
-                listener.onError(mapError(rc), detail + deathHint())
-                cleanup()
+            if (gen != generation) {
+                asr.cancel()
                 return
             }
+            active = asr
+            val connected = AtomicBoolean(false)
+            val connectError = AtomicReference<String?>(null)
 
-            record.startRecording()
-            listener.onReadyForSpeech()
+            // PCM 缓冲：未连上时先攒着，连上后一次性补发。
+            val backlog = ArrayDeque<ByteArray>()
+            var backlogBytes = 0
+            var feedError = 0
+
+            val connector = Thread({
+                val rc = try {
+                    asr.start(object : DoubaoAsr.Listener {
+                        override fun onPartial(text: String) = signals.partial(text)
+
+                        override fun onFinal(text: String) = signals.final(text)
+
+                        override fun onError(code: Int, message: String?) {
+                            val detail = describeStartError(code, message)
+                            connectError.compareAndSet(null, detail)
+                            if (connected.get()) signals.error(mapError(code), detail)
+                        }
+                    })
+                } catch (t: Throwable) {
+                    connectError.compareAndSet(null, "${t.javaClass.simpleName}: ${t.message}")
+                    -11
+                }
+                if (rc == 0) {
+                    connected.set(true)
+                    Log.i(TAG, "asr connected")
+                } else {
+                    connectError.compareAndSet(null, describeStartError(rc, null))
+                    Log.w(TAG, "asr connect failed rc=$rc ${connectError.get()}")
+                }
+            }, "doubao-asr-connect")
+            connector.start()
 
             val frame = ByteArray(FRAME_BYTES)
             var carry = 0
             var totalBytes = 0L
             val maxBytes = MAX_TAKE_SECONDS * SAMPLE_RATE * 2L
 
-            while (recording.get() && !cancelled.get()) {
-                val n = record.read(frame, carry, FRAME_BYTES - carry)
+            while (recording.get() && !cancelled.get() && connectError.get() == null) {
+                val n = rec.read(frame, carry, FRAME_BYTES - carry)
                 if (n <= 0) {
                     if (n == AudioRecord.ERROR_DEAD_OBJECT || n == AudioRecord.ERROR_INVALID_OPERATION) {
-                        listener.onError(RecognitionError.AUDIO_ERROR, "read=$n")
+                        signals.error(RecognitionError.AUDIO_ERROR, "read=$n")
                         break
                     }
                     continue
@@ -187,40 +240,104 @@ class DoubaoSpeechRecognitionEngine(private val appContext: Context) : SpeechRec
                 val pcm = frame.copyOf(FRAME_BYTES)
                 carry = 0
                 totalBytes += FRAME_BYTES
-                listener.onRmsDb(rmsDb(pcm))
-                val feedRc = asr.feed(pcm)
-                if (feedRc != 0) {
+                signals.rms(rmsDb(pcm))
+
+                synchronized(backlog) {
+                    if (!connected.get()) {
+                        backlog.addLast(pcm)
+                        backlogBytes += pcm.size
+                        while (backlogBytes > MAX_BACKLOG_BYTES && backlog.isNotEmpty()) {
+                            backlogBytes -= backlog.removeFirst().size
+                        }
+                    }
+                    // 连上之后，本次循环里把积压的音频按顺序补发。
+                    if (connected.get()) {
+                        if (backlog.isEmpty()) {
+                            val rc = asr.feed(pcm)
+                            if (rc != 0) feedError = rc
+                        } else {
+                            backlog.addLast(pcm)
+                            backlogBytes += pcm.size
+                            while (backlog.isNotEmpty()) {
+                                val queued = backlog.removeFirst()
+                                backlogBytes -= queued.size
+                                val rc = asr.feed(queued)
+                                if (rc != 0) {
+                                    feedError = rc
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (feedError != 0 && feedError != -3) {
                     // 上行断了就当场报错，别让用户对着「正在识别」等到超时。
-                    // -3 只是「已经收尾」，属正常退出，不当错误。
-                    if (feedRc != -3 && recording.get() && !cancelled.get()) {
-                        listener.onError(mapError(feedRc), "feed=$feedRc")
+                    if (recording.get() && !cancelled.get()) {
+                        signals.error(mapError(feedError), "feed=$feedError")
                     }
                     break
                 }
                 if (totalBytes >= maxBytes) break
             }
 
-            runCatching { record.stop() }
+            runCatching { rec.stop() }
+            audioRecord = null
             recording.set(false)
-            asr.stop()   // 触发收尾，最终结果走 onFinal
+
+            // 抬手时若还在建连，给它一个上限：连上就把缓冲补发再收尾，
+            // 连不上立即报真实原因，而不是让用户等 5 s 超时。
+            connector.join(CONNECT_WAIT_MS)
+            if (connected.get()) {
+                synchronized(backlog) {
+                    while (backlog.isNotEmpty()) {
+                        val queued = backlog.removeFirst()
+                        if (asr.feed(queued) == -3) break
+                    }
+                }
+                asr.stop()   // 触发收尾，最终结果走 onFinal
+            } else {
+                val detail = connectError.get()
+                if (detail != null) {
+                    signals.error(mapError(-1), detail + deathHint())
+                } else {
+                    // 建连线程还卡着：取消掉，避免它连上后对着已经结束的会话送数据。
+                    asr.cancel()
+                    signals.error(RecognitionError.TIMED_OUT, "语音服务连接超时")
+                }
+            }
         } catch (t: Throwable) {
             Log.e(TAG, "capture failed", t)
-            if (!cancelled.get()) {
-                listener.onError(RecognitionError.UNKNOWN, t.message)
-            }
-            cleanup()
+            signals.error(RecognitionError.UNKNOWN, t.message)
         } finally {
+            // 旧会话的收尾线程可能晚于新会话启动：只有自己还是当前世代时
+            // 才能清字段，否则会把新会话的 AudioRecord/asr 置空。
+            if (gen == generation) {
+                audioRecord = null
+                active = null
+                recording.set(false)
+            }
             runCatching { record?.release() }
         }
     }
 
-    private fun cleanup(notify: Boolean = true) {
+    private fun cleanup(gen: Long = generation) {
+        if (gen != generation) return
         // 句柄不在这里同步销毁：可能还有 SDK 回调在路上，交给 DoubaoAsr 延迟释放。
+        active?.cancel()
         active?.releaseSoon(500)
-        activeListener = null
+        currentSignals = null
         active = null
-        finalLatch = null
-        if (notify) recording.set(false)
+        recording.set(false)
+    }
+
+    private fun describeStartError(code: Int, message: String?): String {
+        if (!message.isNullOrBlank()) return message
+        return if (code == -10) {
+            "sdk install failed: ${DoubaoAsr.lastInstallError() ?: "unknown"}"
+        } else {
+            "createHandle=$code @${DoubaoAsr.currentStage()}"
+        }
     }
 
     /**
@@ -253,5 +370,43 @@ class DoubaoSpeechRecognitionEngine(private val appContext: Context) : SpeechRec
         val rms = sqrt(sum / samples)
         if (rms < 1.0) return -120f
         return (20.0 * log10(rms / 32767.0)).toFloat().coerceIn(-120f, 0f)
+    }
+
+    /**
+     * 一次采集会话的事件出口：generation 过期或已经终态的事件全部丢掉。
+     * 保证 manager 只会收到「当前这次」且最多一个 final / error。
+     */
+    private inner class Signals(
+        val gen: Long,
+        private val listener: SpeechRecognitionEngine.Listener,
+    ) {
+        val latch = CountDownLatch(1)
+        private val terminal = AtomicBoolean(false)
+
+        private fun current(): Boolean = gen == generation && !cancelled.get()
+
+        fun ready() {
+            if (current()) listener.onReadyForSpeech()
+        }
+
+        fun partial(text: String) {
+            if (current()) listener.onPartial(text)
+        }
+
+        fun rms(db: Float) {
+            if (current()) listener.onRmsDb(db)
+        }
+
+        fun final(text: String) {
+            if (!terminal.compareAndSet(false, true)) return
+            latch.countDown()
+            if (current()) listener.onFinal(text)
+        }
+
+        fun error(error: RecognitionError, message: String?) {
+            if (!terminal.compareAndSet(false, true)) return
+            latch.countDown()
+            if (current()) listener.onError(error, message)
+        }
     }
 }

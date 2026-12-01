@@ -203,6 +203,14 @@ internal class DoubaoAsr(private val appContext: Context) {
     @Volatile private var running = false
     @Volatile private var lastFeedRc = 0
 
+    /**
+     * [T-doubao-voice-start-race] start() 内部要取 token（最长 8 s）。
+     * 这期间用户可能已经抬手调 stop()/cancel()，旧实现因为 running 还是 false
+     * 直接 return，等 start() 完成后句柄才「复活」，对着已经结束的会话继续建连。
+     * 用一个 abort 标记让 start() 在建连完成后自己退出。
+     */
+    @Volatile private var abort = false
+
     @Volatile private var pending = StringBuilder()
     @Volatile private var lastText: String = ""
 
@@ -240,9 +248,13 @@ internal class DoubaoAsr(private val appContext: Context) {
             // 输入法版（12.8MB）在 0x4f19f8 显式实现 650/651/653/670（cmp w20,#0x28a/#0x28b/#0x28d/#0x29e），
             // 且 so 内含 AsrOnWorker/AsrOffWorker/asr_context 等整套 ASR 引擎字符串。
             // 所以 100002 从来不是参数问题，是包里的 so 带错了。现在换成输入法那份。
+            // v14：650 提到第一位。670（V2）在本机的 Cronet 初始化失败
+            // （StartWithParams -300 / NO global context → 185002）是必现的，
+            // 先试它只会白白多等一轮；650 的 handle 创建是成功的，当前
+            // 只剩 WS token 格式问题。
             val candidates = listOf(
-                "SAMICoreIdentify_Streaming_ASR_V2",           // 670，frontierx 新链路（首选）
-                "SAMICoreIdentify_Streaming_ASR_Online",       // 650，备用
+                "SAMICoreIdentify_Streaming_ASR_Online",       // 650，在线流式（首选）
+                "SAMICoreIdentify_Streaming_ASR_V2",           // 670，frontierx 新链路（Cronet 修好后再提回首位）
                 "SAMICoreIdentify_Streaming_ASR_Async_Online", // 653，兜底
             )
             // 监听器：SDK 用接口回调，语言层用动态代理接住
@@ -284,6 +296,16 @@ internal class DoubaoAsr(private val appContext: Context) {
             val bin = clsBin.getDeclaredConstructor().newInstance()
             setField(blk, "dataType", enumOf(clsDataType, "SAMICoreDataType_AudioBin"))
             setField(blk, "numberAudioData", 1)
+
+            if (abort) {
+                // 取 token / createHandle 期间用户已经抬手或取消：句柄直接销毁，
+                // 不要留给一个已经结束的会话。
+                runCatching {
+                    coreObj!!.javaClass.getMethod("SAMICoreDestroyHandle").invoke(coreObj)
+                }
+                mark(appContext, "start.aborted")
+                return -12
+            }
 
             core = coreObj
             block = blk
@@ -335,7 +357,11 @@ internal class DoubaoAsr(private val appContext: Context) {
      * 或调用方超时后，再走 [release]。
      */
     fun stop() {
-        if (!running) return
+        if (!running) {
+            // start() 还在取 token 就抬手了：让它建完直接退出，别把句柄挂到空气里。
+            abort = true
+            return
+        }
         running = false
         Log.i(TAG, "stop: flushing, handle stays alive until final callback")
         flush()
@@ -343,6 +369,7 @@ internal class DoubaoAsr(private val appContext: Context) {
 
     /** 丢弃这次识别；同样先 flush，延迟释放，避免在回调在途时销毁。 */
     fun cancel() {
+        abort = true
         running = false
         flush()
         releaseSoon(800)
@@ -516,12 +543,23 @@ internal class DoubaoAsr(private val appContext: Context) {
             val cls = loader.loadClass("com.ttnet.org.chromium.base.ContextUtils")
             cls.getMethod("initApplicationContext", Context::class.java).invoke(null, appContext)
             Log.i(TAG, "ttnet context ok")
+            return
         } catch (t: Throwable) {
-            // 失败不致命：先记下来，后面 createHandle 的错误码会告诉我们有没有影响。
-            Log.w(TAG, "ttnet context failed: ${t.javaClass.simpleName}: ${t.message}")
-            appendNativeLog(
-                "ttnet-context-failed ${t.javaClass.simpleName}: ${t.message}\n",
-            )
+            // 这不是「可有可无」的失败：Cronet 起不来会直接让 650 链路报
+            // 100001 / 185002，所以必须让它出现在 logcat，而不是只写进文件。
+            Log.e(TAG, "ttnet ContextUtils failed: ${t.javaClass.simpleName}: ${t.message}")
+            appendNativeLog("ttnet-context-failed ${t.javaClass.simpleName}: ${t.message}\n")
+        }
+        // 随包的 ttnet.dex 只有 net/impl，没有 base/ContextUtils。
+        // 退一步走 TTNet 自己的初始化入口 CronetLibraryLoader.ensureInitialized。
+        try {
+            val cls = loader.loadClass("com.ttnet.org.chromium.net.impl.CronetLibraryLoader")
+            val m = cls.getMethod("ensureInitialized", Context::class.java, Runnable::class.java)
+            m.invoke(null, appContext, Runnable { Log.i(TAG, "ttnet cronet initialized") })
+            Log.i(TAG, "ttnet context via CronetLibraryLoader")
+        } catch (t: Throwable) {
+            Log.e(TAG, "ttnet context unavailable: ${t.javaClass.simpleName}: ${t.message}")
+            appendNativeLog("ttnet-loader-failed ${t.javaClass.simpleName}: ${t.message}\n")
         }
     }
 
@@ -529,9 +567,24 @@ internal class DoubaoAsr(private val appContext: Context) {
         val cls = loader.loadClass("com.mammon.audiosdk.structures.SAMICoreAsrContextCreateParameter")
         val p = cls.getDeclaredConstructor().newInstance()
         val tokenType = loader.loadClass("com.mammon.audiosdk.enums.SAMICoreTokenType")
+
+        // [T-doubao-ws-token-format] native 的 initWebSocket
+        // （sami_core_ws_common_context.cpp:84）会把 token **当 JSON 解析**，
+        // 失败就 "parse the token failed" → "init websocket failed: 100001"。
+        // 直接传 JWT（旧实现）必然解析失败；这里包成对象，并把 WS 需要的
+        // device_id / iid 一起带上。sami_token 是输入法 get_config 的字段名，
+        // 一并保留做兼容；多余的键只会变成 query 参数，服务端会忽略。
+        val tokenJson = buildString {
+            append("{\"token\":\"").append(token).append("\",")
+            append("\"sami_token\":\"").append(token).append("\",")
+            append("\"device_id\":\"").append(did).append("\",")
+            append("\"iid\":\"").append(did).append("\"}")
+        }
+        Log.i(TAG, "token payload json chars=${tokenJson.length}")
+
         setField(p, "url", WS_URL)
         setField(p, "appKey", APP_KEY)
-        setField(p, "token", token)
+        setField(p, "token", tokenJson)
         setField(p, "tokenType", enumOf(tokenType, "TOKEN_TO_C_D"))
         setField(
             p, "header",

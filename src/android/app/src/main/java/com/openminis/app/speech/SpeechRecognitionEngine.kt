@@ -46,6 +46,18 @@ interface SpeechRecognitionEngine {
     val supportedLocales: List<Locale>
 
     /**
+     * Whether audio capture is ACTUALLY running right now, as opposed to what
+     * the manager's state machine believes.
+     *
+     * [T-doubao-voice-state-leak] The two can disagree after a failed session:
+     * the manager is left in RECORDING while no AudioRecord is open, and every
+     * later long-press is rejected forever. Defaults to `true` so engines that
+     * cannot tell (system / provider) keep the old behaviour; the manager only
+     * uses a `false` value as proof that RECORDING is stale.
+     */
+    val isCapturing: Boolean get() = true
+
+    /**
      * Begin recognition. The engine is responsible for audio capture and will
      * invoke [listener] callbacks until [stop] or a terminal error fires.
      * Callers must ensure RECORD_AUDIO permission is granted before calling.
