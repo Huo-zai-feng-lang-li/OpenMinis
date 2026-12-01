@@ -109,3 +109,18 @@ rm -f src/android/app/src/main/jniLibs/arm64-v8a/lib{audioeffect,sscronet,ttbori
 - 做法：把豆包 `classes35.dex`（9,548,188 B，Cronet/TTNet Java 层）作为 `assets/doubao-asr/ttnet.dex`，dexPath 变为 stub + sami-sdk + ttnet；in-memory 兜底同样 3 个 direct buffer。
 - 代价：APK +9.1 MB（80,922,016 B）；首次安装多一次 9.5 MB dex 落盘 + 只读化。
 - 风险：若 sscronet 还注册了别的 dex 里的类，日志会打出下一个类名；ASR 若返回非 0，错误码会带 `@start.createHandle`。
+
+## v9 — 670 在这个 .so 里是空实现；换 650，并修结果取值
+
+- 证据（反汇编 `libaudioeffect.so`，脚本 `.work/dis_670.py`）：
+  `SAMICoreCreateHandleByIdentify` 的 switch 表按 `identify-650` 索引；657–670 **全部**指向 `0x1628a0`。
+  这个桩只做一件事：打印 `create identify SAMI_NOT_SUPPORT,:%d`，然后返回 `0x186A2` = **100002**。
+  也就是说 670（Streaming_ASR_V2）在豆包 App 这份 so 里根本没有实现，之前无论怎么调参数都不可能成功。
+- 改：identify 改为 **650（Streaming_ASR_Online）**，失败再试 653（Async）；每个候选新建一个
+  `SAMICore` 实例，失败句柄不复用。
+- 另修一个必然踩到的问题：ASR 结果不在 `SAMICoreBlock.extra`，也不在 `data`；
+  它在 `audioData[0]` 的 `SAMICoreAsrResult.result` 里。旧代码按 ByteArray 取，永远不会出字。
+- 加诊断：反射注册 `SAMICore.RegisterLog` 代理，native 的 `[SAMICORE: ...]` 同时进 logcat 和
+  `filesDir/doubao-asr-native.txt`（128 KB 滚动）；`feed` 首次非 0 返回码写进 stage。
+- 预期：若 650 建句柄成功但服务端不认这套 URL/token，日志里会直接出现握手/token 的具体错误，
+  不用再靠错误码猜。

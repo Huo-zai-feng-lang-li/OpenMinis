@@ -27,6 +27,7 @@ internal class DoubaoAsr(private val appContext: Context) {
 
     companion object {
         private const val TAG = "DoubaoAsr"
+        private const val NATIVE_LOG = "doubao-asr-native.txt"
         private const val TOKEN_URL = "https://ime.doubao.com/api/v1/user/get_config"
         private const val APP_KEY = "OrnqKvSSrs"
         private const val WS_URL = "wss://frontierx-audio-ime.doubao.com/api/v1/ws"
@@ -188,6 +189,7 @@ internal class DoubaoAsr(private val appContext: Context) {
     private var audioBinArray: Any? = null
     private var clsBlock: Class<*>? = null
     @Volatile private var running = false
+    @Volatile private var lastFeedRc = 0
 
     @Volatile private var pending = StringBuilder()
     @Volatile private var lastText: String = ""
@@ -211,29 +213,53 @@ internal class DoubaoAsr(private val appContext: Context) {
             val clsIdentify = loader.loadClass("com.mammon.audiosdk.enums.SAMICoreIdentify")
             val clsDataType = loader.loadClass("com.mammon.audiosdk.enums.SAMICoreDataType")
 
+            registerNativeLog(loader)
+
             mark(appContext, "start.param")
             val param = buildParam(loader, token, did)
-            mark(appContext, "start.core")
-            val coreObj = clsCore.getDeclaredConstructor().newInstance()
 
+            // 关键事实（反汇编 libaudioeffect.so 得到）：
+            // identify 657–670 在 native 的 switch 表里全指向同一个空实现
+            //   0x1628a0: 打印 "create identify SAMI_NOT_SUPPORT,:%d" → 返回 100002
+            // 也就是说 670（Streaming_ASR_V2）在这个 so 里根本不存在，
+            // 之前无论怎么改参数都不可能绕过去。这里改用 so 真正实现的 650。
+            val candidates = listOf(
+                "SAMICoreIdentify_Streaming_ASR_Online",       // 650，有完整实现
+                "SAMICoreIdentify_Streaming_ASR_Async_Online", // 653，备用
+            )
             // 监听器：SDK 用接口回调，语言层用动态代理接住
             val iface = loader.loadClass("com.mammon.audiosdk.SAMICoreCallBackListener")
-            val proxy = Proxy.newProxyInstance(loader, arrayOf(iface)) { _, method, args ->
-                if (method.name == "onMessageReceived" && args != null && args.size >= 2) {
-                    dispatch(args[0], args[1], listener)
+            var coreObj: Any? = null
+            var chosen = ""
+            var lastRc = -1
+            for (name in candidates) {
+                // 每次换 identify 都新建一个 SAMICore：失败的句柄状态未知，
+                // 复用同一个对象重试可能踩到半初始化的 native 字段。
+                val candidate = clsCore.getDeclaredConstructor().newInstance()
+                val proxy = Proxy.newProxyInstance(loader, arrayOf(iface)) { _, method, args ->
+                    if (method.name == "onMessageReceived" && args != null && args.size >= 2) {
+                        dispatch(args[0], args[1], listener)
+                    }
+                    null
                 }
-                null
+                candidate.javaClass.getMethod("setListener", iface).invoke(candidate, proxy)
+                val identify = enumOf(clsIdentify, name)
+                mark(appContext, "start.createHandle:$name")
+                val rc = candidate.javaClass
+                    .getMethod("SAMICoreCreateHandleByIdentify", clsIdentify, Any::class.java)
+                    .invoke(candidate, identify, param) as Int
+                Log.i(TAG, "createHandle $name -> $rc")
+                if (rc == 0) {
+                    coreObj = candidate
+                    chosen = name
+                    break
+                }
+                lastRc = rc
             }
-            coreObj.javaClass.getMethod("setListener", iface).invoke(coreObj, proxy)
-
-            val identify = enumOf(clsIdentify, "SAMICoreIdentify_Streaming_ASR_V2")
-            mark(appContext, "start.createHandle")
-            val rc = coreObj.javaClass
-                .getMethod("SAMICoreCreateHandleByIdentify", clsIdentify, Any::class.java)
-                .invoke(coreObj, identify, param) as Int
-            if (rc != 0) {
-                listener.onError(rc, "createHandle rc=$rc")
-                return rc
+            if (coreObj == null) {
+                listener.onError(lastRc, "createHandle rc=$lastRc tried=${candidates.joinToString("/")}")
+                mark(appContext, "start.fail:createHandle=$lastRc")
+                return lastRc
             }
 
             val blk = clsBlock!!.getDeclaredConstructor().newInstance()
@@ -247,8 +273,9 @@ internal class DoubaoAsr(private val appContext: Context) {
             audioBinArray = java.lang.reflect.Array.newInstance(clsBin, 1)
             pending = StringBuilder()
             lastText = ""
+            lastFeedRc = 0
             running = true
-            mark(appContext, "start.ready")
+            mark(appContext, "start.ready:$chosen")
             0
         } catch (t: Throwable) {
             Log.e(TAG, "start failed", t)
@@ -266,9 +293,15 @@ internal class DoubaoAsr(private val appContext: Context) {
             setField(audioBin!!, "audioData", pcm)
             (audioBinArray as Array<Any>)[0] = audioBin!!
             setField(block!!, "audioData", audioBinArray)
-            c.javaClass
+            val rc = c.javaClass
                 .getMethod("SAMICoreProcess", clsBlock!!, clsBlock!!)
                 .invoke(c, block, null) as Int
+            if (rc != 0 && lastFeedRc == 0) {
+                lastFeedRc = rc
+                Log.w(TAG, "first feed error rc=$rc @${currentStage()}")
+                mark(appContext, "feed.rc=$rc")
+            }
+            rc
         } catch (t: Throwable) {
             Log.w(TAG, "feed failed: ${t.message}")
             -4
@@ -334,6 +367,37 @@ internal class DoubaoAsr(private val appContext: Context) {
         }
     }
 
+    /**
+     * 把 native 的 `[SAMICORE: ...]` 日志接到 logcat 和文件里。
+     * 之前只能靠错误码猜，有了这行就能看到它到底卡在哪一步（握手 / token / codec）。
+     */
+    private fun registerNativeLog(loader: ClassLoader) {
+        runCatching {
+            val clsCore = loader.loadClass("com.mammon.audiosdk.SAMICore")
+            val iface = loader.loadClass("com.mammon.audiosdk.SAMICoreLogCallback")
+            val proxy = Proxy.newProxyInstance(loader, arrayOf(iface)) { _, method, args ->
+                if (method.name == "onHandle" && args != null && args.size >= 2) {
+                    val msg = args[1] as? String
+                    if (!msg.isNullOrEmpty()) {
+                        Log.i("DoubaoAsrNative", msg)
+                        appendNativeLog(msg)
+                    }
+                }
+                null
+            }
+            clsCore.getMethod("RegisterLog", iface).invoke(null, proxy)
+        }.onFailure { Log.w(TAG, "registerNativeLog failed: ${it.message}") }
+    }
+
+    @Synchronized
+    private fun appendNativeLog(msg: String) {
+        runCatching {
+            val f = File(appContext.filesDir, NATIVE_LOG)
+            if (f.length() > 128 * 1024) f.delete()
+            f.appendText(msg.take(600) + "\n")
+        }
+    }
+
     fun bestText(): String = lastText
 
     // ── 回调翻译 ─────────────────────────────────────────────────────────
@@ -360,8 +424,26 @@ internal class DoubaoAsr(private val appContext: Context) {
         }
     }
 
+    /**
+     * ASR 的识别结果不在 `extra`，也不在 `data`：
+     * `SAMICoreBlock.audioData` 是 `Object[]`，里面装 `SAMICoreAsrResult`，
+     * 文本在这个对象的 `result` 字段里（JSON 或纯文本）。
+     * 之前按 ByteArray 取，永远是空 —— 就算引擎跑通也出不来字。
+     */
     private fun extractText(blk: Any?): String? {
         if (blk == null) return null
+        val dataType = getField(blk, "dataType")?.toString().orEmpty()
+        val array = getField(blk, "audioData") as? Array<*>
+        val first = array?.firstOrNull()
+
+        if (dataType.contains("ASR_Result") || first?.javaClass?.simpleName == "SAMICoreAsrResult") {
+            val raw = getField(first!!, "result") as? String ?: return null
+            return pickJsonText(raw) ?: raw.takeIf { !it.trimStart().startsWith("{") }
+        }
+        if (first is String) {
+            return pickJsonText(first) ?: first
+        }
+
         val extra = getField(blk, "extra") as? String
         if (!extra.isNullOrEmpty()) {
             pickJsonText(extra)?.let { return it }
