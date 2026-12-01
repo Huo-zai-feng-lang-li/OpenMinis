@@ -154,7 +154,12 @@ class DoubaoSpeechRecognitionEngine(private val appContext: Context) : SpeechRec
                 }
             })
             if (rc != 0) {
-                listener.onError(mapError(rc), "createHandle=$rc")
+                val detail = if (rc == -10) {
+                    "sdk install failed: ${DoubaoAsr.lastInstallError() ?: "unknown"}"
+                } else {
+                    "createHandle=$rc"
+                }
+                listener.onError(mapError(rc), detail)
                 cleanup()
                 return
             }
@@ -183,7 +188,15 @@ class DoubaoSpeechRecognitionEngine(private val appContext: Context) : SpeechRec
                 carry = 0
                 totalBytes += FRAME_BYTES
                 listener.onRmsDb(rmsDb(pcm))
-                if (asr.feed(pcm) != 0) break
+                val feedRc = asr.feed(pcm)
+                if (feedRc != 0) {
+                    // 上行断了就当场报错，别让用户对着「正在识别」等到超时。
+                    // -3 只是「已经收尾」，属正常退出，不当错误。
+                    if (feedRc != -3 && recording.get() && !cancelled.get()) {
+                        listener.onError(mapError(feedRc), "feed=$feedRc")
+                    }
+                    break
+                }
                 if (totalBytes >= maxBytes) break
             }
 

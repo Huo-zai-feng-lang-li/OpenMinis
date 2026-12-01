@@ -37,6 +37,11 @@ internal class DoubaoAsr(private val appContext: Context) {
         @Volatile private var installFailed = false
         @Volatile private var sdkLoader: ClassLoader? = null
 
+        /** 装不上时把原因留在内存里，UI 能把「装不上」和「连不上」区分开。 */
+        @Volatile private var installError: String? = null
+
+        fun lastInstallError(): String? = installError
+
         @Synchronized
         fun ensureInstalled(context: Context): Boolean {
             if (installed) return true
@@ -61,6 +66,7 @@ internal class DoubaoAsr(private val appContext: Context) {
                 installed = true
                 true
             } catch (t: Throwable) {
+                installError = "${t.javaClass.simpleName}: ${t.message}"
                 Log.e(TAG, "install failed", t)
                 installFailed = true
                 false
