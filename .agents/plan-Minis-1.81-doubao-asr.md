@@ -163,3 +163,13 @@ v10 真机日志给出两个确定结论：identify 670 已进入真实 `AsrOnWo
   `query=""`、`work_mode=0`、`asr_model_path=""`、`language="zh-CN"`、`sessionId`。
 - 失败兜底：ttnet context 初始化失败只写 `doubao-asr-native.txt`，不阻断 createHandle，
   便于区分「context 没补上」和「dex 仍不匹配」。
+
+## v12：修 SpeechAudioLoader.load() 返回值签名
+
+v11.1 真机：`NoSuchMethodError: No virtual method load()Lcom/bytedance/speech/speechaudio/SpeechAudioLoader$State;`
+发生在 `install.samicore-ok`（SAMICore 静态块）。
+
+- 输入法版 `load()` 返回 `State` 枚举（UNKNOWN / PLUGIN_NOT_EXIST / PLUGIN_LOADED），
+  不是 App 版的 void；只看反编调用处 `getInstance().load();` 会漏掉返回类型。
+- 改：loader2 里补 `SpeechAudioLoader$State` 枚举，`load()` 改为返回 `PLUGIN_NOT_EXIST`；
+  `createSAMICoreBridge()` 仍直接 `new SAMICoreHostBridge()`（原版在非插件态也是这条路）。
