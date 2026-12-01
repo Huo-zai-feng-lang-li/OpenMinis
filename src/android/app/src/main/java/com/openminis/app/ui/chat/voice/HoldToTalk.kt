@@ -45,18 +45,23 @@ fun Modifier.holdToTalk(
     val stopState = rememberUpdatedState(onStop)
     return this.pointerInput(Unit) {
         awaitEachGesture {
-            awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+            val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
 
-            // 长按阈值内抬起 = 普通点击/选词，不触发；超时返回 null = 进入按住态。
-            val releasedEarly = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
-                var up = false
-                while (!up) {
+            // 阈值内抬起 = 普通点击；手指离开 touchSlop = 用户在滑动（上滑发送、
+            // 拖拽），两者都不该开麦。超时返回 null = 进入按住态。
+            val settledEarly = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
+                var settled = false
+                while (!settled) {
                     val event = awaitPointerEvent(PointerEventPass.Initial)
-                    up = event.changes.all { it.changedToUpIgnoreConsumed() }
+                    val change = event.changes.firstOrNull { it.id == down.id }
+                    settled = change == null ||
+                        !change.pressed ||
+                        change.isConsumed ||
+                        (change.position - down.position).getDistance() > viewConfiguration.touchSlop
                 }
                 true
             }
-            if (releasedEarly != null) return@awaitEachGesture
+            if (settledEarly != null) return@awaitEachGesture
             if (!enabledState.value) return@awaitEachGesture
 
             startState.value()
