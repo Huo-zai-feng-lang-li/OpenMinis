@@ -33,6 +33,14 @@ internal class DoubaoAsr(private val appContext: Context) {
         private const val WS_URL = "wss://frontierx-audio-ime.doubao.com/api/v1/ws"
         private const val ASSET_DEX = "doubao-asr/sami-sdk.dex"
 
+        private const val ASSET_LOADER2_DEX = "doubao-asr/sami-loader2.dex"
+
+        /**
+         * 输入法版 SDK 的 `createSAMICoreBridge()` 返回 `SAMICoreBridge` 接口，
+         * 而 App 版返回 `SAMICoreHostBridge` 类；同名 Stub 不能混用，所以
+         * loader2 单独放一份新版实现，dexPath 排第一，遮住下面旧 stub 里的同名类。
+         * 旧 stub 仍要保留：里面的 `J.N` 是 libsscronet 的 JNI_OnLoad 必需的。
+         */
         /**
          * mammon 的 `SAMICore` 静态块会调 `SpeechAudioLoader.load()` 和
          * `createSAMICoreBridge()`，但这两个类只被引用、没有定义在 sami-sdk.dex 里
@@ -95,6 +103,7 @@ internal class DoubaoAsr(private val appContext: Context) {
                 val app = context.applicationContext
                 val dir = File(app.codeCacheDir, "doubao-asr")
                 mark(app, "install.copy")
+                val loader2 = copyAsset(app, ASSET_LOADER2_DEX, File(dir, "sami-loader2.dex"))
                 val stub = copyAsset(app, ASSET_LOADER_DEX, File(dir, "sami-loader-stub.dex"))
                 val dex = copyAsset(app, ASSET_DEX, File(dir, "sami-sdk.dex"))
                 val ttnet = copyAsset(app, ASSET_TTNET_DEX, File(dir, "ttnet.dex"))
@@ -103,15 +112,17 @@ internal class DoubaoAsr(private val appContext: Context) {
                 // SecurityException: Writable dex file '...' is not allowed.
                 // 把文件降成只读（0444）就满足校验；每次启动都调一次，防止
                 // 老版本留下的可写拷贝继续挡路。
+                loader2.setReadOnly()
                 stub.setReadOnly()
                 dex.setReadOnly()
                 ttnet.setReadOnly()
-                // 三条路径用 File.pathSeparator 拼成一个 dexPath，DexClassLoader 会在
-                // 同一个 ClassLoader 里同时看到 stub、SDK 和 Cronet 的 Java 层 ——
-                // 跨 ClassLoader 的话 stub 解析不到 mammon 的 SAMICoreBridge/SAMICoreHostBridge，
-                // 而 libsscronet 的 JNI_OnLoad 也会找不到 com.ttnet.* 的类。
+                // 四条路径用 File.pathSeparator 拼成一个 dexPath，DexClassLoader 会在
+                // 同一个 ClassLoader 里同时看到 loader2、stub、SDK 和 Cronet 的 Java 层。
+                // loader2 必须排第一：它定义的新版 SpeechAudioLoader 返回 SAMICoreBridge
+                // （输入法 SDK 的类型），旧 stub 里同名类会被它遮住，但 stub 里的 J.N 仍生效。
                 sdkLoader = dalvik.system.DexClassLoader(
-                    stub.absolutePath + File.pathSeparator + dex.absolutePath +
+                    loader2.absolutePath + File.pathSeparator + stub.absolutePath +
+                        File.pathSeparator + dex.absolutePath +
                         File.pathSeparator + ttnet.absolutePath,
                     null,
                     app.applicationInfo.nativeLibraryDir,
@@ -131,6 +142,7 @@ internal class DoubaoAsr(private val appContext: Context) {
                 return try {
                     val app = context.applicationContext
                     val buffers = arrayOf(
+                        directBuffer(app.assets.open(ASSET_LOADER2_DEX).use { it.readBytes() }),
                         directBuffer(app.assets.open(ASSET_LOADER_DEX).use { it.readBytes() }),
                         directBuffer(app.assets.open(ASSET_DEX).use { it.readBytes() }),
                         directBuffer(app.assets.open(ASSET_TTNET_DEX).use { it.readBytes() }),
@@ -214,6 +226,7 @@ internal class DoubaoAsr(private val appContext: Context) {
             val clsDataType = loader.loadClass("com.mammon.audiosdk.enums.SAMICoreDataType")
 
             registerNativeLog(loader)
+            initTtnetContext(loader)
 
             mark(appContext, "start.param")
             val param = buildParam(loader, token, did)
@@ -487,6 +500,28 @@ internal class DoubaoAsr(private val appContext: Context) {
 
     // ── 参数 ────────────────────────────────────────────────────────────
 
+    /**
+     * TTNet 的 native 引擎要求一份全局 ApplicationContext：
+     * `Cronet_Engine_StartWithParams` 拿不到就返回 -300（日志 `### NO global context`），
+     * SDK 侧表现为 ServiceWrapper init failed = 185002。
+     * `SAMICore.InitTTNetDynamicContext()` 传的是 null，所以只能我们自己补。
+     * ContextUtils 的 native 方法由 libsscronet 的 JNI_OnLoad 注册（audioeffect 加载时已触发），
+     * 这里只需要把 Java 侧的 context 塞进去。
+     */
+    private fun initTtnetContext(loader: ClassLoader) {
+        try {
+            val cls = loader.loadClass("com.ttnet.org.chromium.base.ContextUtils")
+            cls.getMethod("initApplicationContext", Context::class.java).invoke(null, appContext)
+            Log.i(TAG, "ttnet context ok")
+        } catch (t: Throwable) {
+            // 失败不致命：先记下来，后面 createHandle 的错误码会告诉我们有没有影响。
+            Log.w(TAG, "ttnet context failed: ${t.javaClass.simpleName}: ${t.message}")
+            appendNativeLog(
+                "ttnet-context-failed ${t.javaClass.simpleName}: ${t.message}\n",
+            )
+        }
+    }
+
     private fun buildParam(loader: ClassLoader, token: String, did: String): Any {
         val cls = loader.loadClass("com.mammon.audiosdk.structures.SAMICoreAsrContextCreateParameter")
         val p = cls.getDeclaredConstructor().newInstance()
@@ -516,11 +551,29 @@ internal class DoubaoAsr(private val appContext: Context) {
         setField(p, "enable_net_transport_compress", 1)
         setField(p, "frame_time_ms", 20)
         setField(p, "extra", "{}")
+        // 输入法版（classes3.dex）比 App 版多 39 个字段，native 会直接按字段名反射读取，
+        // 缺一个就抛 NoSuchFieldError 并把 createHandle 打成失败。这里补齐必填的几个：
+        // 空串表示走服务端默认模型，work_mode 0 = 在线流式。
+        setField(p, "query", "")
+        setField(p, "work_mode", 0)
+        setField(p, "asr_model_path", "")
+        setField(p, "language", "zh-CN")
+        setField(p, "sessionId", UUID.randomUUID().toString())
 
-        // 注意：曾经在这里装配 `SAMICoreAppCommonParameter`（appId / fpId / deviceId …）。
-        // 但这个类在 sami-sdk.dex 里根本不存在（jadx --single-class 明确 not found，
-        // 字符串表里也没有），loadClass 必然抛 ClassNotFoundException，start() 直接 -11。
-        // ASR 参数本身也没有 appCommonParameter 字段，setField 是 no-op，故整段删除。
+        val appCommon = runCatching {
+            loader.loadClass("com.mammon.audiosdk.structures.SAMICoreAppCommonParameter")
+        }.getOrNull()
+        if (appCommon != null) {
+            val ap = appCommon.getDeclaredConstructor().newInstance()
+            setField(ap, "appId", 401734)
+            setField(ap, "appVersion", "1.5.7")
+            setField(ap, "appUpdateVersion", "1.5.7")
+            setField(ap, "appChannel", "")
+            setField(ap, "deviceId", did)
+            setField(ap, "devicePlatform", 1)
+            setField(ap, "fpId", 0x435)
+            setField(p, "appCommonParameter", ap)
+        }
         return p
     }
 

@@ -144,3 +144,22 @@ rm -f src/android/app/src/main/jniLibs/arm64-v8a/lib{audioeffect,sscronet,ttbori
   libttffmpeg/libbytenn）。
 - 风险：输入法版可能的 JNI 类/字段差异会在 `start.classes` 或 `start.param` 阶段暴露；
   错误码和 stage 已能区分。
+
+## v11：修 dex 版本错配 + 给 TTNet 补 ApplicationContext
+
+v10 真机日志给出两个确定结论：identify 670 已进入真实 `AsrOnWorker`（不再是 100002），
+但 `createHandle` 返回 185002，且 JNI 连续抛 `NoSuchFieldError`
+（`query` / `work_mode` / `asr_model_path` / `appCommonParameter`）。
+
+- 根因 1：`sami-sdk.dex` 还是豆包 App 版，`SAMICoreAsrContextCreateParameter` 比输入法版少 39 个字段。
+  改：换成输入法 `classes3.dex`（9,063,844 B），字段表与 so 对齐。
+- 根因 2：输入法 `SAMICore` 静态块调用 `SpeechAudioLoader.getInstance().createSAMICoreBridge()`
+  并要求返回类型是 `SAMICoreBridge`（App 版是 `SAMICoreHostBridge`）。
+  改：新增 `sami-loader2.dex`（1,020 B），dexPath 排第一遮住旧同名类；旧 stub 保留，`J.N` 仍被 sscronet 需要。
+- 根因 3：Cronet `StartWithParamsInternal ### NO global context` → `-300` → 185002。
+  `SAMICoreAppCommonParameter` 没有 context 字段，`InitTTNetDynamicContext` 传 null。
+  改：createHandle 前反射调 `com.ttnet.org.chromium.base.ContextUtils.initApplicationContext(app)`。
+- 参数补齐：`appCommonParameter`（appId 401734 / appVersion 1.5.7 / deviceId / devicePlatform 1 / fpId 0x435）、
+  `query=""`、`work_mode=0`、`asr_model_path=""`、`language="zh-CN"`、`sessionId`。
+- 失败兜底：ttnet context 初始化失败只写 `doubao-asr-native.txt`，不阻断 createHandle，
+  便于区分「context 没补上」和「dex 仍不匹配」。
