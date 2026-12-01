@@ -22,6 +22,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Gradle 依赖 + wrapper 缓存：首次仍是冷启动，之后每轮省掉几分钟的
+      # 依赖下载。key 只看构建脚本，业务代码改动不会让缓存失效。
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('src/android/**/*.gradle*', 'src/android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -31,10 +43,33 @@ jobs:
         with:
           go-version: '1.25'   # go.mod wants 1.25.5; toolchain auto-download covers it
 
+      # gomobile / rclone 的 Go 模块与编译缓存。
+      - name: Cache Go
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+            ~/go/bin
+          key: go-${{ runner.os }}-${{ hashFiles('deps/rclone-mobile/go.sum', 'deps/build_rclone_android.sh') }}
+          restore-keys: |
+            go-${{ runner.os }}-
+
+      # SDK/NDK 是每轮最慢的下载项（约 1–2 GB）。缓存命中时整步跳过；
+      # 未命中时重新安装，安装前清掉半成品，保证可重入。
+      - name: Cache Android SDK
+        id: android-sdk-cache
+        uses: actions/cache@v4
+        with:
+          path: .android-sdk
+          key: android-sdk-13114758-platform36-buildtools36-ndk27.1-cmake3.22
+
       - name: Android SDK
+        if: steps.android-sdk-cache.outputs.cache-hit != 'true'
         run: |
           wget -q https://dl.google.com/android/repository/commandlinetools-linux-13114758_latest.zip -O /tmp/ct.zip
           mkdir -p "$ANDROID_HOME/cmdline-tools"
+          rm -rf "$ANDROID_HOME/cmdline-tools/latest"
           unzip -q /tmp/ct.zip -d "$ANDROID_HOME/cmdline-tools"
           mv "$ANDROID_HOME/cmdline-tools/cmdline-tools" "$ANDROID_HOME/cmdline-tools/latest"
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
@@ -78,7 +113,7 @@ jobs:
           # so keyboard/IME pop and UI transitions feel laggy vs the release
           # main app. perf keeps DEV_TOOLS + the .vd suffix + the same CI
           # signing key (in-place update), but is AOT-compilable and fast.
-          ./gradlew --no-daemon :app:assemblePerf
+          ./gradlew --no-daemon --build-cache :app:assemblePerf
 
       - name: Collect APKs
         run: |
