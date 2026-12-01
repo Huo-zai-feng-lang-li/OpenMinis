@@ -124,3 +124,23 @@ rm -f src/android/app/src/main/jniLibs/arm64-v8a/lib{audioeffect,sscronet,ttbori
   `filesDir/doubao-asr-native.txt`（128 KB 滚动）；`feed` 首次非 0 返回码写进 stage。
 - 预期：若 650 建句柄成功但服务端不认这套 URL/token，日志里会直接出现握手/token 的具体错误，
   不用再靠错误码猜。
+
+## v10 — 更正 v9：不是 670 空实现，是整份 so 带错（App 版没有 ASR）
+
+- v9 的结论是误读跳表得到的：把一张不相干的表当成 identify 分发表，才会得出「650 有实现」。
+- 用符号表复核：App 版 `SAMICoreCreateHandleByIdentify@0x1621c0`（6960 B）的分发只覆盖
+  0/1/2/3、114–117/119、200–214、300–324、401/402/405、502–521、550–554、600–614、700、801、900、9100/9101、2000。
+  **650 与 670 都不在其中**，全部落到 0x1628a0 的 NOT_SUPPORT 桩 → 100002。
+- 反证：豆包输入法 1.5.7 的 `libaudioeffect.so`（12,852,216 B，App 版 11,708,600 B）在
+  `SAMICoreCreateHandleByIdentify@0x4f19f8` 里显式比较：
+  0x28a=650、0x28b=651、0x28d=653、0x29e=670，四条都是真实构造路径；
+  且这份 so 独有 `AsrOnWorker`/`AsrOffWorker`/`asr_context stream result` 等整套 ASR 引擎符号，
+  App 版一个都没有（App 版只有音效/变声，ASR 走的是另一套 `SpeechNativeCore`）。
+- 结论：100002 与参数、token、format 全无关，是「包里的 so 不对」。
+- 改：`jniLibs/arm64-v8a/libaudioeffect.so` 换成输入法版（sha256 前 16 `8042499EC243EDD9`）；
+  identify 次序改回 670 → 650 → 653（三者在输入法版里都是真的）。
+- 兼容性依据：两份 so 都导出 `Java_com_mammon_audiosdk_bridge_SAMICoreHostBridge_Native_1*`，
+  所以现有 sami-sdk.dex + loader-stub + ttnet.dex 不用动；输入法版 NEEDED 更少（不再依赖
+  libttffmpeg/libbytenn）。
+- 风险：输入法版可能的 JNI 类/字段差异会在 `start.classes` 或 `start.param` 阶段暴露；
+  错误码和 stage 已能区分。

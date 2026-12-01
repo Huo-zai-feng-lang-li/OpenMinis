@@ -218,14 +218,16 @@ internal class DoubaoAsr(private val appContext: Context) {
             mark(appContext, "start.param")
             val param = buildParam(loader, token, did)
 
-            // 关键事实（反汇编 libaudioeffect.so 得到）：
-            // identify 657–670 在 native 的 switch 表里全指向同一个空实现
-            //   0x1628a0: 打印 "create identify SAMI_NOT_SUPPORT,:%d" → 返回 100002
-            // 也就是说 670（Streaming_ASR_V2）在这个 so 里根本不存在，
-            // 之前无论怎么改参数都不可能绕过去。这里改用 so 真正实现的 650。
+            // 关键事实（对比豆包 App 与豆包输入法两份 libaudioeffect.so 得到）：
+            // App 版（11.7MB）的 SAMICoreCreateHandleByIdentify(0x1621c0) 分发范围里
+            // 根本没有 650–673，任何 ASR identify 都落到 0x1628a0 的 NOT_SUPPORT 桩 → 100002。
+            // 输入法版（12.8MB）在 0x4f19f8 显式实现 650/651/653/670（cmp w20,#0x28a/#0x28b/#0x28d/#0x29e），
+            // 且 so 内含 AsrOnWorker/AsrOffWorker/asr_context 等整套 ASR 引擎字符串。
+            // 所以 100002 从来不是参数问题，是包里的 so 带错了。现在换成输入法那份。
             val candidates = listOf(
-                "SAMICoreIdentify_Streaming_ASR_Online",       // 650，有完整实现
-                "SAMICoreIdentify_Streaming_ASR_Async_Online", // 653，备用
+                "SAMICoreIdentify_Streaming_ASR_V2",           // 670，frontierx 新链路（首选）
+                "SAMICoreIdentify_Streaming_ASR_Online",       // 650，备用
+                "SAMICoreIdentify_Streaming_ASR_Async_Online", // 653，兜底
             )
             // 监听器：SDK 用接口回调，语言层用动态代理接住
             val iface = loader.loadClass("com.mammon.audiosdk.SAMICoreCallBackListener")
