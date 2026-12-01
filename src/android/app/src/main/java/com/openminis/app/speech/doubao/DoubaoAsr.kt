@@ -38,6 +38,11 @@ internal class DoubaoAsr(private val appContext: Context) {
          * （它们属于豆包 App 的另一份 dex，原版实现还拖进 librarian / mira / 日志一堆东西）。
          * 这里补一个同名的极简实现，只做 mammon 真正需要的事：加载 libaudioeffect.so，
          * 返回 SAMICoreHostBridge。必须和 sami-sdk.dex 进同一个 ClassLoader。
+         *
+         * 同一个 dex 里还塞了 `J.N`：libsscronet.so 的 JNI_OnLoad 会
+         * FindClass("J/N") 并 RegisterNatives（209 个 Mxxx 方法名就写死在 so 里），
+         * 找不到就直接 `FATAL Failed to find class J/N` → SIGTRAP 闪退。
+         * J.N 在豆包 classes.dex 里只有 native 声明，照抄签名即可，无实现。
          */
         private const val ASSET_LOADER_DEX = "doubao-asr/sami-loader-stub.dex"
 
