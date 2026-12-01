@@ -173,3 +173,17 @@ v11.1 真机：`NoSuchMethodError: No virtual method load()Lcom/bytedance/speech
   不是 App 版的 void；只看反编调用处 `getInstance().load();` 会漏掉返回类型。
 - 改：loader2 里补 `SpeechAudioLoader$State` 枚举，`load()` 改为返回 `PLUGIN_NOT_EXIST`；
   `createSAMICoreBridge()` 仍直接 `new SAMICoreHostBridge()`（原版在非插件态也是这条路）。
+
+## v13：整套 native/TTNet 对齐到输入法版
+
+v12 真机：按住后「正在连接」→ 闪退（native 崩溃，Java 层无可捕获异常）。
+v12 与 v10 的差异只剩「ime sdk + loader2 + context 注入 + InitTTNetDynamicContext」，
+而 jniLibs 里 `libsscronet.so` / `libttboringssl.so` / `libttcrypto.so` 仍是豆包 App 版，
+`ttnet.dex` 也是 App 的 classes35 —— 与输入法版 `libaudioeffect.so` 不是同一次构建。
+
+- 对齐：`libsscronet.so` 6,979,520（sha `eee45e59…`）、`libttboringssl.so` 380,208（`f43dd760…`）、
+  `libttcrypto.so` 1,240,008（`f890c0ba…`）换成输入法 1.5.7 版本；
+  `ttnet.dex` 换成输入法 `classes4.dex`（3,078,104 B，36 个 `com/ttnet/*` 类）。
+- 去掉 `InitTTNetDynamicContext()`：native 入口、参数 null，是 v12 里唯一新增的 native 调用，
+  先排除它；`ContextUtils.initApplicationContext` 保留（纯 Java，不会崩）。
+- 若仍崩，下次启动红字里的 `[上次中断于 …]` 会指出是 `start.createHandle` 还是更早。
