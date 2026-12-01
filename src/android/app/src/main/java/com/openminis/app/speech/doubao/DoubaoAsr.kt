@@ -49,6 +49,27 @@ internal class DoubaoAsr(private val appContext: Context) {
         /** 装不上时把原因留在内存里，UI 能把「装不上」和「连不上」区分开。 */
         @Volatile private var installError: String? = null
 
+        /**
+         * 最后一步走到哪了。native 崩溃时进程直接没了，留不下堆栈，
+         * 只能靠崩溃前落盘的这行字判断死在哪一步 —— 下次启动读文件即可。
+         */
+        @Volatile private var stage: String = "none"
+
+        fun currentStage(): String = stage
+
+        fun lastStageFromDisk(context: Context): String? = runCatching {
+            File(context.filesDir, "doubao-asr-stage.txt").readText().trim().takeLast(200)
+        }.getOrNull()
+
+        private fun mark(context: Context, next: String) {
+            stage = next
+            Log.i(TAG, "stage: $next")
+            runCatching {
+                File(context.filesDir, "doubao-asr-stage.txt")
+                    .appendText("${System.currentTimeMillis()} $next\n")
+            }
+        }
+
         fun lastInstallError(): String? = installError
 
         @Synchronized
@@ -58,8 +79,10 @@ internal class DoubaoAsr(private val appContext: Context) {
             return try {
                 val app = context.applicationContext
                 val dir = File(app.codeCacheDir, "doubao-asr")
+                mark(app, "install.copy")
                 val stub = copyAsset(app, ASSET_LOADER_DEX, File(dir, "sami-loader-stub.dex"))
                 val dex = copyAsset(app, ASSET_DEX, File(dir, "sami-sdk.dex"))
+                mark(app, "install.readonly")
                 // Android 14 起禁止从可写位置加载 dex：
                 // SecurityException: Writable dex file '...' is not allowed.
                 // 把文件降成只读（0444）就满足校验；每次启动都调一次，防止
@@ -75,8 +98,11 @@ internal class DoubaoAsr(private val appContext: Context) {
                     app.applicationInfo.nativeLibraryDir,
                     app.classLoader,
                 )
+                mark(app, "install.classloader")
                 // 触发 SDK 静态块：SpeechAudioLoader.load() + createSAMICoreBridge()
+                // 这一步会 System.loadLibrary("audioeffect")，是整个流程最容易原生崩溃的地方。
                 Class.forName("com.mammon.audiosdk.SAMICore", true, sdkLoader)
+                mark(app, "install.samicore-ok")
                 installed = true
                 true
             } catch (t: Throwable) {
@@ -155,16 +181,20 @@ internal class DoubaoAsr(private val appContext: Context) {
         if (!ensureInstalled(appContext)) return -10
         val loader = sdkLoader ?: return -10
         return try {
+            mark(appContext, "start.token")
             val token = TokenCache.get(appContext)
             val did = TokenCache.deviceId(appContext)
 
+            mark(appContext, "start.classes")
             val clsCore = loader.loadClass("com.mammon.audiosdk.SAMICore")
             clsBlock = loader.loadClass("com.mammon.audiosdk.structures.SAMICoreBlock")
             val clsBin = loader.loadClass("com.mammon.audiosdk.structures.SAMICoreAudioBin")
             val clsIdentify = loader.loadClass("com.mammon.audiosdk.enums.SAMICoreIdentify")
             val clsDataType = loader.loadClass("com.mammon.audiosdk.enums.SAMICoreDataType")
 
+            mark(appContext, "start.param")
             val param = buildParam(loader, token, did)
+            mark(appContext, "start.core")
             val coreObj = clsCore.getDeclaredConstructor().newInstance()
 
             // 监听器：SDK 用接口回调，语言层用动态代理接住
@@ -178,6 +208,7 @@ internal class DoubaoAsr(private val appContext: Context) {
             coreObj.javaClass.getMethod("setListener", iface).invoke(coreObj, proxy)
 
             val identify = enumOf(clsIdentify, "SAMICoreIdentify_Streaming_ASR_V2")
+            mark(appContext, "start.createHandle")
             val rc = coreObj.javaClass
                 .getMethod("SAMICoreCreateHandleByIdentify", clsIdentify, Any::class.java)
                 .invoke(coreObj, identify, param) as Int
@@ -198,10 +229,12 @@ internal class DoubaoAsr(private val appContext: Context) {
             pending = StringBuilder()
             lastText = ""
             running = true
+            mark(appContext, "start.ready")
             0
         } catch (t: Throwable) {
             Log.e(TAG, "start failed", t)
-            listener.onError(-11, t.message)
+            mark(appContext, "start.fail:${t.javaClass.simpleName}")
+            listener.onError(-11, "${t.message} @${currentStage()}")
             -11
         }
     }
@@ -261,11 +294,13 @@ internal class DoubaoAsr(private val appContext: Context) {
     fun release() {
         val c = core ?: return
         core = null
+        mark(appContext, "release.destroy")
         Log.i(TAG, "release: destroying native handle")
         try {
             c.javaClass.getMethod("SAMICoreDestroyHandle").invoke(c)
         } catch (_: Throwable) {
         }
+        mark(appContext, "release.done")
         Log.i(TAG, "release: destroyed")
     }
 
@@ -379,16 +414,10 @@ internal class DoubaoAsr(private val appContext: Context) {
         setField(p, "frame_time_ms", 20)
         setField(p, "extra", "{}")
 
-        val clsCommon = loader.loadClass("com.mammon.audiosdk.structures.SAMICoreAppCommonParameter")
-        val common = clsCommon.getDeclaredConstructor().newInstance()
-        setField(common, "appId", 401734)
-        setField(common, "fpId", 0x435)
-        setField(common, "deviceId", did)
-        setField(common, "devicePlatform", 1)
-        setField(common, "appVersion", "1.5.7")
-        setField(common, "appUpdateVersion", "0x5fd9d82")
-        setField(common, "appChannel", "googleplay")
-        setField(p, "appCommonParameter", common)
+        // 注意：曾经在这里装配 `SAMICoreAppCommonParameter`（appId / fpId / deviceId …）。
+        // 但这个类在 sami-sdk.dex 里根本不存在（jadx --single-class 明确 not found，
+        // 字符串表里也没有），loadClass 必然抛 ClassNotFoundException，start() 直接 -11。
+        // ASR 参数本身也没有 appCommonParameter 字段，setField 是 no-op，故整段删除。
         return p
     }
 

@@ -499,7 +499,10 @@ object SpeechRecognitionManager {
                 if (failed != null) onFailedAudio?.invoke(failed)
                 setState(RecognitionState.IDLE)
                 resetLevels()
-                if (failed == null) onError(error, message)
+                if (failed == null) {
+                    // 把引擎 id 带进错误文案：用户截图就能看出是豆包还是系统识别在报错。
+                    onError(error, message?.let { "$it · $engineId" } ?: engineId)
+                }
                 refreshAvailability()
             }
 

@@ -157,9 +157,9 @@ class DoubaoSpeechRecognitionEngine(private val appContext: Context) : SpeechRec
                 val detail = if (rc == -10) {
                     "sdk install failed: ${DoubaoAsr.lastInstallError() ?: "unknown"}"
                 } else {
-                    "createHandle=$rc"
+                    "createHandle=$rc @${DoubaoAsr.currentStage()}"
                 }
-                listener.onError(mapError(rc), detail)
+                listener.onError(mapError(rc), detail + deathHint())
                 cleanup()
                 return
             }
@@ -221,6 +221,17 @@ class DoubaoSpeechRecognitionEngine(private val appContext: Context) : SpeechRec
         active = null
         finalLatch = null
         if (notify) recording.set(false)
+    }
+
+    /**
+     * 上一次进程是不是死在 SDK 里。native 段崩溃来不及抛异常，
+     * 只留下 breadcrumb；把它带进错误文案，用户截一张图就能定位。
+     */
+    private fun deathHint(): String {
+        val last = DoubaoAsr.lastStageFromDisk(appContext)?.substringAfterLast('\n')
+            ?.substringAfter(' ')?.trim().orEmpty()
+        if (last.isEmpty() || last == "start.ready" || last.startsWith("start.fail")) return ""
+        return " [上次中断于 $last]"
     }
 
     private fun mapError(code: Int): RecognitionError = when (code) {
