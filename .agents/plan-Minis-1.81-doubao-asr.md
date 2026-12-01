@@ -217,3 +217,27 @@ v12 与 v10 的差异只剩「ime sdk + loader2 + context 注入 + InitTTNetDyna
 未验证假设：native 取的是 `token` 还是 `sami_token` 字段；`iid` 暂用 device_id；
 650 链路是否仍受 Cronet -300 影响。下一次真机日志的 `parse the token failed`
 是否消失是第一个判据。
+
+## v15：按输入法 1.5.8 的真实调用序列修收尾与 token
+
+从 `com.bytedance.android.input.common.asr.sdkImp.SdkImpl`（豆包输入法 classes.dex）
+反编译出真实参数，和当前实现逐项对齐：
+
+- `token` 不是 JWT：输入法传 `{"device_id": did, "aid": "401734"}`；
+  JWT 只放在 `header["x-tt-token"]`。v14 把 JWT 塞进 token，native 会把它当
+  query 参数，服务端鉴权/路由都不对。
+- 收尾不是空音频：输入法把最后一帧 `block.extra` 设为
+  `{"finish_audio":true}` 再 `SAMICoreProcess`，native 才会 `send FinishTask`。
+  v14 只送 `ByteArray(0)`，服务端一直等音频，必然
+  `no transcript before timeout`。
+- `format=speech_opus` 保留（输入法先写 pcm 后又覆盖成 speech_opus，
+  由 SDK 内部编码）；`enable_multi_connection=true`、`query` 带
+  did/iid/version 元数据、`appVersion=1.5.8`。
+- 670（Streaming_ASR_V2）提回首选，和输入法一致；650/653 兜底。
+- TTNet 全局上下文：`CronetLibraryLoader.a()` 真正写的是
+  `com.ttnet.org.chromium.base.b.a`，不是 ContextUtils；v14 反射的
+  `ContextUtils` 在 ttnet.dex 里不存在，`CronetLibraryLoader.ensureInitialized`
+  也不存在，等于没初始化。v15 直接写 `b.a`。
+- 超时错误追加 `fed=KB rc=stage`，下次失败能一眼区分「没连上/没出字」。
+
+版本 1.82(113)。

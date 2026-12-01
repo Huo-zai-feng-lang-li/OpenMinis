@@ -41,10 +41,10 @@ class DoubaoSpeechRecognitionEngine(private val appContext: Context) : SpeechRec
         private const val MAX_TAKE_SECONDS = 60
 
         /** 松手后等 ASR 建连的上限；第一次取 token 可能慢，但再久用户也等不了。 */
-        private const val CONNECT_WAIT_MS = 3_000L
+        private const val CONNECT_WAIT_MS = 5_000L
 
         /** 建连完成后等最终结果的上限。 */
-        private const val FINAL_WAIT_MS = 4_000L
+        private const val FINAL_WAIT_MS = 6_000L
 
         /** 未连上时最多缓存整段音频（60 s），超了丢最旧的，保证内存有界。 */
         private const val MAX_BACKLOG_BYTES = SAMPLE_RATE * 2 * MAX_TAKE_SECONDS
@@ -110,7 +110,12 @@ class DoubaoSpeechRecognitionEngine(private val appContext: Context) : SpeechRec
                 if (best.isNotEmpty()) {
                     signals.final(best)
                 } else {
-                    signals.error(RecognitionError.TIMED_OUT, "no transcript before timeout")
+                    val detail = active?.summary().orEmpty()
+                    signals.error(
+                        RecognitionError.TIMED_OUT,
+                        if (detail.isEmpty()) "no transcript before timeout"
+                        else "no transcript before timeout ($detail)",
+                    )
                 }
                 cleanup(signals.gen)
             }

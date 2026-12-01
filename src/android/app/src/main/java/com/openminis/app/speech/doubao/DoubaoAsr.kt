@@ -202,6 +202,8 @@ internal class DoubaoAsr(private val appContext: Context) {
     private var clsBlock: Class<*>? = null
     @Volatile private var running = false
     @Volatile private var lastFeedRc = 0
+    @Volatile private var fedBytes = 0L
+    @Volatile private var lastPcm: ByteArray? = null
 
     /**
      * [T-doubao-voice-start-race] start() 内部要取 token（最长 8 s）。
@@ -248,13 +250,12 @@ internal class DoubaoAsr(private val appContext: Context) {
             // 输入法版（12.8MB）在 0x4f19f8 显式实现 650/651/653/670（cmp w20,#0x28a/#0x28b/#0x28d/#0x29e），
             // 且 so 内含 AsrOnWorker/AsrOffWorker/asr_context 等整套 ASR 引擎字符串。
             // 所以 100002 从来不是参数问题，是包里的 so 带错了。现在换成输入法那份。
-            // v14：650 提到第一位。670（V2）在本机的 Cronet 初始化失败
-            // （StartWithParams -300 / NO global context → 185002）是必现的，
-            // 先试它只会白白多等一轮；650 的 handle 创建是成功的，当前
-            // 只剩 WS token 格式问题。
+            // v15：650（老 online 引擎）createHandle 能过，但收尾只发空音频，
+            // 服务端永远等不到 FinishTask → no transcript。现在按输入法 1.5.8
+            // 的真实链路走 670（Streaming_ASR_V2 + frontierx），650 仅作兜底。
             val candidates = listOf(
-                "SAMICoreIdentify_Streaming_ASR_Online",       // 650，在线流式（首选）
-                "SAMICoreIdentify_Streaming_ASR_V2",           // 670，frontierx 新链路（Cronet 修好后再提回首位）
+                "SAMICoreIdentify_Streaming_ASR_V2",           // 670，输入法同款链路
+                "SAMICoreIdentify_Streaming_ASR_Online",       // 650，兜底
                 "SAMICoreIdentify_Streaming_ASR_Async_Online", // 653，兜底
             )
             // 监听器：SDK 用接口回调，语言层用动态代理接住
@@ -296,6 +297,7 @@ internal class DoubaoAsr(private val appContext: Context) {
             val bin = clsBin.getDeclaredConstructor().newInstance()
             setField(blk, "dataType", enumOf(clsDataType, "SAMICoreDataType_AudioBin"))
             setField(blk, "numberAudioData", 1)
+            setField(blk, "extra", "{}")
 
             if (abort) {
                 // 取 token / createHandle 期间用户已经抬手或取消：句柄直接销毁，
@@ -314,6 +316,8 @@ internal class DoubaoAsr(private val appContext: Context) {
             pending = StringBuilder()
             lastText = ""
             lastFeedRc = 0
+            fedBytes = 0
+            lastPcm = null
             running = true
             mark(appContext, "start.ready:$chosen")
             0
@@ -333,9 +337,12 @@ internal class DoubaoAsr(private val appContext: Context) {
             setField(audioBin!!, "audioData", pcm)
             (audioBinArray as Array<Any>)[0] = audioBin!!
             setField(block!!, "audioData", audioBinArray)
+            setField(block!!, "extra", "{}")
             val rc = c.javaClass
                 .getMethod("SAMICoreProcess", clsBlock!!, clsBlock!!)
                 .invoke(c, block, null) as Int
+            lastPcm = pcm
+            fedBytes += pcm.size
             if (rc != 0 && lastFeedRc == 0) {
                 lastFeedRc = rc
                 Log.w(TAG, "first feed error rc=$rc @${currentStage()}")
@@ -363,15 +370,15 @@ internal class DoubaoAsr(private val appContext: Context) {
             return
         }
         running = false
-        Log.i(TAG, "stop: flushing, handle stays alive until final callback")
-        flush()
+        Log.i(TAG, "stop: sending finish_audio, handle stays alive until final callback")
+        flush(finish = true)
     }
 
-    /** 丢弃这次识别；同样先 flush，延迟释放，避免在回调在途时销毁。 */
+    /** 丢弃这次识别；同样先发送结束帧，延迟释放，避免在回调在途时销毁。 */
     fun cancel() {
         abort = true
         running = false
-        flush()
+        flush(finish = true)
         releaseSoon(800)
     }
 
@@ -401,16 +408,32 @@ internal class DoubaoAsr(private val appContext: Context) {
         Log.i(TAG, "release: destroyed")
     }
 
-    private fun flush() {
+    /**
+     * 收尾帧必须是「真实 PCM + extra.finish_audio=true」。
+     *
+     * 输入法 SdkImpl.r() 的实现：最后一帧 block.extra 写入
+     * `{"finish_audio":true}` 后再 SAMICoreProcess，native 才会 send FinishTask。
+     * 只送一个空 ByteArray 不会触发收尾，服务端一直等音频，最后就是
+     * "no transcript before timeout"。
+     */
+    private fun flush(finish: Boolean) {
         val c = core ?: return
         try {
-            setField(audioBin!!, "audioData", ByteArray(0))
+            val data = lastPcm ?: ByteArray(640)
+            setField(audioBin!!, "audioData", data)
             (audioBinArray as Array<Any>)[0] = audioBin!!
             setField(block!!, "audioData", audioBinArray)
-            c.javaClass.getMethod("SAMICoreProcess", clsBlock!!, clsBlock!!).invoke(c, block, null)
+            setField(block!!, "extra", if (finish) "{\"finish_audio\":true}" else "{}")
+            val rc = c.javaClass.getMethod("SAMICoreProcess", clsBlock!!, clsBlock!!)
+                .invoke(c, block, null) as Int
+            if (rc != 0) Log.w(TAG, "flush rc=$rc finish=$finish")
         } catch (_: Throwable) {
         }
     }
+
+    /** 给超时错误带上现场，下一次失败能直接定位是没连上还是没出字。 */
+    fun summary(): String =
+        "fed=${fedBytes / 1024}KB rc=$lastFeedRc stage=$stage"
 
     /**
      * 把 native 的 `[SAMICORE: ...]` 日志接到 logcat 和文件里。
@@ -539,27 +562,25 @@ internal class DoubaoAsr(private val appContext: Context) {
      * 这里只需要把 Java 侧的 context 塞进去。
      */
     private fun initTtnetContext(loader: ClassLoader) {
+        // CronetLibraryLoader.a() 真正写的是 com.ttnet.org.chromium.base.b.a；
+        // 我们的 ttnet.dex 没有 base/ContextUtils，反射 ContextUtils 必然失败，
+        // 之前那句 "ttnet context ok" 从未打印过。直接写 b.a 才是有效上下文。
+        try {
+            val cls = loader.loadClass("com.ttnet.org.chromium.base.b")
+            cls.getField("a").set(null, appContext)
+            Log.i(TAG, "ttnet base context ok")
+            return
+        } catch (t: Throwable) {
+            Log.e(TAG, "ttnet base context failed: ${t.javaClass.simpleName}: ${t.message}")
+            appendNativeLog("ttnet-base-context-failed ${t.javaClass.simpleName}: ${t.message}\n")
+        }
         try {
             val cls = loader.loadClass("com.ttnet.org.chromium.base.ContextUtils")
             cls.getMethod("initApplicationContext", Context::class.java).invoke(null, appContext)
-            Log.i(TAG, "ttnet context ok")
-            return
+            Log.i(TAG, "ttnet ContextUtils ok")
         } catch (t: Throwable) {
-            // 这不是「可有可无」的失败：Cronet 起不来会直接让 650 链路报
-            // 100001 / 185002，所以必须让它出现在 logcat，而不是只写进文件。
             Log.e(TAG, "ttnet ContextUtils failed: ${t.javaClass.simpleName}: ${t.message}")
             appendNativeLog("ttnet-context-failed ${t.javaClass.simpleName}: ${t.message}\n")
-        }
-        // 随包的 ttnet.dex 只有 net/impl，没有 base/ContextUtils。
-        // 退一步走 TTNet 自己的初始化入口 CronetLibraryLoader.ensureInitialized。
-        try {
-            val cls = loader.loadClass("com.ttnet.org.chromium.net.impl.CronetLibraryLoader")
-            val m = cls.getMethod("ensureInitialized", Context::class.java, Runnable::class.java)
-            m.invoke(null, appContext, Runnable { Log.i(TAG, "ttnet cronet initialized") })
-            Log.i(TAG, "ttnet context via CronetLibraryLoader")
-        } catch (t: Throwable) {
-            Log.e(TAG, "ttnet context unavailable: ${t.javaClass.simpleName}: ${t.message}")
-            appendNativeLog("ttnet-loader-failed ${t.javaClass.simpleName}: ${t.message}\n")
         }
     }
 
@@ -568,18 +589,12 @@ internal class DoubaoAsr(private val appContext: Context) {
         val p = cls.getDeclaredConstructor().newInstance()
         val tokenType = loader.loadClass("com.mammon.audiosdk.enums.SAMICoreTokenType")
 
-        // [T-doubao-ws-token-format] native 的 initWebSocket
-        // （sami_core_ws_common_context.cpp:84）会把 token **当 JSON 解析**，
-        // 失败就 "parse the token failed" → "init websocket failed: 100001"。
-        // 直接传 JWT（旧实现）必然解析失败；这里包成对象，并把 WS 需要的
-        // device_id / iid 一起带上。sami_token 是输入法 get_config 的字段名，
-        // 一并保留做兼容；多余的键只会变成 query 参数，服务端会忽略。
-        val tokenJson = buildString {
-            append("{\"token\":\"").append(token).append("\",")
-            append("\"sami_token\":\"").append(token).append("\",")
-            append("\"device_id\":\"").append(did).append("\",")
-            append("\"iid\":\"").append(did).append("\"}")
-        }
+        // 输入法 SdkImpl 的真实写法（classes.dex 0x91a 段）：
+        //   token = {"device_id": did, "aid": "401734"}
+        //   header["x-tt-token"] = JWT
+        // token 字段不是 JWT 本身；JWT 只放 header。把 JWT 塞进 token
+        // 会让 native 的 initWebSocket 解析出一堆无用 query，服务端鉴权失败。
+        val tokenJson = "{\"device_id\":\"$did\",\"aid\":\"401734\"}"
         Log.i(TAG, "token payload json chars=${tokenJson.length}")
 
         setField(p, "url", WS_URL)
@@ -601,12 +616,21 @@ internal class DoubaoAsr(private val appContext: Context) {
         setField(p, "retry_count", 7)
         setField(p, "max_retry_time_ms", 9500)
         setField(p, "retry_interval_time_ms", intArrayOf(200, 400, 800, 1000))
-        setField(p, "connect_timeout", 4000)
-        setField(p, "finish_wait_timeout", 3000)
+        setField(p, "connect_timeout", 8000)
+        setField(p, "finish_wait_timeout", 8000)
         setField(p, "max_buffer_count", 15000)
         setField(p, "enable_net_transport_compress", 1)
         setField(p, "frame_time_ms", 20)
-        setField(p, "extra", "{}")
+        setField(p, "enable_multi_connection", true)
+        // 输入法把设备/版本信息放进 query；服务端会用它做风控和模型路由。
+        setField(
+            p, "query",
+            "{\"uid\":0,\"aid\":\"401734\",\"app_name\":\"oime\",\"did\":\"$did\"," +
+                "\"iid\":\"$did\",\"install_id\":\"$did\",\"version_code\":\"100508018\"," +
+                "\"update_version_code\":\"100508018\",\"version_name\":\"1.5.8\"," +
+                "\"device_platform\":\"android\"}",
+        )
+        setField(p, "extra", "{\"app_name\":\"oime\"}")
         // 输入法版（classes3.dex）比 App 版多 39 个字段，native 会直接按字段名反射读取，
         // 缺一个就抛 NoSuchFieldError 并把 createHandle 打成失败。这里补齐必填的几个：
         // 空串表示走服务端默认模型，work_mode 0 = 在线流式。
@@ -622,8 +646,8 @@ internal class DoubaoAsr(private val appContext: Context) {
         if (appCommon != null) {
             val ap = appCommon.getDeclaredConstructor().newInstance()
             setField(ap, "appId", 401734)
-            setField(ap, "appVersion", "1.5.7")
-            setField(ap, "appUpdateVersion", "1.5.7")
+            setField(ap, "appVersion", "1.5.8")
+            setField(ap, "appUpdateVersion", "100508018")
             setField(ap, "appChannel", "")
             setField(ap, "deviceId", did)
             setField(ap, "devicePlatform", 1)
@@ -691,7 +715,7 @@ internal object TokenCache {
     private fun fetch(context: Context): String {
         val did = deviceId(context)
         val body = """{"sami_app_key":"OrnqKvSSrs","uid":"","did":"$did",""" +
-            """"app_name":"com.bytedance.android.doubaoime","app_version":"1.5.7",""" +
+            """"app_name":"com.bytedance.android.doubaoime","app_version":"1.5.8",""" +
             """"sdk_version":"","platform":"android","experience_improve":false}"""
         val conn = URL("https://ime.doubao.com/api/v1/user/get_config").openConnection() as HttpURLConnection
         conn.requestMethod = "POST"
@@ -701,7 +725,7 @@ internal object TokenCache {
         conn.setRequestProperty("Content-Type", "application/json")
         conn.setRequestProperty("X-Api-App-Key", "OrnqKvSSrs")
         conn.setRequestProperty("app_id", "401734")
-        conn.setRequestProperty("app_version", "1.5.7")
+        conn.setRequestProperty("app_version", "1.5.8")
         conn.setRequestProperty("os_type", "Android")
         conn.outputStream.use { it.write(body.toByteArray(StandardCharsets.UTF_8)) }
         val code = conn.responseCode
