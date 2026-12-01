@@ -101,3 +101,11 @@ rm -f src/android/app/src/main/jniLibs/arm64-v8a/lib{audioeffect,sscronet,ttbori
 - 另加 `DoubaoAsr` 关键节点日志（stop / release），Java 崩溃时 ACRA 会把最后
   logcat 一起写进 `filesDir/logs/crash-*.log`；native 崩溃由 App 自带
   `NativeCrashHandler` 写 `native-crash-*.log`，都可在 设置 → 日志 里导出。
+
+## v8（aee67d9）— libsscronet 的 JNI 注册表不止一个类
+
+- 证据：v7 日志 `Failed to find class com/ttnet/org/chromium/net/impl/TTCompressManager` → SIGTRAP，发生点仍是 `install.classloader`。
+- libsscronet.so rodata 里共 37 个 `com/ttnet/*` 类名（base 12 / net 12 / net.impl 11 / url 1），逐个手写桩不可维护。
+- 做法：把豆包 `classes35.dex`（9,548,188 B，Cronet/TTNet Java 层）作为 `assets/doubao-asr/ttnet.dex`，dexPath 变为 stub + sami-sdk + ttnet；in-memory 兜底同样 3 个 direct buffer。
+- 代价：APK +9.1 MB（80,922,016 B）；首次安装多一次 9.5 MB dex 落盘 + 只读化。
+- 风险：若 sscronet 还注册了别的 dex 里的类，日志会打出下一个类名；ASR 若返回非 0，错误码会带 `@start.createHandle`。
