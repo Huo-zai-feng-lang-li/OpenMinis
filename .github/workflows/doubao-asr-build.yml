@@ -5,6 +5,9 @@ on:
   push:
     branches: [ feature/doubao-asr ]
 
+permissions:
+  contents: write
+
 env:
   ANDROID_HOME: ${{ github.workspace }}/.android-sdk
   # Fork-only CI test key (committed): runner-generated debug keystores are
@@ -121,6 +124,25 @@ jobs:
           find src/android/app/build/outputs/apk -name '*.apk' -exec cp {} dist/ \;
           ls -la dist/
 
+      # 应用内「检查更新」只读 GitHub Releases，不读 Actions artifacts。
+      # 之前这个 workflow 只上传 artifact，所以 1.81 在 App 里永远看不到。
+      # 标签和资产名与 vd-build 保持一致（versionCode 从 -build<N>- 解析）。
+      - name: Publish release (in-app update)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          apk=$(find dist -name '*.apk' | head -1)
+          ver=$(grep -oP 'versionName = "\K[^"]+' src/android/app/build.gradle.kts | head -1)
+          build=$(grep -oP 'versionCode = \K[0-9]+' src/android/app/build.gradle.kts | head -1)
+          out="MinisApp-${ver}-build${build}-arm64-v8a.apk"
+          cp "$apk" "$out"
+          if gh release view "$ver" >/dev/null 2>&1; then
+            gh release upload "$ver" "$out" --clobber
+          else
+            gh release create "$ver" \
+              --title "Minis ${ver} (build ${build})" \
+              --notes "Doubao ASR fix build. See the feature/doubao-asr commit log." "$out"
+          fi
 
       - uses: actions/upload-artifact@v4
         with:
