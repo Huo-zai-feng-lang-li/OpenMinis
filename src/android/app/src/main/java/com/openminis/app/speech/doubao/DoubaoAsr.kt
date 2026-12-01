@@ -223,10 +223,53 @@ internal class DoubaoAsr(private val appContext: Context) {
         }
     }
 
-    /** 收尾；最终结果通过 [Listener.onFinal] 回来。 */
+    /**
+     * 收尾：只把「没有更多音频」告诉 SDK，**不立刻销毁句柄**。
+     *
+     * 之前在这里直接 `SAMICoreDestroyHandle()`，真机上表现为松手后瞬间闪退：
+     * 收尾的 flush 刚把任务交给引擎的异步线程，回调（TaskFinished）还在路上，
+     * native 句柄就被释放了 —— 典型的 use-after-free。等最终回调到达、
+     * 或调用方超时后，再走 [release]。
+     */
     fun stop() {
         if (!running) return
         running = false
+        Log.i(TAG, "stop: flushing, handle stays alive until final callback")
+        flush()
+    }
+
+    /** 丢弃这次识别；同样先 flush，延迟释放，避免在回调在途时销毁。 */
+    fun cancel() {
+        running = false
+        flush()
+        releaseSoon(800)
+    }
+
+    /**
+     * 延迟销毁 native 句柄。正常路径由 [dispatch] 收到 Finished/Failed 后触发，
+     * 超时路径由引擎在等不到结果时触发。延迟是为了让 SDK 的回调线程先退出
+     * native 栈，别在回调里把回调者拆掉。
+     */
+    fun releaseSoon(delayMs: Long = 1_000) {
+        Thread({
+            runCatching { Thread.sleep(delayMs) }
+            release()
+        }, "doubao-asr-release").start()
+    }
+
+    @Synchronized
+    fun release() {
+        val c = core ?: return
+        core = null
+        Log.i(TAG, "release: destroying native handle")
+        try {
+            c.javaClass.getMethod("SAMICoreDestroyHandle").invoke(c)
+        } catch (_: Throwable) {
+        }
+        Log.i(TAG, "release: destroyed")
+    }
+
+    private fun flush() {
         val c = core ?: return
         try {
             setField(audioBin!!, "audioData", ByteArray(0))
@@ -235,21 +278,6 @@ internal class DoubaoAsr(private val appContext: Context) {
             c.javaClass.getMethod("SAMICoreProcess", clsBlock!!, clsBlock!!).invoke(c, block, null)
         } catch (_: Throwable) {
         }
-        try {
-            c.javaClass.getMethod("SAMICoreDestroyHandle").invoke(c)
-        } catch (_: Throwable) {
-        }
-        core = null
-    }
-
-    fun cancel() {
-        running = false
-        val c = core ?: return
-        try {
-            c.javaClass.getMethod("SAMICoreDestroyHandle").invoke(c)
-        } catch (_: Throwable) {
-        }
-        core = null
     }
 
     fun bestText(): String = lastText
@@ -268,9 +296,12 @@ internal class DoubaoAsr(private val appContext: Context) {
             }
             name.contains("Finished") -> {
                 listener.onFinal(if (!text.isNullOrEmpty()) text else lastText)
+                // 回调已经走到最后一帧，再给 native 线程 1s 退出回调栈后释放。
+                releaseSoon()
             }
             name.contains("Failed") -> {
                 listener.onError(-2, name)
+                releaseSoon()
             }
         }
     }

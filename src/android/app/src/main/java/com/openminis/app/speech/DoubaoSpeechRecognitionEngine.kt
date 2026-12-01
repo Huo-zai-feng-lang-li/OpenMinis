@@ -215,6 +215,8 @@ class DoubaoSpeechRecognitionEngine(private val appContext: Context) : SpeechRec
     }
 
     private fun cleanup(notify: Boolean = true) {
+        // 句柄不在这里同步销毁：可能还有 SDK 回调在路上，交给 DoubaoAsr 延迟释放。
+        active?.releaseSoon(500)
         activeListener = null
         active = null
         finalLatch = null

@@ -89,3 +89,15 @@ rm -f src/android/app/src/main/jniLibs/arm64-v8a/lib{audioeffect,sscronet,ttbori
   （`notification_agent_island` 深色底板），交回系统默认卡片，跟随 App/系统深浅色；
   同时删掉不再使用的 `islandCardViews()`。
 - 失败提示 `maxLines` 2 → 4，长类名不再被截断。
+
+## v5：修「松手后闪退」（2026-12-01）
+- 现象：v4 不再报 install/NoClassDefFoundError，能进入录音（蓝色条 + 波形），松手后
+  显示「正在识别…」时 App 直接闪退。
+- 判断：`DoubaoAsr.stop()` 在 flush 之后立刻 `SAMICoreDestroyHandle()`。收尾的
+  flush 把任务交给 SDK 的异步线程，TaskFinished 回调还在路上，native 句柄就被释放，
+  属于 use-after-free 型 native 崩溃；时间点与「松手后立刻闪退」吻合。
+- 改法：`stop()` 只 flush 不销毁；收到 Finished/Failed 回调后延迟 1s 释放；
+  引擎超时/取消路径统一走 `releaseSoon()`；`cleanup()` 不再同步销毁句柄。
+- 另加 `DoubaoAsr` 关键节点日志（stop / release），Java 崩溃时 ACRA 会把最后
+  logcat 一起写进 `filesDir/logs/crash-*.log`；native 崩溃由 App 自带
+  `NativeCrashHandler` 写 `native-crash-*.log`，都可在 设置 → 日志 里导出。
