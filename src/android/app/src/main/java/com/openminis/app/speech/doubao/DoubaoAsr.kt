@@ -227,6 +227,13 @@ internal class DoubaoAsr(private val appContext: Context) {
 
             registerNativeLog(loader)
             initTtnetContext(loader)
+            // TTNet 的「动态初始化」入口，参数是 null（C 侧自己去 Java 取 ContextUtils），
+            // 所以必须排在 initTtnetContext 之后。失败不影响后续步骤，只记录返回码。
+            runCatching {
+                val rc = clsCore.getMethod("InitTTNetDynamicContext").invoke(null) as Int
+                Log.i(TAG, "InitTTNetDynamicContext -> $rc")
+                appendNativeLog("ttnet-dynamic-context rc=$rc\n")
+            }.onFailure { Log.w(TAG, "InitTTNetDynamicContext failed: ${it.message}") }
 
             mark(appContext, "start.param")
             val param = buildParam(loader, token, did)
