@@ -46,6 +46,15 @@ internal class DoubaoAsr(private val appContext: Context) {
          */
         private const val ASSET_LOADER_DEX = "doubao-asr/sami-loader-stub.dex"
 
+        /**
+         * libsscronet.so 的 JNI_OnLoad 不止要 `J/N`，还会挨个 FindClass
+         * `com.ttnet.org.chromium.net.impl.TTCompressManager` 这类 Cronet Java 类并注册
+         * native 方法；缺失同样触发 `FATAL Failed to find class` → SIGTRAP。
+         * 这些类有 37 个、横跨 base/net/url 多个包，逐个做桩不现实，
+         * 直接把豆包 App 的 classes35.dex（Cronet/TTNet 的 Java 层，9.5 MB）搬过来。
+         */
+        private const val ASSET_TTNET_DEX = "doubao-asr/ttnet.dex"
+
         /** 进程内只装一次；失败后不再重试，避免每次说话都等一次 IO。 */
         @Volatile private var installed = false
         @Volatile private var installFailed = false
@@ -87,6 +96,7 @@ internal class DoubaoAsr(private val appContext: Context) {
                 mark(app, "install.copy")
                 val stub = copyAsset(app, ASSET_LOADER_DEX, File(dir, "sami-loader-stub.dex"))
                 val dex = copyAsset(app, ASSET_DEX, File(dir, "sami-sdk.dex"))
+                val ttnet = copyAsset(app, ASSET_TTNET_DEX, File(dir, "ttnet.dex"))
                 mark(app, "install.readonly")
                 // Android 14 起禁止从可写位置加载 dex：
                 // SecurityException: Writable dex file '...' is not allowed.
@@ -94,11 +104,14 @@ internal class DoubaoAsr(private val appContext: Context) {
                 // 老版本留下的可写拷贝继续挡路。
                 stub.setReadOnly()
                 dex.setReadOnly()
-                // 两条路径用 File.pathSeparator 拼成一个 dexPath，DexClassLoader 会在
-                // 同一个 ClassLoader 里同时看到 stub 和 SDK —— 跨 ClassLoader 的话
-                // stub 解析不到 mammon 的 SAMICoreBridge/SAMICoreHostBridge。
+                ttnet.setReadOnly()
+                // 三条路径用 File.pathSeparator 拼成一个 dexPath，DexClassLoader 会在
+                // 同一个 ClassLoader 里同时看到 stub、SDK 和 Cronet 的 Java 层 ——
+                // 跨 ClassLoader 的话 stub 解析不到 mammon 的 SAMICoreBridge/SAMICoreHostBridge，
+                // 而 libsscronet 的 JNI_OnLoad 也会找不到 com.ttnet.* 的类。
                 sdkLoader = dalvik.system.DexClassLoader(
-                    stub.absolutePath + File.pathSeparator + dex.absolutePath,
+                    stub.absolutePath + File.pathSeparator + dex.absolutePath +
+                        File.pathSeparator + ttnet.absolutePath,
                     null,
                     app.applicationInfo.nativeLibraryDir,
                     app.classLoader,
@@ -119,6 +132,7 @@ internal class DoubaoAsr(private val appContext: Context) {
                     val buffers = arrayOf(
                         directBuffer(app.assets.open(ASSET_LOADER_DEX).use { it.readBytes() }),
                         directBuffer(app.assets.open(ASSET_DEX).use { it.readBytes() }),
+                        directBuffer(app.assets.open(ASSET_TTNET_DEX).use { it.readBytes() }),
                     )
                     if (android.os.Build.VERSION.SDK_INT >= 27) {
                         sdkLoader = dalvik.system.InMemoryDexClassLoader(buffers, app.classLoader)
