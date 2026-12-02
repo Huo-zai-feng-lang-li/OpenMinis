@@ -185,17 +185,15 @@ internal class DoubaoAsr(private val appContext: Context) {
         }
 
         /**
-         * 直接执行 TTNet/Cronet 的最后一步：`J.N.MyweRqSS()`。
+         * 绕开 `CronetLibraryLoader.a()` 的 Handler 链，直接跑它的 `b()`。
          *
-         * 1.84 之前走 `CronetLibraryLoader.a(Context, builder)`，它会先
-         * `postToInitThread(...)`；这条 path 被字节跳动的 bytex 插件改写过，
-         * `Handler.post` 会加载 `ys0.c`，而 `ys0.c` 又依赖 `ttnet.dex` 里不存在的
-         * `ff.a`（1.84 真机日志：`cronet.fail NoClassDefFoundError: ys0.c`）。
-         *
-         * 这里绕开整条 Handler/NetworkChangeNotifier 初始化，只保留 native
-         * 真正需要的那一步：写 `com.ttnet.org.chromium.base.b.a`，然后调
-         * `J.N.MyweRqSS()`。`libsscronet` 已由 `SAMICore` 的静态块加载，
-         * `J.N` 的 209 个 native 方法也已经注册。
+         * 1.84 走 `a(Context, builder)` 时在 `Handler.post` 处加载 `ys0.c`，
+         * 而 `ys0.c` 依赖 `ttnet.dex` 里缺失的 `ff.a`，整条初始化直接断了。
+         * `a()` 里真正做事的只有最后 post 出去的 `b()`：初始化
+         * `NetworkChangeNotifier`、等 `ConditionVariable e`、调
+         * `J.N.MyweRqSS()`、把 `d` 置 true。这里自己起一个带 Looper 的线程
+         * 直接调 `b()`，既满足 `NetworkChangeNotifier` 对 Looper 的要求，
+         * 又不经过被 bytex 改写的 `us0.b`。
          */
         @Synchronized
         private fun ensureCronet(app: Context, loader: ClassLoader): Boolean {
@@ -205,13 +203,49 @@ internal class DoubaoAsr(private val appContext: Context) {
                     .getDeclaredField("a").apply { isAccessible = true }
                 contextField.set(null, app)
                 mark(app, "cronet.context")
-                val jn = loader.loadClass("J.N")
-                val init = jn.getDeclaredMethod("MyweRqSS").apply { isAccessible = true }
-                init.invoke(null)
-                cronetReady = true
-                mark(app, "cronet.ready")
-                Log.i(TAG, "cronet init done via J.N.MyweRqSS")
-                true
+
+                val loaderCls = loader.loadClass("com.ttnet.org.chromium.net.impl.CronetLibraryLoader")
+                val readyField = loaderCls.getDeclaredField("d").apply { isAccessible = true }
+                if (readyField.getBoolean(null) && contextField.get(null) != null) {
+                    cronetReady = true
+                    mark(app, "cronet.ready.already")
+                    return true
+                }
+
+                // 模拟 a() 成功加载 so 之后的状态：c=true、e 已打开，b() 里的
+                // e.block() 才不会把初始化线程永久挂住。
+                loaderCls.getDeclaredField("c").apply { isAccessible = true }
+                    .setBoolean(null, true)
+                (loaderCls.getDeclaredField("e").apply { isAccessible = true }.get(null)
+                    as android.os.ConditionVariable).open()
+
+                val initThread = loaderCls.getDeclaredField("b").apply { isAccessible = true }
+                    .get(null) as android.os.HandlerThread
+                if (!initThread.isAlive) initThread.start()
+                val deadline = System.currentTimeMillis() + 3_000L
+                while (initThread.looper == null && System.currentTimeMillis() < deadline) {
+                    Thread.sleep(10L)
+                }
+                val looper = initThread.looper ?: throw IllegalStateException("CronetInit looper null")
+
+                val latch = java.util.concurrent.CountDownLatch(1)
+                var failure: Throwable? = null
+                android.os.Handler(looper).post {
+                    try {
+                        loaderCls.getMethod("b").invoke(null)
+                    } catch (t: Throwable) {
+                        failure = (t as? java.lang.reflect.InvocationTargetException)?.targetException ?: t
+                    } finally {
+                        latch.countDown()
+                    }
+                }
+                latch.await(3, java.util.concurrent.TimeUnit.SECONDS)
+                failure?.let { throw it }
+
+                cronetReady = readyField.getBoolean(null)
+                mark(app, if (cronetReady) "cronet.ready" else "cronet.not-ready")
+                Log.i(TAG, "cronet init done via CronetLibraryLoader.b, ready=$cronetReady")
+                cronetReady
             } catch (t: Throwable) {
                 val cause = (t as? java.lang.reflect.InvocationTargetException)?.targetException ?: t
                 mark(app, "cronet.fail ${cause.javaClass.simpleName}: ${cause.message}")

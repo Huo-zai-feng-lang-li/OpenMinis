@@ -301,7 +301,7 @@ v12 与 v10 的差异只剩「ime sdk + loader2 + context 注入 + InitTTNetDyna
 `f0` 构造器 `(Landroid/content/Context;Z)V`、`CronetLibraryLoader.a` 签名已复核。
 待真机验证：`cronet.ready` 是否出现、650 是否真的握手并出字。
 
-## v18：绕开 CronetLibraryLoader.a，直接调用 J.N.MyweRqSS
+## v18：绕开 CronetLibraryLoader.a，直接调用它的 b()
 
 1.84 真机日志（10:02:02–10:02:37）给出了确定的失败点：
 
@@ -317,11 +317,12 @@ v12 与 v10 的差异只剩「ime sdk + loader2 + context 注入 + InitTTNetDyna
 改法：
 - `ensureInstalled()` 顺序反过来：先 `Class.forName("SAMICore")` 加载
   `libaudioeffect` → `libsscronet`，并完成 `J.N` 的 native 注册；再 `ensureCronet()`。
-- `ensureCronet()` 不再碰 `CronetLibraryLoader.a` / `NetworkChangeNotifier` /
-  `Handler`，只做两件事：写 `com.ttnet.org.chromium.base.b.a = app`，
-  反射调用 `J.N.MyweRqSS()`。
-- 这样完全避开 `ys0.c`、`uu0.k`、`ff.a` 这条 bytex/懒加载链，
-  也不再需要 `f0` builder。
+- `ensureCronet()` 不再调 `CronetLibraryLoader.a`，改为直接调它的 `b()`：
+  先把 `c` 置 true、`e` 打开，再在 `CronetInit` 线程上用普通
+  `android.os.Handler` post `b()`。`b()` 会初始化 `NetworkChangeNotifier`、
+  调 `J.N.MyweRqSS()`、把 `d` 置 true。
+- 这样完全避开 `CronetLibraryLoader.a` 里的 `us0.b.post` → `ys0.c` → `ff.a`
+  这条 bytex/懒加载链，同时保留 `b()` 里 native 需要的初始化顺序。
 - 版本 1.85(116)。
 
 本地验证：`DoubaoAsr.kt` 用 kotlinc + android-35 编译通过，仅原有 unchecked cast 警告。
