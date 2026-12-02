@@ -161,8 +161,11 @@ class DoubaoSpeechRecognitionEngine(private val appContext: Context) : SpeechRec
                 return
             }
             val bufSize = max(minBuf, FRAME_BYTES * 8)
+            // 与豆包输入法逐字节对齐：它的 AudioRecord 用 inputSource 1（MIC），
+            // 不是 VOICE_RECOGNITION(6)。后者的平台降噪/AGC 会把轻声压掉，
+            // 而「轻声识别」正是我们最在意的那一档。
             val rec = AudioRecord(
-                MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                MediaRecorder.AudioSource.MIC,
                 SAMPLE_RATE,
                 AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT,

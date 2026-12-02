@@ -50,6 +50,14 @@ internal class DoubaoAsr(private val appContext: Context) {
          */
         @Volatile private var cronetReady = false
 
+        /**
+         * `SAMICore.InitTTNetDynamicContext()` 的返回值；null = 还没调过。
+         *
+         * 这是 native 认不认「ttnet 已就绪」的唯一依据，和上面那个 Java 侧
+         * 的 [cronetReady] 是两套状态，见 [initTtnetDynamic]。
+         */
+        @Volatile private var samiTtnetRc: Int? = null
+
         /** 装不上时把原因留在内存里，UI 能把「装不上」和「连不上」区分开。 */
         @Volatile private var installError: String? = null
 
@@ -95,8 +103,10 @@ internal class DoubaoAsr(private val appContext: Context) {
                     ?: throw IllegalStateException(DoubaoKit.error() ?: "豆包输入法未安装或 APK 不可读")
                 sdkLoader = kit.loader
                 mark(app, "install.classloader v${kit.versionName}(${kit.versionCode}) dex=${kit.dexBytes / 1024}KB")
-                // 必须在 libsscronet 的 JNI_OnLoad 之前写 Context：native 只读一次。
-                setTtnetContext(app, kit.loader)
+                // 不再自己写 `com.ttnet.org.chromium.base.b.a`：输入法那份 dex 里
+                // 这个类被 App 自己的 R8 重命名过，`a` 已经不是静态 Context
+                // （1.90 真机在这里抛 NullPointerException: null receiver）。
+                // 真正的写入由 `CronetLibraryLoader.a(Context, builder)` 内部完成。
                 // 触发静态块：SpeechAudioLoader.load() + createSAMICoreBridge()。
                 // 这里的 loadLibrary("audioeffect") 靠 DexClassLoader 的 libraryPath
                 // 解析到 filesDir/doubao-asr/<ver>/lib。
@@ -112,24 +122,6 @@ internal class DoubaoAsr(private val appContext: Context) {
                 installFailed = true
                 false
             }
-        }
-
-        /**
-         * 把 Context 写进 `com.ttnet.org.chromium.base.b.a`。
-         *
-         * 必须在 `libsscronet.so` 的 `JNI_OnLoad` 之前调用：native 只在那时
-         * 读一次全局上下文，之后补写不会再被看到（1.82/1.83 真机日志里
-         * `ttnet base context ok` 之后仍然 `NO global context` 就是这个原因）。
-         */
-        private fun setTtnetContext(app: Context, loader: ClassLoader): Boolean = try {
-            loader.loadClass("com.ttnet.org.chromium.base.b")
-                .getDeclaredField("a").apply { isAccessible = true }
-                .set(null, app)
-            mark(app, "cronet.context")
-            true
-        } catch (t: Throwable) {
-            mark(app, "cronet.context.fail ${t.javaClass.simpleName}: ${t.message}")
-            false
         }
 
         /**
@@ -179,6 +171,39 @@ internal class DoubaoAsr(private val appContext: Context) {
                 Log.e(TAG, "cronet init failed", cause)
                 false
             }
+        }
+
+        /**
+         * 让 SAMI 的 native 自己去初始化 TTNet（`SAMICoreContextType.TTNETDynamicInit` = 11）。
+         *
+         * 1.90 真机把 Java 侧 Cronet 初始化做全了 —— `CronetLibraryLoader.a(...)` 返回、
+         * `d=true`、`Cronet version 107.0.5273.2` 都打出来了 —— native 依旧报：
+         *   `app init ttnet, sdk use inject`
+         *   `ttnet use inject mode ,but not inited`
+         *   `Cronet_Engine_StartWithParams failed -300` / `### NO global context`
+         * 说明 `libaudioeffect.so` 里那份 ttnet 和 `libsscronet.so` 的全局状态是两套，
+         * Java 侧写进去的 context 传不过去。`InitTTNetDynamicContext()` 才是 SDK 留给
+         * 宿主初始化**它自己那份** ttnet 的入口，豆包输入法启动时调的就是它。
+         */
+        private fun initTtnetDynamic(loader: ClassLoader): Int {
+            samiTtnetRc?.let { return it }
+            val cls = loader.loadClass("com.mammon.audiosdk.SAMICore")
+            val rc = runCatching {
+                cls.getMethod("InitTTNetDynamicContext").invoke(null) as Int
+            }.recoverCatching {
+                // 方法被 R8 裁掉时退到 bridge：Native_SAMICoreInitContext(11, null)
+                val bridge = cls.getDeclaredField("globalBridge")
+                    .apply { isAccessible = true }.get(null) ?: return@recoverCatching -2
+                bridge.javaClass
+                    .getMethod("Native_SAMICoreInitContext", Integer.TYPE, Any::class.java)
+                    .invoke(bridge, 11, null) as Int
+            }.getOrElse {
+                Log.w(TAG, "InitTTNetDynamicContext 不可用: ${it.message}")
+                -1
+            }
+            Log.i(TAG, "InitTTNetDynamicContext -> $rc")
+            samiTtnetRc = rc
+            return rc
         }
 
         /**
@@ -259,7 +284,12 @@ internal class DoubaoAsr(private val appContext: Context) {
         val loader = sdkLoader ?: return -10
         return try {
             mark(appContext, "start.token")
-            val token = TokenCache.get(appContext)
+            // 输入法的 native 在 x-tt-token 为空时**干脆不写这个 header**（静态分析
+            // 里那个三元判断），说明匿名是允许的。取 token 失败不该让整次长按直接死，
+            // 退化成空串再试；服务端到底认不认，是下一个门禁。
+            val token = runCatching { TokenCache.get(appContext) }
+                .onFailure { Log.w(TAG, "token fetch failed: ${it.message}") }
+                .getOrDefault("")
             val did = TokenCache.deviceId(appContext)
 
             mark(appContext, "start.classes")
@@ -272,9 +302,11 @@ internal class DoubaoAsr(private val appContext: Context) {
             registerNativeLog(loader)
             // ensureInstalled 里已经跑过；这里只是兜底，正常会直接命中 cronetReady。
             if (!ensureCronet(appContext, loader)) initTtnetContext(loader)
-            // v13：先不调 InitTTNetDynamicContext。它是 native 入口、参数又是 null，
-            // v12 真机在这附近闪退；等 so/ttnet 全部对齐后再单独验证它。
-            mark(appContext, "start.ttnet-context")
+            // v13 曾因为「App 版 so + 裁剪 dex」在这里闪退而跳过这一句；现在 dex 和 so
+            // 全部来自同一个输入法 APK，可以调了。它是 native 认「ttnet 已就绪」的
+            // 唯一依据 —— 1.90 真机 Java 侧全绿、native 依然 not inited 就卡在这。
+            val ttnetRc = initTtnetDynamic(loader)
+            mark(appContext, "start.ttnet-dynamic=$ttnetRc")
 
             mark(appContext, "start.param")
             val param = buildParam(loader, token, did)
@@ -639,10 +671,20 @@ internal class DoubaoAsr(private val appContext: Context) {
         setField(p, "appKey", APP_KEY)
         setField(p, "token", tokenJson)
         setField(p, "tokenType", enumOf(tokenType, "TOKEN_TO_C_D"))
-        setField(
-            p, "header",
-            "{\"proto-version\":\"v2\",\"sdk-version\":\"2\",\"x-tt-e-k\":\"$did\",\"x-tt-token\":\"$token\"}",
-        )
+        // x-tt-token 为空时省略这个键：输入法 native 拼 header 也是这个规则，
+        // 带一个空串反而更像「拿着无效票据来鉴权」。
+        val header = buildString {
+            append("{\"proto-version\":\"v2\",\"sdk-version\":\"2\",\"x-tt-e-k\":\"")
+            append(did)
+            append('"')
+            if (token.isNotEmpty()) {
+                append(",\"x-tt-token\":\"")
+                append(token)
+                append('"')
+            }
+            append('}')
+        }
+        setField(p, "header", header)
         setField(p, "taskId", UUID.randomUUID().toString())
         // 650/653 直接送 PCM；670（如果以后恢复）在候选循环里改成 speech_opus。
         setField(p, "format", "pcm")
@@ -659,7 +701,8 @@ internal class DoubaoAsr(private val appContext: Context) {
         setField(p, "finish_wait_timeout", 8000)
         setField(p, "max_buffer_count", 15000)
         setField(p, "enable_net_transport_compress", 1)
-        setField(p, "frame_time_ms", 20)
+        // 输入法真机参数就是 10（AudioRecord 每次读 640 B = 20 ms，native 自己切成 10 ms 帧）。
+        setField(p, "frame_time_ms", 10)
         setField(p, "enable_multi_connection", true)
         // 输入法把设备/版本信息放进 query；服务端会用它做风控和模型路由。
         setField(
