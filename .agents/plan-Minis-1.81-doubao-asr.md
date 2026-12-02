@@ -332,3 +332,24 @@ v12 与 v10 的差异只剩「ime sdk + loader2 + context 注入 + InitTTNetDyna
 - Release `1.85` 资产 `MinisApp-1.85-build116-arm64-v8a.apk`，78,319,124 B，
   sha256 `576951A7A3F7C56525BB3E8FFCCAD8397E840A8873D814ED630E33DA253E2BD6`。
 - 本地交付路径 `artifacts/1.85/MinisApp-1.85-build116-arm64-v8a.apk`。
+
+## v19（1.86 / 117）：跳过 CronetLibraryLoader，直接跑 MyweRqSS
+
+1.85(116) 真机日志（11:14:55）把 `b()` 也排除了：绕过 post 之后，`b()` 的第 9 个
+字节 `sput-wide ... Lb0/c;->d` 直接 `NoClassDefFoundError: Failed resolution of: Lb0/c`。
+`b0.c` 是宿主 App 的计时类，同样不在裁剪后的 `ttnet.dex` 里。也就是说
+`CronetLibraryLoader.a()/b()` 在这份 dex 上无论怎么绕都跑不通，`J.N.MyweRqSS()`
+一次都没执行过——这才是 `### NO global context` 的真正来源。
+
+改法：
+- `ensureInstalled()` 在 `Class.forName("SAMICore")` 之前先写
+  `com.ttnet.org.chromium.base.b.a`，让 `libsscronet` 的 `JNI_OnLoad`
+  第一次就能看到非空 Context（晚写不会被 native 重新读取）。
+- `ensureCronet()` 彻底删掉 `CronetLibraryLoader` 的 `a/b/c/d/e` 反射：
+  只 `NetworkChangeNotifier.init()` 建单例（不注册 auto-detect，
+  避免 `us0.b` → `ff.a` 崩溃），然后直接 `J.N.MyweRqSS()`，最后把 `d`
+  置 true，让后续任何 `a()` 调用直接短路。
+- 版本 1.86(117)。
+
+本地验证：`DoubaoAsr.kt` 用 kotlinc + android-35 编译通过，仅原有 unchecked cast 警告。
+待真机验证：`cronet.ready.direct` 之后 `NO global context` 是否消失、650 是否出字。
