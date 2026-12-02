@@ -141,13 +141,13 @@ internal class DoubaoAsr(private val appContext: Context) {
                     app.classLoader,
                 )
                 mark(app, "install.classloader")
-                // 先把 Cronet/TTNet 的 native 全局上下文真正建起来，再碰 SAMICore。
-                // 反过来会先加载 libaudioeffect 并触发一次注定失败的 websocket 初始化，
-                // 之后就算补上 Cronet 初始化，native 也可能已经缓存了失败状态。
-                ensureCronet(app, sdkLoader!!)
-                // 触发 SDK 静态块：SpeechAudioLoader.load() + createSAMICoreBridge()
-                // 这一步会 System.loadLibrary("audioeffect")，是整个流程最容易原生崩溃的地方。
+                // 先触发 SDK 静态块：SpeechAudioLoader.load() + createSAMICoreBridge()。
+                // 这一步会 System.loadLibrary("audioeffect")，由它的 DT_NEEDED
+                // 连带加载 libsscronet.so；J.N 的 native 注册也在这时完成。
                 Class.forName("com.mammon.audiosdk.SAMICore", true, sdkLoader)
+                // 注意顺序：必须先让 sdkLoader 加载 libsscronet，再调 J.N.MyweRqSS()。
+                // 反过来 J.N 还没注册，native 方法会直接 UnsatisfiedLinkError。
+                ensureCronet(app, sdkLoader!!)
                 mark(app, "install.samicore-ok")
                 installed = true
                 true
@@ -168,8 +168,8 @@ internal class DoubaoAsr(private val appContext: Context) {
                     } else {
                         throw IllegalStateException("in-memory dex needs API 27")
                     }
-                    ensureCronet(app, sdkLoader!!)
                     Class.forName("com.mammon.audiosdk.SAMICore", true, sdkLoader)
+                    ensureCronet(app, sdkLoader!!)
                     installError = null
                     installed = true
                     Log.w(TAG, "installed via in-memory dex loader")
@@ -185,49 +185,33 @@ internal class DoubaoAsr(private val appContext: Context) {
         }
 
         /**
-         * 真正跑一遍 TTNet/Cronet 的 Java 初始化链。
+         * 直接执行 TTNet/Cronet 的最后一步：`J.N.MyweRqSS()`。
          *
-         * `CronetLibraryLoader.a(Context, builder)` 会：
-         * 1. 写 `com.ttnet.org.chromium.base.b.a`；
-         * 2. 起 `CronetInit` 线程并 post `b()`；
-         * 3. `c(builder)` 加载 `libsscronet.so`；
-         * 4. `b()` 等 `ConditionVariable e` 打开后调 `J.N.MyweRqSS()`，native 的
-         *    `ApplicationContext` 这时才真正可用。
+         * 1.84 之前走 `CronetLibraryLoader.a(Context, builder)`，它会先
+         * `postToInitThread(...)`；这条 path 被字节跳动的 bytex 插件改写过，
+         * `Handler.post` 会加载 `ys0.c`，而 `ys0.c` 又依赖 `ttnet.dex` 里不存在的
+         * `ff.a`（1.84 真机日志：`cronet.fail NoClassDefFoundError: ys0.c`）。
          *
-         * 只写第 1 步不够，1.82/1.83 的 `NO global context` 就是这么来的。
-         * `f0` 是这份 `ttnet.dex` 里 `CronetEngineBuilderImpl` 的唯一 public 具体子类。
+         * 这里绕开整条 Handler/NetworkChangeNotifier 初始化，只保留 native
+         * 真正需要的那一步：写 `com.ttnet.org.chromium.base.b.a`，然后调
+         * `J.N.MyweRqSS()`。`libsscronet` 已由 `SAMICore` 的静态块加载，
+         * `J.N` 的 209 个 native 方法也已经注册。
          */
         @Synchronized
         private fun ensureCronet(app: Context, loader: ClassLoader): Boolean {
             if (cronetReady) return true
             return try {
-                val loaderCls = loader.loadClass("com.ttnet.org.chromium.net.impl.CronetLibraryLoader")
-                val builderCls = loader.loadClass("com.ttnet.org.chromium.net.impl.CronetEngineBuilderImpl")
                 val contextField = loader.loadClass("com.ttnet.org.chromium.base.b")
                     .getDeclaredField("a").apply { isAccessible = true }
-                val readyField = loaderCls.getDeclaredField("d").apply { isAccessible = true }
-                // 旧版本可能已经加载过 libsscronet，JNI_OnLoad 在 b.a 还是 null 时
-                // 就把 d 置成了 true。此时 a() 会直接 return，永远补不上 context。
-                // 把 d 放回 false，让 b() 再跑一次 MyweRqSS()。
-                if (readyField.getBoolean(null) && contextField.get(null) == null) {
-                    readyField.setBoolean(null, false)
-                    mark(app, "cronet.retry-null-context")
-                }
-                val builder = loader.loadClass("com.ttnet.org.chromium.net.impl.f0")
-                    .getConstructor(Context::class.java, Boolean::class.javaPrimitiveType)
-                    .newInstance(app, false)
-                loaderCls.getMethod("a", Context::class.java, builderCls)
-                    .invoke(null, app, builder)
-                // a() 返回时 b() 可能还在 CronetInit 线程里跑；d 为 true 才代表
-                // MyweRqSS() 已经执行完，native 全局上下文可用。
-                val deadline = System.currentTimeMillis() + 3_000L
-                while (!readyField.getBoolean(null) && System.currentTimeMillis() < deadline) {
-                    Thread.sleep(20L)
-                }
-                cronetReady = readyField.getBoolean(null) && contextField.get(null) != null
-                mark(app, if (cronetReady) "cronet.ready" else "cronet.not-ready")
-                Log.i(TAG, "cronet init done, native context=$cronetReady")
-                cronetReady
+                contextField.set(null, app)
+                mark(app, "cronet.context")
+                val jn = loader.loadClass("J.N")
+                val init = jn.getDeclaredMethod("MyweRqSS").apply { isAccessible = true }
+                init.invoke(null)
+                cronetReady = true
+                mark(app, "cronet.ready")
+                Log.i(TAG, "cronet init done via J.N.MyweRqSS")
+                true
             } catch (t: Throwable) {
                 val cause = (t as? java.lang.reflect.InvocationTargetException)?.targetException ?: t
                 mark(app, "cronet.fail ${cause.javaClass.simpleName}: ${cause.message}")

@@ -300,3 +300,29 @@ v12 与 v10 的差异只剩「ime sdk + loader2 + context 注入 + InitTTNetDyna
 本地验证：`DoubaoAsr.kt` 用 kotlinc + android-35 编译通过，仅原有 unchecked cast 警告；
 `f0` 构造器 `(Landroid/content/Context;Z)V`、`CronetLibraryLoader.a` 签名已复核。
 待真机验证：`cronet.ready` 是否出现、650 是否真的握手并出字。
+
+## v18：绕开 CronetLibraryLoader.a，直接调用 J.N.MyweRqSS
+
+1.84 真机日志（10:02:02–10:02:37）给出了确定的失败点：
+
+- `stage: start.classes` 后 `stage: cronet.fail NoClassDefFoundError: ys0.c`，
+  堆栈是 `CronetLibraryLoader.a` → `Handler.post` → `us0.b.sendMessageAtTime`
+  → `us0.a.d` → `ys0.c.<clinit>` → `uu0.k.<init>` → 缺 `ff.a`。
+- `ff.a` 是这份 `ttnet.dex` 所来自的豆包 App dex 里的数学工具类，
+  不在当前 4 个 dex 中；`ys0.c` 只是 bytex 对 `Handler` 的收敛 hook，
+  和 Cronet native 初始化无关。
+- `CronetLibraryLoader.a` 在 `Handler.post` 就抛了，后面的 `c(builder)` 没执行，
+  `b()` 也没跑，所以 `J.N.MyweRqSS()` 从来没被调用，native 仍然 `NO global context`。
+
+改法：
+- `ensureInstalled()` 顺序反过来：先 `Class.forName("SAMICore")` 加载
+  `libaudioeffect` → `libsscronet`，并完成 `J.N` 的 native 注册；再 `ensureCronet()`。
+- `ensureCronet()` 不再碰 `CronetLibraryLoader.a` / `NetworkChangeNotifier` /
+  `Handler`，只做两件事：写 `com.ttnet.org.chromium.base.b.a = app`，
+  反射调用 `J.N.MyweRqSS()`。
+- 这样完全避开 `ys0.c`、`uu0.k`、`ff.a` 这条 bytex/懒加载链，
+  也不再需要 `f0` builder。
+- 版本 1.85(116)。
+
+本地验证：`DoubaoAsr.kt` 用 kotlinc + android-35 编译通过，仅原有 unchecked cast 警告。
+待真机验证：`cronet.ready` 是否出现、`NO global context` 是否消失、650 是否出字。
