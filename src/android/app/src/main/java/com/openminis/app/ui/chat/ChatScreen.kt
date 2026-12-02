@@ -6355,6 +6355,7 @@ fun ChatScreen(
                 var holdToTalkPrefix by remember { mutableStateOf("") }
                 var holdToTalkNotice by remember { mutableStateOf<String?>(null) }
                 var holdNoticeGen by remember { mutableIntStateOf(0) }
+                var holdToTalkArmed by remember { mutableStateOf(false) }
                 val holdHaptics = androidx.compose.ui.platform.LocalHapticFeedback.current
                 val showHoldNotice: (String) -> Unit = { message ->
                     holdToTalkNotice = message
@@ -6365,9 +6366,16 @@ fun ChatScreen(
                         if (holdNoticeGen == gen) holdToTalkNotice = null
                     }
                 }
+                // [doubao-asr] 说话期间收键盘、出字后弹回：一步完成
+                // 「长按输入框 → 说话 → 文字落进输入框」。
+                val restoreKeyboard: () -> Unit = {
+                    runCatching { inputFocusRequester.requestFocus() }
+                    keyboardController?.show()
+                }
                 val startHoldToTalk: () -> Unit = start@{
                     if (holdToTalkActive || inputText.isNotBlank()) return@start
                     holdToTalkActive = true
+                    holdToTalkArmed = false
                     holdToTalkNotice = null
                     holdHaptics.performHapticFeedback(
                         androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress,
@@ -6380,15 +6388,20 @@ fun ChatScreen(
                         }
                         // 权限弹窗期间手指已经抬起来了：别再开麦。
                         if (!holdToTalkActive) return@launch
+                        keyboardController?.hide()
                         holdToTalkPrefix = inputText
                         com.openminis.app.speech.SpeechRecognitionManager.startRecording(
                             onPartialOrFinal = { text, isFinal ->
                                 viewModel.setInputText(holdToTalkPrefix + text)
-                                if (isFinal) holdToTalkActive = false
-                            },
+                                if (isFinal) {
+                                    holdToTalkActive = false
+                                    holdToTalkArmed = false
+                                    restoreKeyboard()
+                                }                            },
                             onError = { error, message ->
                                 holdToTalkActive = false
-                                showHoldNotice(
+                                holdToTalkArmed = false
+                                restoreKeyboard()                                showHoldNotice(
                                     context.getString(
                                         R.string.composer_hold_to_talk_failed,
                                         message ?: error.name,
@@ -6418,6 +6431,16 @@ fun ChatScreen(
                 val stopHoldToTalk: () -> Unit = {
                     if (holdToTalkActive) {
                         com.openminis.app.speech.SpeechRecognitionManager.stopRecording()
+                    }
+                }
+                // 上滑取消：立刻掐断引擎，不留文字，把键盘放回来。
+                val cancelHoldToTalk: () -> Unit = {
+                    if (holdToTalkActive) {
+                        com.openminis.app.speech.SpeechRecognitionManager.cancelRecording()
+                        holdToTalkActive = false
+                        holdToTalkArmed = false
+                        showHoldNotice(context.getString(R.string.composer_hold_to_talk_cancelled))
+                        restoreKeyboard()
                     }
                 }
                 // 看门狗：token 接口最慢 8s，12s 还没进 RECORDING 就判失败；
@@ -6471,6 +6494,8 @@ fun ChatScreen(
                         enabled = inputText.isBlank() && !holdToTalkActive,
                         onStart = startHoldToTalk,
                         onStop = stopHoldToTalk,
+                        onCancel = cancelHoldToTalk,
+                        onCancelArmed = { holdToTalkArmed = it },
                     )
                     .pointerInput(Unit) {
                         val slop = viewConfiguration.touchSlop
@@ -7150,7 +7175,9 @@ fun ChatScreen(
                         val holdLevels by com.openminis.app.speech.SpeechRecognitionManager
                             .audioLevels.collectAsState()
                         if (holdToTalkActive) {
-                            val holdStatus = when (recSttState) {
+                            val holdStatus = if (holdToTalkArmed) {
+                                stringResource(R.string.composer_hold_to_talk_release_cancel)
+                            } else when (recSttState) {
                                 com.openminis.app.speech.RecognitionState.STARTING ->
                                     stringResource(R.string.composer_hold_to_talk_starting)
                                 com.openminis.app.speech.RecognitionState.FINISHING ->

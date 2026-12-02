@@ -48,6 +48,10 @@ import kotlinx.coroutines.withTimeoutOrNull
  * 输入框自己的光标、滚动、点选都不受影响；代价是「有文字时长按选词」仍会
  * 发生，所以调用点只在输入框为空时启用（[enabled]）。
  *
+ * 按住后手指上滑超过 [cancelSlop] 进入取消区（微信/豆包的同款手势），
+ * 期间 [onCancelArmed] 回调 true/false 供 UI 换成「松开取消」的文案；
+ * 抬手时若仍在取消区则走 [onCancel]，不产生文字。
+ *
  * [enabled] / [onStart] / [onStop] 都走 rememberUpdatedState：识别开始后文字
  * 落进输入框会让 `enabled` 变 false，若把它当 pointerInput 的 key，手势协程
  * 会被重启、`onStop` 永远等不到，麦克风就一直开着。
@@ -57,10 +61,16 @@ fun Modifier.holdToTalk(
     enabled: Boolean,
     onStart: () -> Unit,
     onStop: () -> Unit,
+    onCancel: () -> Unit = {},
+    onCancelArmed: (Boolean) -> Unit = {},
+    cancelSlop: Dp = 90.dp,
 ): Modifier {
     val enabledState = rememberUpdatedState(enabled)
     val startState = rememberUpdatedState(onStart)
     val stopState = rememberUpdatedState(onStop)
+    val cancelState = rememberUpdatedState(onCancel)
+    val armedState = rememberUpdatedState(onCancelArmed)
+    val slopState = rememberUpdatedState(cancelSlop)
     return this.pointerInput(Unit) {
         awaitEachGesture {
             val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
@@ -83,12 +93,25 @@ fun Modifier.holdToTalk(
             if (!enabledState.value) return@awaitEachGesture
 
             startState.value()
+            val slopPx = slopState.value.toPx()
+            var armed = false
             var up = false
             while (!up) {
                 val event = awaitPointerEvent(PointerEventPass.Initial)
+                val change = event.changes.firstOrNull { it.id == down.id }
+                if (change != null) {
+                    // 上滑超过阈值即进入「松手取消」区：只改状态，不打断录音，
+                    // 用户滑回来还能继续。
+                    val armedNow = change.position.y - down.position.y < -slopPx
+                    if (armedNow != armed) {
+                        armed = armedNow
+                        armedState.value(armedNow)
+                    }
+                }
                 up = event.changes.all { it.changedToUpIgnoreConsumed() }
             }
-            stopState.value()
+            if (armed) cancelState.value() else stopState.value()
+            armedState.value(false)
         }
     }
 }

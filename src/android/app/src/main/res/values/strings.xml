@@ -2820,4 +2820,6 @@
     <string name="composer_hold_to_talk_finishing">Recognizing…</string>
     <string name="composer_hold_to_talk_denied">Microphone permission is required</string>
     <string name="composer_hold_to_talk_failed">Voice input failed: %1$s</string>
+    <string name="composer_hold_to_talk_release_cancel">Release to cancel</string>
+    <string name="composer_hold_to_talk_cancelled">Voice input cancelled</string>
 </resources>
