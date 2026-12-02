@@ -231,13 +231,18 @@ object SpeechRecognitionManager {
         prefs = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
         engines.clear()
-        // [doubao-asr] 排在第一位 ⇒ pickDefaultEngineId() 在 arm64 机器上会默认选中它。
-        // 想保留系统识别为默认，把这一行移到 ProviderSpeechRecognitionEngine 之后即可。
-        engines.add(DoubaoSpeechRecognitionEngine(appContext))
+        // [T-doubao-asr-removed] 本地豆包流式引擎已整体移除。它依赖的
+        // libaudioeffect/libsscronet 需要一套完整的 TTNet Java 层，而随包
+        // ttnet.dex 是从豆包里裁出来的残片（CronetLibraryLoader 依赖的
+        // b0.c / ff.a 都不在），native 初始化永远走不到。系统识别排第一，
+        // 作为默认引擎。
         engines.add(SystemSpeechRecognitionEngine(appContext))
         engines.add(ProviderSpeechRecognitionEngine(appContext))
 
-        _selectedEngineId.value = prefs.getString(KEY_ENGINE_ID, null) ?: pickDefaultEngineId()
+        val savedEngineId = prefs.getString(KEY_ENGINE_ID, null)
+        _selectedEngineId.value = savedEngineId
+            ?.takeIf { id -> engines.any { it.id == id } }
+            ?: pickDefaultEngineId()
         prefs.getString(KEY_LOCALE, null)?.let { tag ->
             runCatching { _locale.value = Locale.forLanguageTag(tag) }
         }

@@ -353,3 +353,29 @@ v12 与 v10 的差异只剩「ime sdk + loader2 + context 注入 + InitTTNetDyna
 
 本地验证：`DoubaoAsr.kt` 用 kotlinc + android-35 编译通过，仅原有 unchecked cast 警告。
 待真机验证：`cronet.ready.direct` 之后 `NO global context` 是否消失、650 是否出字。
+
+## v20（1.87 / 118）：放弃本地豆包 ASR，整链路移除
+
+1.86 真机仍失败（用户口述「还是不行」，未给日志）。从材料上判定不可修复：
+
+- `ttnet.dex` 是从豆包 App 里只抽 `com/ttnet/**` 裁出的**有损子集**。
+  `CronetLibraryLoader.a()/b()` 依赖宿主类 `ff.a`、`b0.c`，都不在包里；
+  每绕过一层就冒出下一个 `NoClassDefFoundError`，链条无法收敛。
+- `libsscronet.so` 的 `.dynsym` 里没有任何 `Java_*` 导出（全部 `RegisterNatives`），
+  二进制里也没有 `ContextUtils` 字符串，`com.ttnet.org.chromium.base.b`
+  只有 `public static Context a`。native 的 global context 没有 Java 侧入口。
+- `J.N`（自写 stub）209 个 native 方法里没有一个收 `Context`，
+  无法补 `InitApplicationContext`。
+
+结论：以本仓库现有材料，豆包 native 传输层不可能初始化成功。
+
+改法（彻底移除，不再保留死代码）：
+- 删 `speech/doubao/`（`DoubaoAsr.kt`）、`speech/DoubaoSpeechRecognitionEngine.kt`。
+- 删 `assets/doubao-asr/`（`sami-sdk.dex` 9.06 MB、`ttnet.dex` 3.08 MB、
+  两个 loader dex）。
+- 删 `jniLibs/arm64-v8a` 下只服务该链路的 so：`libaudioeffect`、`libsscronet`、
+  `libttboringssl`、`libttcrypto`、`libiesapplogger`、`libbytenn`、`libttffmpeg`
+  （共约 38.6 MB）。`libproot-loader*.so` 属 PRoot 终端，保留。
+- `SpeechRecognitionManager.init()` 删掉豆包引擎注册，系统识别排第一；
+  已保存的 `engineId=doubao` 会被 sanitize 掉，回落到默认引擎。
+- 版本 1.87(118)。

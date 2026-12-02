@@ -141,7 +141,7 @@ jobs:
           else
             gh release create "$ver" \
               --title "Minis ${ver} (build ${build})" \
-              --notes "Doubao ASR fix build. See the feature/doubao-asr commit log." "$out"
+              --notes "Local Doubao ASR removed (unfixable TTNet native init). Voice input now uses the system / configured cloud engines." "$out"
           fi
 
       - uses: actions/upload-artifact@v4
