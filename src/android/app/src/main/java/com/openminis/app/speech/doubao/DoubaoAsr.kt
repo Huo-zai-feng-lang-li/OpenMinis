@@ -203,6 +203,16 @@ internal class DoubaoAsr(private val appContext: Context) {
             return try {
                 val loaderCls = loader.loadClass("com.ttnet.org.chromium.net.impl.CronetLibraryLoader")
                 val builderCls = loader.loadClass("com.ttnet.org.chromium.net.impl.CronetEngineBuilderImpl")
+                val contextField = loader.loadClass("com.ttnet.org.chromium.base.b")
+                    .getDeclaredField("a").apply { isAccessible = true }
+                val readyField = loaderCls.getDeclaredField("d").apply { isAccessible = true }
+                // 旧版本可能已经加载过 libsscronet，JNI_OnLoad 在 b.a 还是 null 时
+                // 就把 d 置成了 true。此时 a() 会直接 return，永远补不上 context。
+                // 把 d 放回 false，让 b() 再跑一次 MyweRqSS()。
+                if (readyField.getBoolean(null) && contextField.get(null) == null) {
+                    readyField.setBoolean(null, false)
+                    mark(app, "cronet.retry-null-context")
+                }
                 val builder = loader.loadClass("com.ttnet.org.chromium.net.impl.f0")
                     .getConstructor(Context::class.java, Boolean::class.javaPrimitiveType)
                     .newInstance(app, false)
@@ -210,12 +220,11 @@ internal class DoubaoAsr(private val appContext: Context) {
                     .invoke(null, app, builder)
                 // a() 返回时 b() 可能还在 CronetInit 线程里跑；d 为 true 才代表
                 // MyweRqSS() 已经执行完，native 全局上下文可用。
-                val readyField = loaderCls.getDeclaredField("d").apply { isAccessible = true }
                 val deadline = System.currentTimeMillis() + 3_000L
                 while (!readyField.getBoolean(null) && System.currentTimeMillis() < deadline) {
                     Thread.sleep(20L)
                 }
-                cronetReady = readyField.getBoolean(null)
+                cronetReady = readyField.getBoolean(null) && contextField.get(null) != null
                 mark(app, if (cronetReady) "cronet.ready" else "cronet.not-ready")
                 Log.i(TAG, "cronet init done, native context=$cronetReady")
                 cronetReady
