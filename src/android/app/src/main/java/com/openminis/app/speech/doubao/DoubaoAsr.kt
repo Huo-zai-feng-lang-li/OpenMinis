@@ -152,17 +152,26 @@ internal class DoubaoAsr(private val appContext: Context) {
                 return true
             }
 
+            // 不再伪造 `CronetLibraryLoader.d`。
+            //
+            // 1.89 真机日志：d=true 让 SAMI 认为宿主已初始化 TTNet
+            // （native: `app init ttnet, sdk use inject`），但 Chromium 的
+            // ApplicationContext 仍是空的 → `ttnet use inject mode , but not inited`
+            // → WebSocket 从未建立 → `no transcript before timeout`。
+            // 现在只做真实初始化，并清掉假标志，让 SDK 检测到未初始化后走自己的
+            // non-inject 路径（用 libraryPath 里的 libsscronet.so 初始化）。
             return try {
+                loader.loadClass("J.N")   // 静态块里 loadLibrary("sscronet")
                 runCatching {
-                    loader.loadClass("com.ttnet.org.chromium.net.NetworkChangeNotifier")
-                        .getDeclaredMethod("init").invoke(null)
+                    loader.loadClass("J.N").getDeclaredMethod("MyweRqSS").invoke(null)
+                }.onFailure { mark(app, "cronet.mywerqss ${it.javaClass.simpleName}") }
+                runCatching {
+                    loader.loadClass("com.ttnet.org.chromium.net.impl.CronetLibraryLoader")
+                        .getDeclaredField("d").apply { isAccessible = true }
+                        .setBoolean(null, false)
                 }
-                loader.loadClass("J.N").getDeclaredMethod("MyweRqSS").invoke(null)
-                loader.loadClass("com.ttnet.org.chromium.net.impl.CronetLibraryLoader")
-                    .getDeclaredField("d").apply { isAccessible = true }
-                    .setBoolean(null, true)
                 cronetReady = true
-                mark(app, "cronet.ready.direct")
+                mark(app, "cronet.direct")
                 true
             } catch (t: Throwable) {
                 val cause = (t as? java.lang.reflect.InvocationTargetException)?.targetException ?: t
