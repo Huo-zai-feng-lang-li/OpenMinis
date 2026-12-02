@@ -250,12 +250,12 @@ internal class DoubaoAsr(private val appContext: Context) {
             // 输入法版（12.8MB）在 0x4f19f8 显式实现 650/651/653/670（cmp w20,#0x28a/#0x28b/#0x28d/#0x29e），
             // 且 so 内含 AsrOnWorker/AsrOffWorker/asr_context 等整套 ASR 引擎字符串。
             // 所以 100002 从来不是参数问题，是包里的 so 带错了。现在换成输入法那份。
-            // v15：650（老 online 引擎）createHandle 能过，但收尾只发空音频，
-            // 服务端永远等不到 FinishTask → no transcript。现在按输入法 1.5.8
-            // 的真实链路走 670（Streaming_ASR_V2 + frontierx），650 仅作兜底。
+            // v16：670 在这份 ttnet.dex 上没有可用的 Cronet 全局上下文，
+            // createHandle 会先卡 16 s 再报 185002；用户抬手 4 s 后就 cancel，
+            // 兜底的 650 即使建好句柄也会被 abort 立刻销毁（1.82 真机日志实锤）。
+            // 650 建句柄是同步返回 0 的，先跑它；670 不再参与候选，避免再拖死整次长按。
             val candidates = listOf(
-                "SAMICoreIdentify_Streaming_ASR_V2",           // 670，输入法同款链路
-                "SAMICoreIdentify_Streaming_ASR_Online",       // 650，兜底
+                "SAMICoreIdentify_Streaming_ASR_Online",       // 650
                 "SAMICoreIdentify_Streaming_ASR_Async_Online", // 653，兜底
             )
             // 监听器：SDK 用接口回调，语言层用动态代理接住
@@ -634,7 +634,8 @@ internal class DoubaoAsr(private val appContext: Context) {
         // 输入法版（classes3.dex）比 App 版多 39 个字段，native 会直接按字段名反射读取，
         // 缺一个就抛 NoSuchFieldError 并把 createHandle 打成失败。这里补齐必填的几个：
         // 空串表示走服务端默认模型，work_mode 0 = 在线流式。
-        setField(p, "query", "")
+        // 注意：query 上面已经填了设备/版本 JSON，不能再覆盖成空串，
+        // 否则 native 只能从 token 里拿到 device_id，服务端风控字段全丢。
         setField(p, "work_mode", 0)
         setField(p, "asr_model_path", "")
         setField(p, "language", "zh-CN")

@@ -241,3 +241,25 @@ v12 与 v10 的差异只剩「ime sdk + loader2 + context 注入 + InitTTNetDyna
 - 超时错误追加 `fed=KB rc=stage`，下次失败能一眼区分「没连上/没出字」。
 
 版本 1.82(113)。
+
+## v16：650 提前到首位，绕开 670 的 16 秒死等
+
+1.82 真机日志（09:00:12–09:00:31）把两个卡点都拍死了：
+
+- 09:00:12.068 开始 createHandle 670，native 一直卡到 09:00:28.431 才报
+  `StartWithParamsInternal ### NO global context` → `Cronet_Engine_StartWithParams failed -300`
+  → `ServiceWrapper init failed, ret: 185002`。用户 09:00:16 就抬手了，管理器 09:00:21
+  已 TIMED_OUT，670 还在 native 里阻塞。
+- 09:00:28.439 670 失败后才轮到 650，`createHandle 650 -> 0`；但 09:00:21 的 cancel()
+  已把 abort 置位，于是 09:00:28.440 立刻 `SAMICoreDestroyHandle`，650 的 WS 一次都没跑。
+
+改法：
+- 候选顺序改为 650 → 653，移除 670。650 建句柄同步返回 0，不再有 16 秒阻塞；
+  670 在这份 ttnet.dex 上缺 native 全局上下文，短期修不好，先不参与。
+- 修 `buildParam` 里 `query` 被第二次 `setField(p, "query", "")` 覆盖的问题：
+  现在 native 能拿到完整的 did/iid/version JSON，而不是只有 token 里的 device_id。
+- 版本 1.83(114)。
+
+本地验证：三个 Kotlin 文件用 kotlinc + android-35 编译通过（仅 unchecked cast 警告）；
+用真机同款 did 取 token，`wss://frontierx-audio-ime.doubao.com/api/v1/ws?device_id=...`
+带 `x-tt-token` 握手返回 101（带不带 aid 都是 101）。
