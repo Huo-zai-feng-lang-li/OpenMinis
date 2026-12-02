@@ -328,3 +328,7 @@ v12 与 v10 的差异只剩「ime sdk + loader2 + context 注入 + InitTTNetDyna
 
 本地验证：`DoubaoAsr.kt` 用 kotlinc + android-35 编译通过，仅原有 unchecked cast 警告。
 待真机验证：`cronet.ready` 是否出现、`NO global context` 是否消失、650 是否出字。
+- 最终提交 `05a1499`，CI run `46799542457` success。
+- Release `1.85` 资产 `MinisApp-1.85-build116-arm64-v8a.apk`，78,319,124 B，
+  sha256 `576951A7A3F7C56525BB3E8FFCCAD8397E840A8873D814ED630E33DA253E2BD6`。
+- 本地交付路径 `artifacts/1.85/MinisApp-1.85-build116-arm64-v8a.apk`。
