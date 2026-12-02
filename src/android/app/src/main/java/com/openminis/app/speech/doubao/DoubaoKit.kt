@@ -3,6 +3,7 @@ package com.openminis.app.speech.doubao
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import android.view.inputmethod.InputMethodManager
 import android.util.Log
 import java.io.File
 import java.io.FileOutputStream
@@ -58,9 +59,30 @@ internal object DoubaoKit {
     fun error(): String? = lastError
 
     /** 轻量判断：输入法装了没、APK 读不读得到。 */
-    fun isImeInstalled(ctx: Context): Boolean = runCatching {
-        ctx.packageManager.getApplicationInfo(IME_PKG, 0).sourceDir?.let { File(it).canRead() } == true
-    }.getOrDefault(false)
+    fun isImeInstalled(ctx: Context): Boolean = resolveImeApk(ctx)?.canRead() == true
+
+    /**
+     * 找输入法的 APK 路径。
+     *
+     * 优先 `PackageManager.getApplicationInfo` —— 前提是 manifest 的 `<queries>`
+     * 里声明了包名，否则 Android 11+ 直接 `NameNotFound`（1.88 首版就栽在这里：
+     * 引擎判不可用 → 回落到系统引擎 → 这台机器没有系统识别服务 → OEM_NO_SERVICE）。
+     * 退路走 `InputMethodManager.getInputMethodList()`：IME 列表由系统下发，
+     * 不受包可见性限制，`serviceInfo.applicationInfo.sourceDir` 照样能拿到路径。
+     */
+    private fun resolveImeApk(ctx: Context): File? {
+        runCatching { ctx.packageManager.getApplicationInfo(IME_PKG, 0).sourceDir }
+            .getOrNull()
+            ?.let { return File(it) }
+        val imm = ctx.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            ?: return null
+        val dir = runCatching {
+            imm.inputMethodList
+                .firstOrNull { it.packageName == IME_PKG }
+                ?.serviceInfo?.applicationInfo?.sourceDir
+        }.getOrNull()
+        return dir?.let { File(it) }
+    }
 
     @Synchronized
     fun ensure(ctx: Context): Ready? {
@@ -69,11 +91,14 @@ internal object DoubaoKit {
         return try {
             val pm = app.packageManager
             @Suppress("DEPRECATION")
-            val pkg = pm.getPackageInfo(IME_PKG, 0)
-            val versionCode = if (Build.VERSION.SDK_INT >= 28) pkg.longVersionCode else pkg.versionCode.toLong()
-            val versionName = pkg.versionName ?: "?"
-            val apkPath = pkg.applicationInfo?.sourceDir ?: throw IllegalStateException("no sourceDir")
-            val apk = File(apkPath)
+            // 包信息可能因可见性拿不到；路径统一走 resolveImeApk 的 IME 列表退路。
+            val pkg = runCatching { pm.getPackageInfo(IME_PKG, 0) }.getOrNull()
+            val versionCode = pkg?.let {
+                if (Build.VERSION.SDK_INT >= 28) it.longVersionCode else it.versionCode.toLong()
+            } ?: 0L
+            val versionName = pkg?.versionName ?: "?"
+            val apk = resolveImeApk(app) ?: throw IllegalStateException("IME APK not resolvable")
+            val apkPath = apk.absolutePath
             if (!apk.canRead()) throw IllegalStateException("APK not readable: $apkPath")
 
             val cache = File(app.filesDir, "doubao-asr/$versionCode")

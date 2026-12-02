@@ -141,7 +141,7 @@ jobs:
           else
             gh release create "$ver" \
               --title "Minis ${ver} (build ${build})" \
-              --notes "Local Doubao ASR removed (unfixable TTNet native init). Voice input now uses the system / configured cloud engines." "$out"
+              --notes "Long-press the composer to talk. The Doubao ASR engine is loaded at runtime from the installed Doubao IME APK (same version, zero binary in repo)." "$out"
           fi
 
       - uses: actions/upload-artifact@v4

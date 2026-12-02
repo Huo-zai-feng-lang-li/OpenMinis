@@ -112,6 +112,9 @@
     <!-- Package visibility for speech recognition services + Custom Tabs
          (Android 11+ scoped queries). -->
     <queries>
+        <!-- [doubao-asr] 豆包输入法：运行时要从它现装的 APK 里抽 dex/so。
+             Android 11+ 不声明就会 NameNotFound，拿不到 sourceDir。 -->
+        <package android:name="com.bytedance.android.doubaoime" />
         <intent>
             <action android:name="android.speech.RecognitionService" />
         </intent>

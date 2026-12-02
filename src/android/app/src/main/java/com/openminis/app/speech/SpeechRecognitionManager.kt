@@ -237,7 +237,11 @@ object SpeechRecognitionManager {
         engines.add(SystemSpeechRecognitionEngine(appContext))
         engines.add(ProviderSpeechRecognitionEngine(appContext))
 
-        _selectedEngineId.value = prefs.getString(KEY_ENGINE_ID, null) ?: pickDefaultEngineId()
+        // 存过的引擎可能已经不可用（卸载了输入法 / 上一版默认落到了 system）。
+        // 直接沿用会让用户永远停在「没有可用引擎」上，所以先校验再回退。
+        val stored = prefs.getString(KEY_ENGINE_ID, null)
+        _selectedEngineId.value = stored?.takeIf { id -> engines.any { it.id == id && it.isAvailable } }
+            ?: pickDefaultEngineId()
         prefs.getString(KEY_LOCALE, null)?.let { tag ->
             runCatching { _locale.value = Locale.forLanguageTag(tag) }
         }
