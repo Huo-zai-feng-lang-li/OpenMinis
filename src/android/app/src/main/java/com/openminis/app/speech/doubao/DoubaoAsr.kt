@@ -69,6 +69,18 @@ internal class DoubaoAsr(private val appContext: Context) {
         @Volatile private var installFailed = false
         @Volatile private var sdkLoader: ClassLoader? = null
 
+        /**
+         * Cronet/TTNet 的 native global context 是否已经真的初始化。
+         *
+         * 只写 `com.ttnet.org.chromium.base.b.a` 不够：native 的
+         * `Cronet_Engine_StartWithParams` 读的是 Chromium 的
+         * `base::android::ApplicationContext`，它由
+         * `CronetLibraryLoader.a(Context, builder)` 里的 `b()`
+         * 调 `J.N.MyweRqSS()` 才落下去。1.82/1.83 一直漏了这一步，
+         * 所以 650/670 都在 `NO global context` 上死。
+         */
+        @Volatile private var cronetReady = false
+
         /** 装不上时把原因留在内存里，UI 能把「装不上」和「连不上」区分开。 */
         @Volatile private var installError: String? = null
 
@@ -129,6 +141,10 @@ internal class DoubaoAsr(private val appContext: Context) {
                     app.classLoader,
                 )
                 mark(app, "install.classloader")
+                // 先把 Cronet/TTNet 的 native 全局上下文真正建起来，再碰 SAMICore。
+                // 反过来会先加载 libaudioeffect 并触发一次注定失败的 websocket 初始化，
+                // 之后就算补上 Cronet 初始化，native 也可能已经缓存了失败状态。
+                ensureCronet(app, sdkLoader!!)
                 // 触发 SDK 静态块：SpeechAudioLoader.load() + createSAMICoreBridge()
                 // 这一步会 System.loadLibrary("audioeffect")，是整个流程最容易原生崩溃的地方。
                 Class.forName("com.mammon.audiosdk.SAMICore", true, sdkLoader)
@@ -152,6 +168,7 @@ internal class DoubaoAsr(private val appContext: Context) {
                     } else {
                         throw IllegalStateException("in-memory dex needs API 27")
                     }
+                    ensureCronet(app, sdkLoader!!)
                     Class.forName("com.mammon.audiosdk.SAMICore", true, sdkLoader)
                     installError = null
                     installed = true
@@ -164,6 +181,49 @@ internal class DoubaoAsr(private val appContext: Context) {
                     installFailed = true
                     false
                 }
+            }
+        }
+
+        /**
+         * 真正跑一遍 TTNet/Cronet 的 Java 初始化链。
+         *
+         * `CronetLibraryLoader.a(Context, builder)` 会：
+         * 1. 写 `com.ttnet.org.chromium.base.b.a`；
+         * 2. 起 `CronetInit` 线程并 post `b()`；
+         * 3. `c(builder)` 加载 `libsscronet.so`；
+         * 4. `b()` 等 `ConditionVariable e` 打开后调 `J.N.MyweRqSS()`，native 的
+         *    `ApplicationContext` 这时才真正可用。
+         *
+         * 只写第 1 步不够，1.82/1.83 的 `NO global context` 就是这么来的。
+         * `f0` 是这份 `ttnet.dex` 里 `CronetEngineBuilderImpl` 的唯一 public 具体子类。
+         */
+        @Synchronized
+        private fun ensureCronet(app: Context, loader: ClassLoader): Boolean {
+            if (cronetReady) return true
+            return try {
+                val loaderCls = loader.loadClass("com.ttnet.org.chromium.net.impl.CronetLibraryLoader")
+                val builderCls = loader.loadClass("com.ttnet.org.chromium.net.impl.CronetEngineBuilderImpl")
+                val builder = loader.loadClass("com.ttnet.org.chromium.net.impl.f0")
+                    .getConstructor(Context::class.java, Boolean::class.javaPrimitiveType)
+                    .newInstance(app, false)
+                loaderCls.getMethod("a", Context::class.java, builderCls)
+                    .invoke(null, app, builder)
+                // a() 返回时 b() 可能还在 CronetInit 线程里跑；d 为 true 才代表
+                // MyweRqSS() 已经执行完，native 全局上下文可用。
+                val readyField = loaderCls.getDeclaredField("d").apply { isAccessible = true }
+                val deadline = System.currentTimeMillis() + 3_000L
+                while (!readyField.getBoolean(null) && System.currentTimeMillis() < deadline) {
+                    Thread.sleep(20L)
+                }
+                cronetReady = readyField.getBoolean(null)
+                mark(app, if (cronetReady) "cronet.ready" else "cronet.not-ready")
+                Log.i(TAG, "cronet init done, native context=$cronetReady")
+                cronetReady
+            } catch (t: Throwable) {
+                val cause = (t as? java.lang.reflect.InvocationTargetException)?.targetException ?: t
+                mark(app, "cronet.fail ${cause.javaClass.simpleName}: ${cause.message}")
+                Log.e(TAG, "cronet init failed", cause)
+                false
             }
         }
 
@@ -236,7 +296,8 @@ internal class DoubaoAsr(private val appContext: Context) {
             val clsDataType = loader.loadClass("com.mammon.audiosdk.enums.SAMICoreDataType")
 
             registerNativeLog(loader)
-            initTtnetContext(loader)
+            // ensureInstalled 里已经跑过；这里只是兜底，正常会直接命中 cronetReady。
+            if (!ensureCronet(appContext, loader)) initTtnetContext(loader)
             // v13：先不调 InitTTNetDynamicContext。它是 native 入口、参数又是 null，
             // v12 真机在这附近闪退；等 so/ttnet 全部对齐后再单独验证它。
             mark(appContext, "start.ttnet-context")
@@ -264,6 +325,9 @@ internal class DoubaoAsr(private val appContext: Context) {
             var chosen = ""
             var lastRc = -1
             for (name in candidates) {
+                // 650/653 走 native 自己的 WS 实现，不发 Opus；format 写 speech_opus
+                // 会让服务端按 Opus 解 PCM，最后只等到超时。670 才需要 Opus。
+                setField(param, "format", if (name.contains("_V2")) "speech_opus" else "pcm")
                 // 每次换 identify 都新建一个 SAMICore：失败的句柄状态未知，
                 // 复用同一个对象重试可能踩到半初始化的 native 字段。
                 val candidate = clsCore.getDeclaredConstructor().newInstance()
@@ -606,7 +670,8 @@ internal class DoubaoAsr(private val appContext: Context) {
             "{\"proto-version\":\"v2\",\"sdk-version\":\"2\",\"x-tt-e-k\":\"$did\",\"x-tt-token\":\"$token\"}",
         )
         setField(p, "taskId", UUID.randomUUID().toString())
-        setField(p, "format", "speech_opus")
+        // 650/653 直接送 PCM；670（如果以后恢复）在候选循环里改成 speech_opus。
+        setField(p, "format", "pcm")
         setField(p, "sampleRate", 16000)
         setField(p, "channel", 1)
         setField(p, "enable_punctuation", 1)

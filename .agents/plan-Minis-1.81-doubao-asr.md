@@ -263,3 +263,40 @@ v12 与 v10 的差异只剩「ime sdk + loader2 + context 注入 + InitTTNetDyna
 本地验证：三个 Kotlin 文件用 kotlinc + android-35 编译通过（仅 unchecked cast 警告）；
 用真机同款 did 取 token，`wss://frontierx-audio-ime.doubao.com/api/v1/ws?device_id=...`
 带 `x-tt-token` 握手返回 101（带不带 aid 都是 101）。
+
+## v17：真正调用 CronetLibraryLoader，补 native global context
+
+1.83 真机日志（09:28:20–09:30:03）确认 650 也走 TTNet：
+
+- 09:28:23.801 在 `manager.start` 之前就出现 `NO global context` /
+  `Cronet_Engine_StartWithParams failed -300` / `init websocket failed: 100027`，
+  说明 SDK 加载阶段已经尝试过 Cronet，且全局上下文是坏的。
+- 09:28:24.809 `ttnet base context ok` 只证明 Java 字段 `b.a` 被赋值；
+  24.810 `createHandle 650 -> 0` 后 24.811 `websocket init begin`，
+  但之后再无连接成功日志，32.476 管理器超时。
+
+反编译 `ttnet.dex` 找到真正的入口：
+
+- `CronetLibraryLoader.a(Context, CronetEngineBuilderImpl)`：
+  `b.a = context` → 起 `CronetInit` 线程并 post `b()` → `c(builder)` 加载
+  `libsscronet.so` → 版本校验 → `c=true` → `e.open()`。
+- `b()`：`NetworkChangeNotifier.init()` → `e.block()` → `J.N.MyweRqSS()` → `d=true`。
+  `MyweRqSS()` 才是 native `ApplicationContext` 落地的位置。
+- `ensureInitializedFromNative()` 是 `JNI_OnLoad` 的回调：`c=true`、`e.open()`，
+  再以 `b.a` 递归调用 `a(null builder)`；所以必须先有 `b.a`，再加载 so。
+- `f0` 是 `CronetEngineBuilderImpl` 的唯一 public 具体子类，构造器 `(Context, boolean)`。
+
+改法：
+- 新增 `ensureCronet(app, loader)`：反射 `new f0(app,false)` 后调用
+  `CronetLibraryLoader.a(app, builder)`，并等 `d` 为 true（最多 3 s）。
+- 在 `ensureInstalled()` 里、`Class.forName("com.mammon.audiosdk.SAMICore")`
+  **之前**调用，保证 `libsscronet` 的 `JNI_OnLoad` 回调能看到非空 `b.a`；
+  内存 dex 兜底路径同样调用。
+- `start()` 里保留兜底：`ensureCronet` 失败才退回只写 `b.a`。
+- 650/653 的 `format` 改为 `pcm`（650 的 native 日志没有 Opus 编码器，
+  只有 670 才需要 `speech_opus`）；候选循环里按 identify 设置，670 若恢复仍用 Opus。
+- 版本 1.84(115)。
+
+本地验证：`DoubaoAsr.kt` 用 kotlinc + android-35 编译通过，仅原有 unchecked cast 警告；
+`f0` 构造器 `(Landroid/content/Context;Z)V`、`CronetLibraryLoader.a` 签名已复核。
+待真机验证：`cronet.ready` 是否出现、650 是否真的握手并出字。
