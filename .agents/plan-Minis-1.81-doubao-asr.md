@@ -323,6 +323,7 @@ v12 与 v10 的差异只剩「ime sdk + loader2 + context 注入 + InitTTNetDyna
   调 `J.N.MyweRqSS()`、把 `d` 置 true。
 - 这样完全避开 `CronetLibraryLoader.a` 里的 `us0.b.post` → `ys0.c` → `ff.a`
   这条 bytex/懒加载链，同时保留 `b()` 里 native 需要的初始化顺序。
+- 旧进程若已把 `d` 置 true 但 `b.a` 为空，先重置 `d=false`，否则 `b()` 会直接返回。
 - 版本 1.85(116)。
 
 本地验证：`DoubaoAsr.kt` 用 kotlinc + android-35 编译通过，仅原有 unchecked cast 警告。

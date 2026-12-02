@@ -206,10 +206,16 @@ internal class DoubaoAsr(private val appContext: Context) {
 
                 val loaderCls = loader.loadClass("com.ttnet.org.chromium.net.impl.CronetLibraryLoader")
                 val readyField = loaderCls.getDeclaredField("d").apply { isAccessible = true }
-                if (readyField.getBoolean(null) && contextField.get(null) != null) {
-                    cronetReady = true
-                    mark(app, "cronet.ready.already")
-                    return true
+                if (readyField.getBoolean(null)) {
+                    if (contextField.get(null) != null) {
+                        cronetReady = true
+                        mark(app, "cronet.ready.already")
+                        return true
+                    }
+                    // 旧进程可能已经把 d 置 true、但 native 侧并没有拿到 context。
+                    // b() 开头会因 d=true 直接返回，所以先放回 false 逼它重跑。
+                    readyField.setBoolean(null, false)
+                    mark(app, "cronet.retry-null-context")
                 }
 
                 // 模拟 a() 成功加载 so 之后的状态：c=true、e 已打开，b() 里的
