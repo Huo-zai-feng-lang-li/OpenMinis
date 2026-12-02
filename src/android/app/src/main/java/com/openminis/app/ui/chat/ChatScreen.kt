@@ -6397,11 +6397,13 @@ fun ChatScreen(
                                     holdToTalkActive = false
                                     holdToTalkArmed = false
                                     restoreKeyboard()
-                                }                            },
+                                }
+                            },
                             onError = { error, message ->
                                 holdToTalkActive = false
                                 holdToTalkArmed = false
-                                restoreKeyboard()                                showHoldNotice(
+                                restoreKeyboard()
+                                showHoldNotice(
                                     context.getString(
                                         R.string.composer_hold_to_talk_failed,
                                         message ?: error.name,

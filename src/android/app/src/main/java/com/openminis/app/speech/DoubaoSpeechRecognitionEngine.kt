@@ -68,6 +68,7 @@ class DoubaoSpeechRecognitionEngine(private val appContext: Context) : SpeechRec
     override val isAvailable: Boolean
         get() = !degraded && DoubaoAsr.isSupported() &&
             com.openminis.app.speech.doubao.DoubaoKit.isImeInstalled(appContext)
+
     private val cancelled = AtomicBoolean(false)
     private val recording = AtomicBoolean(false)
 
