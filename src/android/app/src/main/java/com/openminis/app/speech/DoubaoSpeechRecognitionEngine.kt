@@ -54,6 +54,12 @@ class DoubaoSpeechRecognitionEngine(private val appContext: Context) : SpeechRec
          * 之间有一个很短的窗口，落在窗口里会瞬时报错；超过这个时长才算真的坏。
          */
         private const val FEED_TOLERANCE_MS = 1_500L
+
+        /**
+         * 等 ASR_Started 的探测窗口。过了这个点还没等到，就先送一帧试试 ——
+         * 有的实现要收到首帧才真正 start，不能死等回调。
+         */
+        private const val READY_PROBE_MS = 1_200L
     }
 
     override val id: String = "doubao"
@@ -205,7 +211,12 @@ class DoubaoSpeechRecognitionEngine(private val appContext: Context) : SpeechRec
                 return
             }
             active = asr
-            val connected = AtomicBoolean(false)
+            // 豆包输入法的做法（SdkImpl + a6.b）：start() 返回 0 只代表句柄建好，
+            // 音频一律先入队，native 回调 ASR_Started 之后才开始 SAMICoreProcess。
+            // 在这之前送帧，native 会直接回 170002（asr_processor.cpp:
+            // "asr engine start failed, don't send audio"）。
+            val started = AtomicBoolean(false)
+            val ready = AtomicBoolean(false)
             val connectError = AtomicReference<String?>(null)
             // native 报的 WS 状态 / 断开原因，用来解释「明明句柄建好了却送不进音频」。
             val lastTransport = AtomicReference<String?>(null)
@@ -226,11 +237,12 @@ class DoubaoSpeechRecognitionEngine(private val appContext: Context) : SpeechRec
                         override fun onError(code: Int, message: String?) {
                             val detail = describeStartError(code, message)
                             connectError.compareAndSet(null, detail)
-                            if (connected.get()) signals.error(mapError(code), detail)
+                            if (ready.get()) signals.error(mapError(code), detail)
                         }
 
+                        // 这才是「可以送音频」的信号，与 start() 的返回值不是一回事。
                         override fun onReady() {
-                            // 只是日志：feed 不再等这个事件，避免 650 不回调时整场哑掉。
+                            ready.set(true)
                             Log.i(TAG, "asr ready (ASR_Started)")
                         }
 
@@ -243,8 +255,8 @@ class DoubaoSpeechRecognitionEngine(private val appContext: Context) : SpeechRec
                     -11
                 }
                 if (rc == 0) {
-                    connected.set(true)
-                    Log.i(TAG, "asr connected")
+                    started.set(true)
+                    Log.i(TAG, "asr handle created, waiting for ASR_Started")
                 } else {
                     connectError.compareAndSet(null, describeStartError(rc, null))
                     Log.w(TAG, "asr connect failed rc=$rc ${connectError.get()}")
@@ -253,6 +265,7 @@ class DoubaoSpeechRecognitionEngine(private val appContext: Context) : SpeechRec
             connector.start()
 
             val frame = ByteArray(FRAME_BYTES)
+            val startedAt = System.currentTimeMillis()
             var carry = 0
             var totalBytes = 0L
             val maxBytes = MAX_TAKE_SECONDS * SAMPLE_RATE * 2L
@@ -274,35 +287,40 @@ class DoubaoSpeechRecognitionEngine(private val appContext: Context) : SpeechRec
                 totalBytes += FRAME_BYTES
                 signals.rms(rmsDb(pcm))
 
+                val now = System.currentTimeMillis()
                 synchronized(backlog) {
-                    if (!connected.get()) {
-                        backlog.addLast(pcm)
-                        backlogBytes += pcm.size
-                        while (backlogBytes > MAX_BACKLOG_BYTES && backlog.isNotEmpty()) {
-                            backlogBytes -= backlog.removeFirst().size
-                        }
+                    backlog.addLast(pcm)
+                    backlogBytes += pcm.size
+                    while (backlogBytes > MAX_BACKLOG_BYTES && backlog.isNotEmpty()) {
+                        backlogBytes -= backlog.removeFirst().size
                     }
-                    // 连上之后，本次循环里把积压的音频按顺序补发。
-                    if (connected.get()) {
-                        if (backlog.isEmpty()) {
-                            feedError = asr.feed(pcm)
-                        } else {
-                            backlog.addLast(pcm)
-                            backlogBytes += pcm.size
-                            while (backlog.isNotEmpty()) {
-                                val queued = backlog.removeFirst()
-                                backlogBytes -= queued.size
-                                feedError = asr.feed(queued)
-                                if (feedError != 0 && feedError != -3) break
+                    // ASR_Started 之前一帧都不送；等不到就自己探一帧，
+                    // 免得「native 收到音频才 start」这种实现整场哑掉。
+                    val probing = !ready.get() && started.get() && now - startedAt >= READY_PROBE_MS
+                    if (ready.get() || probing) {
+                        while (backlog.isNotEmpty()) {
+                            val queued = backlog.removeFirst()
+                            backlogBytes -= queued.size
+                            val rc = asr.feed(queued)
+                            if (rc == 0 || rc == -3) {
+                                if (!ready.get()) {
+                                    ready.set(true)
+                                    Log.i(TAG, "feed accepted before ASR_Started, treat as ready")
+                                }
+                                feedError = 0
+                            } else {
+                                // native 没收下这帧，塞回队列下次再试，音频不丢。
+                                backlog.addFirst(queued)
+                                backlogBytes += queued.size
+                                feedError = rc
+                                break
                             }
                         }
                     }
                 }
 
-                if (feedError != 0 && feedError != -3) {
-                    // 170002 这种「句柄建好但 native 还没允许送音频」是启动瞬间的竞态：
-                    // 先容忍一小段，真的一直送不进去再报错。
-                    val now = System.currentTimeMillis()
+                // ready 之后还一直拒才是真的坏；探测期的失败只记账，继续等 ASR_Started。
+                if (feedError != 0 && feedError != -3 && ready.get()) {
                     if (firstFeedErrAt == 0L) firstFeedErrAt = now
                     if (now - firstFeedErrAt >= FEED_TOLERANCE_MS) {
                         if (recording.get() && !cancelled.get()) {
@@ -314,7 +332,7 @@ class DoubaoSpeechRecognitionEngine(private val appContext: Context) : SpeechRec
                         }
                         break
                     }
-                } else {
+                } else if (feedError == 0) {
                     firstFeedErrAt = 0L
                 }
                 if (totalBytes >= maxBytes) break
@@ -327,7 +345,7 @@ class DoubaoSpeechRecognitionEngine(private val appContext: Context) : SpeechRec
             // 抬手时若还在建连，给它一个上限：连上就把缓冲补发再收尾，
             // 连不上立即报真实原因，而不是让用户等 5 s 超时。
             connector.join(CONNECT_WAIT_MS)
-            if (connected.get()) {
+            if (ready.get()) {
                 synchronized(backlog) {
                     while (backlog.isNotEmpty()) {
                         val queued = backlog.removeFirst()
@@ -343,9 +361,10 @@ class DoubaoSpeechRecognitionEngine(private val appContext: Context) : SpeechRec
                     // 建连线程还卡着：取消掉，避免它连上后对着已经结束的会话送数据。
                     asr.cancel()
                     val ws = lastTransport.get()
+                    val head = if (started.get()) "语音服务未就绪（ASR_Started 未到）" else "语音服务连接超时"
                     signals.error(
                         RecognitionError.TIMED_OUT,
-                        "语音服务连接超时" + if (ws.isNullOrEmpty()) "" else " · $ws",
+                        head + if (ws.isNullOrEmpty()) "" else " · $ws",
                     )
                 }
             }
