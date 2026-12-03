@@ -30,7 +30,9 @@ internal class DoubaoAsr(private val appContext: Context) {
         private const val NATIVE_LOG = "doubao-asr-native.txt"
         private const val TOKEN_URL = "https://ime.doubao.com/api/v1/user/get_config"
         private const val APP_KEY = "OrnqKvSSrs"
-        private const val WS_URL = "wss://frontierx-audio-ime.doubao.com/api/v1/ws"
+        // frontierx 那条是给 AddFtxPoolClient 预热连接池用的；不走连接池直连过去，
+    // 服务端握手完就把连接关掉（真机 ws=3）。context 走 ocean 这条经典通道。
+    private const val WS_URL = "wss://frontier-audio-ime-ws.doubao.com/ocean/api/v1/ws"
         /** 输入法包名：dex 与 so 都从它现装的 APK 里取，见 [DoubaoKit]。 */
 
         /** 进程内只装一次；失败后不再重试，避免每次说话都等一次 IO。 */
@@ -540,14 +542,28 @@ internal class DoubaoAsr(private val appContext: Context) {
         }.onFailure { Log.w(TAG, "registerNativeLog failed: ${it.message}") }
     }
 
+    // 最近几十行 native 日志的内存副本：失败时直接拼进 UI 文案，
+    // 用户截一张图就等于把 logcat 发过来了。
+    private val nativeRing = ArrayDeque<String>()
+
     @Synchronized
     private fun appendNativeLog(msg: String) {
+        val line = msg.trim()
+        if (line.isNotEmpty()) {
+            if (nativeRing.size >= 40) nativeRing.removeFirst()
+            nativeRing.addLast(line.take(200))
+        }
         runCatching {
             val f = File(appContext.filesDir, NATIVE_LOG)
             if (f.length() > 128 * 1024) f.delete()
             f.appendText(msg.take(600) + "\n")
         }
     }
+
+    /** 失败时给 UI 用：最后几行 SAMICORE 日志。 */
+    @Synchronized
+    fun nativeTail(maxLines: Int = 5): String =
+        nativeRing.toList().takeLast(maxLines).joinToString(" | ") { it.take(120) }
 
     fun bestText(): String = lastText
 
@@ -703,10 +719,11 @@ internal class DoubaoAsr(private val appContext: Context) {
         setField(p, "tokenType", enumOf(tokenType, "TOKEN_TO_C_D"))
         // x-tt-token 为空时省略这个键：输入法 native 拼 header 也是这个规则，
         // 带一个空串反而更像「拿着无效票据来鉴权」。
+        // 输入法拼这个头时是 did + "+W"（d6/e.java: str.concat("+W")），不是裸 did。
         val header = buildString {
             append("{\"proto-version\":\"v2\",\"sdk-version\":\"2\",\"x-tt-e-k\":\"")
             append(did)
-            append('"')
+            append("+W\"")
             if (token.isNotEmpty()) {
                 append(",\"x-tt-token\":\"")
                 append(token)

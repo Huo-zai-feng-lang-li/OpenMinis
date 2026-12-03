@@ -237,7 +237,7 @@ class DoubaoSpeechRecognitionEngine(private val appContext: Context) : SpeechRec
                         override fun onError(code: Int, message: String?) {
                             val detail = describeStartError(code, message)
                             connectError.compareAndSet(null, detail)
-                            if (ready.get()) signals.error(mapError(code), detail)
+                            if (ready.get()) signals.error(mapError(code), detail + tailOf(asr))
                         }
 
                         // 这才是「可以送音频」的信号，与 start() 的返回值不是一回事。
@@ -327,7 +327,7 @@ class DoubaoSpeechRecognitionEngine(private val appContext: Context) : SpeechRec
                             val ws = lastTransport.get()
                             signals.error(
                                 mapError(feedError),
-                                "feed=$feedError" + if (ws.isNullOrEmpty()) "" else " · $ws",
+                                "feed=$feedError" + if (ws.isNullOrEmpty()) "" else " · $ws" + tailOf(asr),
                             )
                         }
                         break
@@ -364,7 +364,7 @@ class DoubaoSpeechRecognitionEngine(private val appContext: Context) : SpeechRec
                     val head = if (started.get()) "语音服务未就绪（ASR_Started 未到）" else "语音服务连接超时"
                     signals.error(
                         RecognitionError.TIMED_OUT,
-                        head + if (ws.isNullOrEmpty()) "" else " · $ws",
+                        head + if (ws.isNullOrEmpty()) "" else " · $ws" + tailOf(asr),
                     )
                 }
             }
@@ -400,6 +400,12 @@ class DoubaoSpeechRecognitionEngine(private val appContext: Context) : SpeechRec
         } else {
             "createHandle=$code @${DoubaoAsr.currentStage()}"
         }
+    }
+
+    /** native 最后几行日志：失败文案里带上，用户截一张图就能定位。 */
+    private fun tailOf(asr: DoubaoAsr): String {
+        val tail = runCatching { asr.nativeTail() }.getOrDefault("")
+        return if (tail.isBlank()) "" else "\n" + tail
     }
 
     /**
