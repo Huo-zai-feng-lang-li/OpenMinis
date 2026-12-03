@@ -252,6 +252,16 @@ internal class DoubaoAsr(private val appContext: Context) {
         fun onPartial(text: String)
         fun onFinal(text: String)
         fun onError(code: Int, message: String?)
+
+        /**
+         * SDK 自己认为会话已经起来了（回调 ASR_Started）。
+         * 只用来打日志和判断「170002 是不是抢跑」：start() 返回 0 只代表句柄建好，
+         * 不代表 native 已经允许送音频。
+         */
+        fun onReady() {}
+
+        /** WS 连接状态变化（握手失败、断链原因都在这里的 textMsg）。 */
+        fun onTransport(state: Int, detail: String) {}
     }
 
     private var core: Any? = null
@@ -291,6 +301,9 @@ internal class DoubaoAsr(private val appContext: Context) {
                 .onFailure { Log.w(TAG, "token fetch failed: ${it.message}") }
                 .getOrDefault("")
             val did = TokenCache.deviceId(appContext)
+            // 只打长度，不打内容：token 是登录态，did 是设备号。
+            Log.i(TAG, "token len=${token.length} did=${if (did.isBlank()) "blank" else "ok(${did.length})"}")
+            appendNativeLog("token len=${token.length} did=${did.length}\n")
 
             mark(appContext, "start.classes")
             val clsCore = loader.loadClass("com.mammon.audiosdk.SAMICore")
@@ -542,6 +555,23 @@ internal class DoubaoAsr(private val appContext: Context) {
 
     private fun dispatch(event: Any?, blk: Any?, listener: Listener) {
         val name = event?.toString().orEmpty()
+        // 传输层和「会话起来了」这两类事件跟识别文本无关，但它们是唯一能解释
+        // 170002 / 100027 这类「句柄建好了却送不进音频」的证据来源。
+        val dataType = if (blk != null) getField(blk, "dataType")?.toString().orEmpty() else ""
+        if (dataType.contains("WebSocket_Connection_Event") || name.contains("WebSocketStateChanged")) {
+            val ev = if (blk != null) (getField(blk, "audioData") as? Array<*>)?.firstOrNull() else null
+            val state = (if (ev != null) getField(ev, "state") as? Int else null) ?: -1
+            val url = (if (ev != null) getField(ev, "url") as? String else null).orEmpty()
+            val msg = (if (ev != null) getField(ev, "textMsg") as? String else null).orEmpty()
+            Log.i(TAG, "ws state=$state url=$url msg=$msg")
+            appendNativeLog("ws state=$state url=$url msg=$msg\n")
+            listener.onTransport(state, msg.ifEmpty { url })
+        }
+        if (name.contains("ASR_Started")) {
+            Log.i(TAG, "asr started")
+            appendNativeLog("asr started\n")
+            listener.onReady()
+        }
         val text = extractText(blk)
         when {
             name.contains("GetResulted") || name.contains("TaskResponse") -> {

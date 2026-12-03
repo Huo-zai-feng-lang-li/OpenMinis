@@ -48,6 +48,12 @@ class DoubaoSpeechRecognitionEngine(private val appContext: Context) : SpeechRec
 
         /** 未连上时最多缓存整段音频（60 s），超了丢最旧的，保证内存有界。 */
         private const val MAX_BACKLOG_BYTES = SAMPLE_RATE * 2 * MAX_TAKE_SECONDS
+
+        /**
+         * 送音频被 native 拒（如 170002）时先忍这么久。句柄建好 → native 允许送音频
+         * 之间有一个很短的窗口，落在窗口里会瞬时报错；超过这个时长才算真的坏。
+         */
+        private const val FEED_TOLERANCE_MS = 1_500L
     }
 
     override val id: String = "doubao"
@@ -201,11 +207,14 @@ class DoubaoSpeechRecognitionEngine(private val appContext: Context) : SpeechRec
             active = asr
             val connected = AtomicBoolean(false)
             val connectError = AtomicReference<String?>(null)
+            // native 报的 WS 状态 / 断开原因，用来解释「明明句柄建好了却送不进音频」。
+            val lastTransport = AtomicReference<String?>(null)
 
             // PCM 缓冲：未连上时先攒着，连上后一次性补发。
             val backlog = ArrayDeque<ByteArray>()
             var backlogBytes = 0
             var feedError = 0
+            var firstFeedErrAt = 0L
 
             val connector = Thread({
                 val rc = try {
@@ -218,6 +227,15 @@ class DoubaoSpeechRecognitionEngine(private val appContext: Context) : SpeechRec
                             val detail = describeStartError(code, message)
                             connectError.compareAndSet(null, detail)
                             if (connected.get()) signals.error(mapError(code), detail)
+                        }
+
+                        override fun onReady() {
+                            // 只是日志：feed 不再等这个事件，避免 650 不回调时整场哑掉。
+                            Log.i(TAG, "asr ready (ASR_Started)")
+                        }
+
+                        override fun onTransport(state: Int, detail: String) {
+                            lastTransport.set("ws=$state${if (detail.isBlank()) "" else " $detail"}")
                         }
                     })
                 } catch (t: Throwable) {
@@ -267,30 +285,37 @@ class DoubaoSpeechRecognitionEngine(private val appContext: Context) : SpeechRec
                     // 连上之后，本次循环里把积压的音频按顺序补发。
                     if (connected.get()) {
                         if (backlog.isEmpty()) {
-                            val rc = asr.feed(pcm)
-                            if (rc != 0) feedError = rc
+                            feedError = asr.feed(pcm)
                         } else {
                             backlog.addLast(pcm)
                             backlogBytes += pcm.size
                             while (backlog.isNotEmpty()) {
                                 val queued = backlog.removeFirst()
                                 backlogBytes -= queued.size
-                                val rc = asr.feed(queued)
-                                if (rc != 0) {
-                                    feedError = rc
-                                    break
-                                }
+                                feedError = asr.feed(queued)
+                                if (feedError != 0 && feedError != -3) break
                             }
                         }
                     }
                 }
 
                 if (feedError != 0 && feedError != -3) {
-                    // 上行断了就当场报错，别让用户对着「正在识别」等到超时。
-                    if (recording.get() && !cancelled.get()) {
-                        signals.error(mapError(feedError), "feed=$feedError")
+                    // 170002 这种「句柄建好但 native 还没允许送音频」是启动瞬间的竞态：
+                    // 先容忍一小段，真的一直送不进去再报错。
+                    val now = System.currentTimeMillis()
+                    if (firstFeedErrAt == 0L) firstFeedErrAt = now
+                    if (now - firstFeedErrAt >= FEED_TOLERANCE_MS) {
+                        if (recording.get() && !cancelled.get()) {
+                            val ws = lastTransport.get()
+                            signals.error(
+                                mapError(feedError),
+                                "feed=$feedError" + if (ws.isNullOrEmpty()) "" else " · $ws",
+                            )
+                        }
+                        break
                     }
-                    break
+                } else {
+                    firstFeedErrAt = 0L
                 }
                 if (totalBytes >= maxBytes) break
             }
@@ -317,7 +342,11 @@ class DoubaoSpeechRecognitionEngine(private val appContext: Context) : SpeechRec
                 } else {
                     // 建连线程还卡着：取消掉，避免它连上后对着已经结束的会话送数据。
                     asr.cancel()
-                    signals.error(RecognitionError.TIMED_OUT, "语音服务连接超时")
+                    val ws = lastTransport.get()
+                    signals.error(
+                        RecognitionError.TIMED_OUT,
+                        "语音服务连接超时" + if (ws.isNullOrEmpty()) "" else " · $ws",
+                    )
                 }
             }
         } catch (t: Throwable) {
