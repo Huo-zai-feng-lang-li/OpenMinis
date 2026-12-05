@@ -140,6 +140,11 @@ class MinisShellHostService : IMinisShell.Stub {
         return delegate.launchedUser(displayId)
     }
 
+    override fun noteLaunched(displayId: Int, packageName: String, userId: Int) {
+        requireCaller()
+        delegate.noteLaunched(displayId, packageName, userId)
+    }
+
     override fun lastCreateError(): String? {
         requireCaller()
         return delegate.lastCreateError()
@@ -397,6 +402,17 @@ internal class MinisShellDisplay(
     fun lastCreateError(): String? = createError
 
     fun launchedUser(displayId: Int): Int = lastLaunched[displayId]?.second ?: -1
+
+    /**
+     * `run`/`launch` use `am start` rather than [startAppInUser], so the host
+     * would otherwise return -1 for launchedUser and a fast-path reuse could
+     * not distinguish user 0 from a dual-app copy. Record the launch only for
+     * a display this host owns; never touch display 0.
+     */
+    fun noteLaunched(displayId: Int, packageName: String, userId: Int) {
+        if (!ownDisplay(displayId)) return
+        lastLaunched[displayId] = packageName to userId
+    }
 
     /**
      * Remove every task currently on [displayId]; returns how many were

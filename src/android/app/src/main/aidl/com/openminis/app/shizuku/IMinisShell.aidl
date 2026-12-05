@@ -166,4 +166,11 @@ interface IMinisShell {
      * return A11Y_CROSS_USER_BLIND instead of a misleading empty node tree.
      */
     int launchedUser(int displayId) = 20;
+
+    /**
+     * Record an `am start` performed outside {@link #startAppInUser}, so a
+     * later `run` can prove the top task's user before reusing the display.
+     * Ignored unless [displayId] is one this service created.
+     */
+    void noteLaunched(int displayId, String packageName, int userId) = 21;
 }

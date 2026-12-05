@@ -9,6 +9,8 @@ import com.openminis.app.display.MinisAgentDisplayManager
 import com.openminis.app.display.MinisShellAgentDisplay
 import com.openminis.app.display.VdCreateResult
 import com.openminis.app.display.VdFlags
+import com.openminis.app.display.VdReuseCandidate
+import com.openminis.app.display.VdReusePolicy
 import com.openminis.app.logging.AppLogger
 import com.openminis.app.offload.ShizukuManager
 import com.openminis.app.sandbox.ExecutionCoordinator
@@ -70,6 +72,8 @@ class VdOffloadHandler(private val context: Context) : NativeOffloadHandler {
         /** `run --wait` default: field-measured Alipay cold start is 41s,
          *  so the old 15s guarantee was false. `--wait` still overrides. */
         private const val RUN_DEFAULT_WAIT_MS = 45_000L
+        /** Reuse is already showing a live frame; give it one short settle window. */
+        private const val REUSE_SETTLE_WAIT_MS = 800L
 
         /** Even in the >2-survivor branch, never kill a display younger than this. */
         private const val NEW_DISPLAY_PROTECT_MS = 15_000L
@@ -126,19 +130,18 @@ Subcommands:
                    task on display 0 (not a background/recents row);
                    SHIZUKU_NOT_READY means the task list could not be read.
                    Envelope: pinned (bool), taskId (int).
-  run <component> [--user <u>] [--w N --h N --dpi N] [--wait <ms>]
-                   One-shot: create the display (leak-sweep included),
+  run <component> [--user <u>] [--w N --h N --dpi N] [--wait <ms>] [--fresh]
+                   Fast path: if <component> is already the top task on an
+                   owned private display (same session, same user, fresh
+                   non-black frame), reuse it — no create, no force-stop,
+                   no cold start — repin, settle briefly, shot. Otherwise
+                   cold path: create the display (leak-sweep included),
                    move <component> onto it, wait up to 45s (field-measured
                    Alipay cold start 41s) for the first non-black frame,
                    then give it up to 2s to settle (two consecutive similar
-                   frames), and save the frame. `framed=false` on --wait
-                   timeout / all-black frames (the created display stays
-                   up — `release` it after); any earlier failure releases
-                   it again. `settled=false` in the envelope means the PNG
-                   may still be a splash. If the first frame stalls, a nudge
-                   cascade (tap -> BACK -> cold restart) is tried;
-                   framedReason = SPLASH_STALLED when all fail. Envelope:
-                   pinned, taskId, settled, blackFrame, nudgeUsed
+                   frames), and save the frame. `--fresh` always takes the
+                   cold path. Envelope: reused, coldStart, pinned, taskId,
+                   settled, blackFrame, waitedMs, nudgeUsed
                    (tap-center|keyevent-back|cold-restart).
   tap <displayId> <x> <y>
                    Tap on the display via Shizuku: `input -d <displayId>
@@ -199,7 +202,7 @@ Common flags: --compact / -q / --quiet.
         if (argv[0] == "--version") return NativeOffloadResult(0, "$TOOL 0.1 (P0)\n")
 
         val sub = argv[0]
-        val args = OffloadArgs(argv.drop(1))
+        val args = OffloadArgs(argv.drop(1), booleanFlags = setOf("fresh"))
 
         // T330-style tri-state agent gate, same as the sibling a11y/shizuku
         // handlers: Settings → Permissions → Integrations.
@@ -565,6 +568,10 @@ Common flags: --compact / -q / --quiet.
             )
         }
         return if (r.exitCode == 0) {
+            // `am start` is outside startAppInUser, so teach the host which
+            // user owns this display's task; otherwise launchedUser stays -1
+            // and the fast-path policy cannot disambiguate a dual-app copy.
+            MinisShellClient.noteLaunched(id, pkg, uid)
             // [vd-repair-spec 4b] post-launch repin: the app may pull its Task
             // back to display 0 during the launch→splash window (WeChat/JD
             // escape immediately, PDD escapes after its splash).
@@ -620,13 +627,54 @@ Common flags: --compact / -q / --quiet.
     private fun run(args: OffloadArgs, sessionId: String?): NativeOffloadResult {
         val component = args.positional.getOrNull(0)
             ?: return errEnvelope("INVALID_ARGS",
-                "usage: $TOOL run <component> [--user <u>] [--w N --h N --dpi N] [--wait <ms>]", args)
+                "usage: $TOOL run <component> [--user <u>] [--w N --h N --dpi N] [--wait <ms>] [--fresh]", args)
         val user = args.get("user") ?: "0"
         if (user.toIntOrNull() == null) {
             return errEnvelope("INVALID_ARGS", "--user must be a numeric user id (got '$user')", args)
         }
         val waitMs = args.getLong("wait") ?: RUN_DEFAULT_WAIT_MS
         if (waitMs <= 0) return errEnvelope("INVALID_ARGS", "--wait must be > 0 ms", args)
+        val pkg = component.substringBefore('/')
+        val userId = user.toInt()
+        val forceFresh = args.hasFlag("fresh")
+
+        // Fast path: the target is already the top task on an owned private
+        // display. Creating another display + force-stopping the app here is
+        // pure latency (and destroys the user's app state). Reuse only when
+        // every identity/visibility fact matches; otherwise fall through to
+        // the proven cold path.
+        if (!forceFresh) {
+            val reusable = runCatching { findReusableDisplay(pkg, userId, sessionId) }
+                .onFailure { AppLogger.warning(TAG, "run: reuse probe failed: ${it.message}") }
+                .getOrNull()
+            if (reusable != null) {
+                val reuseT0 = SystemClock.elapsedRealtime()
+                val pinned = MinisShellClient.repinIfNeeded(reusable.displayId, pkg)
+                if (pinned && topPackageOn(reusable.displayId) == pkg) {
+                    if (!reusable.settled) waitForSettled(reusable, REUSE_SETTLE_WAIT_MS)
+                    return finishRun(
+                        d = reusable,
+                        args = args,
+                        sessionId = sessionId,
+                        user = user,
+                        component = component,
+                        pkg = pkg,
+                        framed = true,
+                        framedReason = "reused display ${reusable.displayId}: $pkg is already the top task",
+                        waitedMs = SystemClock.elapsedRealtime() - reuseT0,
+                        pinnedFinal = true,
+                        taskIdNow = MinisShellClient.topTaskId(reusable.displayId),
+                        nudgeUsed = "",
+                        reused = true,
+                        coldStart = false,
+                    )
+                }
+                AppLogger.info(
+                    TAG,
+                    "run: reuse candidate ${reusable.displayId} failed repin/top check; cold path",
+                )
+            }
+        }
 
         // 1. create — the sweep guard lives inside [createDisplay], so the
         //    one-shot command leaks exactly as little as a plain `create`.
@@ -651,7 +699,6 @@ Common flags: --compact / -q / --quiet.
                 args,
             )
         }
-        val pkg = component.substringBefore('/')
 
         // 2b. [vd-repair-spec 4d] post-launch repin BEFORE the frame wait:
         //     the app may escape during the launch→splash window (WeChat/JD
@@ -755,14 +802,55 @@ Common flags: --compact / -q / --quiet.
         //    missing or all-black; a partial PNG is still useful, so
         //    attempt the write and fold failures into the envelope
         //    instead of erroring out.
+        return finishRun(
+            d = d,
+            args = args,
+            sessionId = sessionId,
+            user = user,
+            component = component,
+            pkg = pkg,
+            framed = framed,
+            framedReason = waited.reason,
+            waitedMs = waitedMs,
+            pinnedFinal = pinnedFinal,
+            taskIdNow = taskIdNow,
+            nudgeUsed = nudgeUsed,
+            reused = false,
+            coldStart = true,
+        )
+    }
+
+    /**
+     * Shared envelope/PNG writer for both `run` paths. `reused=true` means no
+     * create/force-stop happened; `coldStart=true` means a new display and a
+     * fresh app launch were paid for.
+     */
+    private fun finishRun(
+        d: AgentDisplayApi,
+        args: OffloadArgs,
+        sessionId: String?,
+        user: String,
+        component: String,
+        pkg: String,
+        framed: Boolean,
+        framedReason: String,
+        waitedMs: Long,
+        pinnedFinal: Any,
+        taskIdNow: Int,
+        nudgeUsed: String,
+        reused: Boolean,
+        coldStart: Boolean,
+    ): NativeOffloadResult {
         val payload = JSONObject()
             .put("displayId", d.displayId)
             .put("user", user)
             .put("component", component)
             .put("package", pkg)
             .put("framed", framed)
-            .put("framedReason", waited.reason)
+            .put("framedReason", framedReason)
             .put("waitedMs", waitedMs)
+            .put("reused", reused)
+            .put("coldStart", coldStart)
             .put("settled", d.settled)
             .put("blackFrame", d.isLastFrameBlack())
             .put("trusted", d.trusted)
@@ -797,6 +885,41 @@ Common flags: --compact / -q / --quiet.
             payload.put("shotError", "NO_FRAME")
         }
         return okEnvelope(payload, args)
+    }
+
+    /**
+     * The display whose current top task is [pkg], if it is safe to reuse.
+     * Every candidate fact comes from the Shizuku host task list; the pure
+     * [VdReusePolicy] decides. Returns null whenever anything is uncertain
+     * (no frame, black/unanalysed frame, different owner/user, group 0).
+     */
+    private fun findReusableDisplay(
+        pkg: String,
+        userId: Int,
+        ownerSession: String?,
+    ): AgentDisplayApi? {
+        val candidates = MinisAgentDisplayManager.list()
+            .filterIsInstance<MinisShellAgentDisplay>()
+            .map { d ->
+                val topId = MinisShellClient.topTaskId(d.displayId)
+                VdReuseCandidate(
+                    displayId = d.displayId,
+                    ownerSession = MinisAgentDisplayManager.ownerSessions[d.displayId] ?: "",
+                    displayGroupId = d.displayGroupId,
+                    stateOn = d.displayState == Display.STATE_ON,
+                    hasFrame = d.hasFrameNow,
+                    blackFrame = d.isLastFrameBlack(),
+                    topPackage = if (topId >= 0) MinisShellClient.packageOfTask(topId) else null,
+                    launchedUser = MinisShellClient.launchedUser(d.displayId),
+                )
+            }
+        val hit = VdReusePolicy.pick(candidates, pkg, userId, ownerSession) ?: return null
+        return MinisAgentDisplayManager.get(hit.displayId)
+    }
+
+    private fun topPackageOn(displayId: Int): String? {
+        val topId = MinisShellClient.topTaskId(displayId)
+        return if (topId >= 0) MinisShellClient.packageOfTask(topId) else null
     }
 
     /** Result of the run frame-wait: `framed` says whether a usable first

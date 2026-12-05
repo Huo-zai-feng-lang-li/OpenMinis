@@ -62,7 +62,7 @@ object MinisShellClient {
      * Shizuku recreates user services whose version differs from the
      * running one (ShizukuUserServiceManager's apk-changed handling).
      */
-    private const val HOST_VERSION = 3
+    private const val HOST_VERSION = 4
 
     @Volatile
     private var shell: IMinisShell? = null
@@ -324,6 +324,18 @@ object MinisShellClient {
         return runCatching { s.launchedUser(displayId) }
             .onFailure { AppLogger.warning(TAG, "launchedUser($displayId) binder call failed: ${it.message}") }
             .getOrDefault(-1)
+    }
+
+    /**
+     * Record an `am start` done through the Shizuku shell so a later `run`
+     * can prove which user owns the top task before reusing the display.
+     * Best-effort: an older helper without transaction 21 just leaves
+     * launchedUser at -1, and the reuse policy refuses the display.
+     */
+    fun noteLaunched(displayId: Int, packageName: String, userId: Int) {
+        val s = shell ?: return
+        runCatching { s.noteLaunched(displayId, packageName, userId) }
+            .onFailure { AppLogger.warning(TAG, "noteLaunched($displayId) binder call failed: ${it.message}") }
     }
 
     /** Re-pin the last app launched on [displayId]; null when there is none / unreachable. */
