@@ -859,10 +859,13 @@ private fun CollapsedPane(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 12.dp)
-                        // A scrollable child inside a Column gets unbounded height;
-                        // square cells plus this ratio keep the strip at exactly
-                        // RECENT_ROWS rows without measuring infinity.
-                        .aspectRatio(GRID_COLUMNS.toFloat() / RECENT_ROWS)
+                        // [T-2.00-attach-inline-composer] The strip used to be pinned to exactly
+                        // RECENT_ROWS rows via aspectRatio. The sheet now also hosts a
+                        // composer (and its chip row), so a fixed strip overflowed the
+                        // panel and clipped the "show all" hint. `weight` hands it
+                        // whatever height is left: three rows on a tall phone, fewer on
+                        // a short one, never past the edge.
+                        .weight(1f)
                         .marqueeGridSelection(
                             gridState = stripState,
                             itemsOf = { stripHolder.value },
