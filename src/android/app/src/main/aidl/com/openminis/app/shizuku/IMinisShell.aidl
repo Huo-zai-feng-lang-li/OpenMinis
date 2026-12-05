@@ -144,4 +144,26 @@ interface IMinisShell {
      * fall back to a package-less label.
      */
     String launchedApp(int displayId) = 17;
+
+    /**
+     * Why the last {@link #createDisplay} returned -1, or null after a
+     * success. Added with the group-0 refusal: "SHELL_CREATION_FAILED" is
+     * too coarse to tell a missing permission from a group-0 fallback.
+     */
+    String lastCreateError() = 18;
+
+    /**
+     * Remove every task on [displayId] (never display 0); returns the
+     * number removed. Called by release and by the app before releasing an
+     * in-process display, because DESTROY_CONTENT_ON_REMOVAL leaves task/
+     * window rows behind on some ROMs.
+     */
+    int removeTasksOn(int displayId) = 19;
+
+    /**
+     * User id of the app most recently started on [displayId] via
+     * {@link #startAppInUser}; -1 when nothing was launched there. Used to
+     * return A11Y_CROSS_USER_BLIND instead of a misleading empty node tree.
+     */
+    int launchedUser(int displayId) = 20;
 }

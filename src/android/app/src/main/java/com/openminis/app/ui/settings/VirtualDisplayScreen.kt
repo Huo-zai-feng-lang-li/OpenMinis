@@ -49,6 +49,7 @@ import com.openminis.app.display.AgentDisplayApi
 import com.openminis.app.display.MinisAgentDisplayManager
 import com.openminis.app.display.VdCreateResult
 import com.openminis.app.offload.ShizukuManager
+import com.openminis.app.shizuku.MinisShellClient
 import com.openminis.app.sandbox.PRootKernel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -290,6 +291,18 @@ fun VirtualDisplayScreen(onBack: () -> Unit) {
                                 timeoutMs = 15_000,
                             )
                             if (r.exitCode != 0) error("am start: ${r.combined.take(300)}")
+                            // The settings page launches with a bare `am
+                            // start` (no force-stop); re-pin after the splash
+                            // so it cannot leave the task on the main screen.
+                            Thread.sleep(1_200L)
+                            val targetPkg = p.substringBefore('/')
+                            if (!MinisShellClient.repinIfNeeded(target.displayId, targetPkg)) {
+                                com.openminis.app.logging.AppLogger.warning(
+                                    "VirtualDisplayScreen",
+                                    "launch $targetPkg on ${target.displayId} did not pin " +
+                                        "(visible on main or shell host unavailable)",
+                                )
+                            }
                         }
                     }
                 }

@@ -63,6 +63,13 @@ import kotlinx.coroutines.flow.asStateFlow
 private const val PREVIEW_SHORT_SIDE = 360
 
 /**
+ * Two consecutive 16×16 luminance signatures within this mean absolute
+ * difference (0-255 scale) count as "settled". 4 ignores PNG/AA noise and
+ * a blinking caret while still rejecting a splash→content transition.
+ */
+private const val SETTLED_MAX_MEAN_DIFF = 4
+
+/**
  * What the app sees from an agent virtual display, no matter who owns it:
  * the P0 in-process owner ([MinisAgentDisplay], uid = app) or the M1 Shizuku
  * shell host ([MinisShellAgentDisplay], uid 2000). `android-vd-cli` talks
@@ -77,7 +84,19 @@ interface AgentDisplayApi : AutoCloseable {
     val dpi: Int
     /** Flags the display was created with (the REQUESTED set, for shell-owned displays that may have downgraded). */
     val flags: Int
+    /**
+     * Whether the display is ACTUALLY trusted (DisplayInfo.FLAG_TRUSTED),
+     * not whether the trusted flags were requested. A shell-host downgrade
+     * keeps its own display group but loses TRUSTED; reporting the request
+     * as the fact would hide that.
+     */
     val trusted: Boolean
+    /** DisplayInfo.displayGroupId; 0 = shared with the main screen (would sleep/lock with it). */
+    val displayGroupId: Int
+    /** Display.STATE_* (ON/OFF/DOZE/…). */
+    val displayState: Int
+    /** Two consecutive frames are similar and non-black; false on the first frame. */
+    val settled: Boolean
     val createdWallMs: Long
     /** Logical size at the current rotation. */
     val width: Int
@@ -127,10 +146,13 @@ class MinisAgentDisplay internal constructor(
     override val bufferHeight: Int,
     override val dpi: Int,
     override val flags: Int,
-    override val trusted: Boolean,
+    private val createdTrusted: Boolean,
 ) : AgentDisplayApi {
 
     override val displayId: Int = virtualDisplay.display.displayId
+    override val trusted: Boolean get() = VdDisplayInfo.isTrusted(displayManager, displayId) ?: createdTrusted
+    override val displayGroupId: Int get() = VdDisplayInfo.groupOf(displayId)
+    override val displayState: Int get() = VdDisplayInfo.stateOf(displayManager, displayId)
     override val createdWallMs: Long = System.currentTimeMillis()
 
     private val handler = Handler(thread.looper)
@@ -156,6 +178,9 @@ class MinisAgentDisplay internal constructor(
     private var pending = false
     /** Monotonic-clock nanoseconds of the virtual display producer; published under [frameLock]. */
     private var frameTimestampNanos = 0L
+    /** 16×16 luminance signature of the previous frame, for [settled]. */
+    private var lastSignature: IntArray? = null
+    private var settledNow = false
     @Volatile
     private var released = false
 
@@ -220,11 +245,12 @@ class MinisAgentDisplay internal constructor(
                 // must be the producer's timestamp, not the copy's.
                 frameTimestampNanos = image.timestamp
                 frameGeometry = capturedGeometry
+                val black = updateFrameInsight(bmp!!)
                 // Publish the preview copy (Mika `AgentDisplay.frames`): upright frame with the
                 // short side ≤ PREVIEW_SHORT_SIDE. Black frames (black-frame guard) publish
                 // null — showing them would be pure noise; consumers fall back to their
                 // placeholder.
-                _frames.value = if (VdFrameMath.isBlack(bmp)) null
+                _frames.value = if (black) null
                     else vdUprightFrame(bmp, capturedGeometry,
                         maxWidth = capturedGeometry.previewWidth(PREVIEW_SHORT_SIDE), paint)
             }
@@ -289,6 +315,7 @@ class MinisAgentDisplay internal constructor(
                     // frame — this display's pipeline is alive.
                     frameTimestampNanos = fresh.timestamp
                     frameGeometry = capturedGeometry
+                    updateFrameInsight(bmp!!)
                     vdUprightFrame(bmp, capturedGeometry, paint = paint)
                 } finally {
                     fresh.close()
@@ -319,6 +346,8 @@ class MinisAgentDisplay internal constructor(
 
     override val hasFrameNow: Boolean get() = synchronized(frameLock) { hasFrame && !released }
 
+    override val settled: Boolean get() = synchronized(frameLock) { settledNow && !released }
+
     /**
      * Black-frame guard (ported from Mika `FrameMath.isBlack`): sample a
      * 24×24 grid over the frame; ≥99.5% of the samples with all RGB channels
@@ -327,7 +356,23 @@ class MinisAgentDisplay internal constructor(
      */
     override fun isLastFrameBlack(): Boolean? = synchronized(frameLock) {
         val bmp = fullFrame
-        if (!hasFrame || bmp == null) null else VdFrameMath.isBlack(bmp)
+        if (!hasFrame || bmp == null) null else VdFrameMath.isBlack(bmp, bufferWidth)
+    }
+
+    /**
+     * Update the black/settled insight for the stride-padded [bmp].
+     * Content width is [bufferWidth], not `bmp.width`: the right edge of a
+     * row-stride-padded buffer is padding, and sampling it can turn a pure
+     * black frame into a false "not black" when the padding is not black.
+     */
+    private fun updateFrameInsight(bmp: Bitmap): Boolean {
+        val black = VdFrameMath.isBlack(bmp, bufferWidth)
+        val sig = VdFrameMath.signature(bmp, bufferWidth)
+        val prev = lastSignature
+        settledNow = !black && prev != null &&
+            VdFrameMath.meanAbsDiff(prev, sig) <= SETTLED_MAX_MEAN_DIFF
+        lastSignature = sig
+        return black
     }
 
     /**
@@ -425,12 +470,18 @@ class MinisShellAgentDisplay internal constructor(
 
     override val flags: Int = VdFlags.displayFlags(Build.VERSION.SDK_INT, trusted = true)
     /**
-     * The host was asked for the trusted set; if this ROM's shell lacks
-     * ADD_TRUSTED_DISPLAY it silently downgraded and we cannot tell from the
-     * binder (the AIDL returns only the displayId). Reported as requested.
+     * The host may downgrade a requested TRUSTED display (and the app cannot
+     * see that from the AIDL return, which is only the displayId). Read the
+     * FACT from the system's DisplayInfo instead of echoing the request.
      */
-    override val trusted: Boolean = true
+    override val trusted: Boolean
+        get() = VdDisplayInfo.isTrusted(displayManager, displayId) ?: false
+    override val displayGroupId: Int get() = VdDisplayInfo.groupOf(displayId)
+    override val displayState: Int get() = VdDisplayInfo.stateOf(displayManager, displayId)
     override val createdWallMs: Long = System.currentTimeMillis()
+
+    private val displayManager: DisplayManager? =
+        context.getSystemService(DisplayManager::class.java) as? DisplayManager
 
     private val thread = HandlerThread(name).apply { start() }
     private val handler = Handler(thread.looper)
@@ -457,6 +508,8 @@ class MinisShellAgentDisplay internal constructor(
     private var lastProcessedAt = 0L
     private var pending = false
     private var frameTimestampNanos = 0L
+    private var lastSignature: IntArray? = null
+    private var settledNow = false
     @Volatile
     private var released = false
 
@@ -506,8 +559,9 @@ class MinisShellAgentDisplay internal constructor(
                 hasFrame = true
                 frameTimestampNanos = image.timestamp
                 frameGeometry = capturedGeometry
+                val black = updateFrameInsight(bmp!!)
                 // Black-frame guard mirrors P0: near-black frames publish null.
-                _frames.value = if (VdFrameMath.isBlack(bmp)) null
+                _frames.value = if (black) null
                     else vdUprightFrame(bmp, capturedGeometry,
                         maxWidth = capturedGeometry.previewWidth(PREVIEW_SHORT_SIDE), paint)
             }
@@ -551,6 +605,7 @@ class MinisShellAgentDisplay internal constructor(
                     hasFrame = true
                     frameTimestampNanos = fresh.timestamp
                     frameGeometry = capturedGeometry
+                    updateFrameInsight(bmp!!)
                     vdUprightFrame(bmp, capturedGeometry, paint = paint)
                 } finally {
                     fresh.close()
@@ -579,9 +634,21 @@ class MinisShellAgentDisplay internal constructor(
 
     override val hasFrameNow: Boolean get() = synchronized(frameLock) { hasFrame && !released }
 
+    override val settled: Boolean get() = synchronized(frameLock) { settledNow && !released }
+
     override fun isLastFrameBlack(): Boolean? = synchronized(frameLock) {
         val bmp = fullFrame
-        if (!hasFrame || bmp == null) null else VdFrameMath.isBlack(bmp)
+        if (!hasFrame || bmp == null) null else VdFrameMath.isBlack(bmp, bufferWidth)
+    }
+
+    private fun updateFrameInsight(bmp: Bitmap): Boolean {
+        val black = VdFrameMath.isBlack(bmp, bufferWidth)
+        val sig = VdFrameMath.signature(bmp, bufferWidth)
+        val prev = lastSignature
+        settledNow = !black && prev != null &&
+            VdFrameMath.meanAbsDiff(prev, sig) <= SETTLED_MAX_MEAN_DIFF
+        lastSignature = sig
+        return black
     }
 
     /**
@@ -619,28 +686,92 @@ class MinisShellAgentDisplay internal constructor(
  * Black-frame guard (ported from Mika `FrameMath.isBlack`, Apache-2.0):
  * sample a 24×24 grid over the frame; ≥99.5% of the samples with all RGB
  * channels ≤ [BLACK_LEVEL] means "no real content".
+ *
+ * [contentWidth] exists because ImageReader buffers are row-stride padded:
+ * `Bitmap.width` may be larger than the display's pixel width, and the
+ * padding columns must not be sampled (a pure-black frame with white padding
+ * used to read as "not black").
  */
-private object VdFrameMath {
+internal object VdFrameMath {
     const val BLACK_SAMPLES = 24
     const val BLACK_LEVEL = 8
+    const val SIGNATURE_SIDE = 16
 
-    fun isBlack(bmp: Bitmap): Boolean {
-        val w = bmp.width
-        val h = bmp.height
-        if (w <= 1 || h <= 1) return false
+    fun isBlack(bmp: Bitmap, contentWidth: Int = bmp.width): Boolean =
+        isBlack(bmp.width, bmp.height, contentWidth) { x, y -> bmp.getPixel(x, y) }
+
+    fun isBlack(
+        width: Int,
+        height: Int,
+        contentWidth: Int = width,
+        pixel: (Int, Int) -> Int,
+    ): Boolean {
+        if (width <= 1 || height <= 1 || contentWidth <= 1) return false
+        val w = contentWidth.coerceAtMost(width)
         var dark = 0
         val total = BLACK_SAMPLES * BLACK_SAMPLES
         for (gy in 0 until BLACK_SAMPLES) for (gx in 0 until BLACK_SAMPLES) {
-            val p = bmp.getPixel(
-                gx * (w - 1) / (BLACK_SAMPLES - 1),
-                gy * (h - 1) / (BLACK_SAMPLES - 1),
-            )
+            val p = pixel(gx * (w - 1) / (BLACK_SAMPLES - 1), gy * (height - 1) / (BLACK_SAMPLES - 1))
             if ((p shr 16 and 0xff) <= BLACK_LEVEL &&
                 (p shr 8 and 0xff) <= BLACK_LEVEL &&
-                (p and 0xff) <= BLACK_LEVEL) dark++
+                (p and 0xff) <= BLACK_LEVEL
+            ) dark++
         }
         return dark * 1000 >= total * 995
     }
+
+    /** 16×16 luminance signature (0-255), ignoring stride padding. */
+    fun signature(bmp: Bitmap, contentWidth: Int = bmp.width): IntArray =
+        signature(bmp.width, bmp.height, contentWidth) { x, y -> bmp.getPixel(x, y) }
+
+    fun signature(
+        width: Int,
+        height: Int,
+        contentWidth: Int = width,
+        pixel: (Int, Int) -> Int,
+    ): IntArray {
+        val w = contentWidth.coerceIn(1, width)
+        val out = IntArray(SIGNATURE_SIDE * SIGNATURE_SIDE)
+        for (gy in 0 until SIGNATURE_SIDE) for (gx in 0 until SIGNATURE_SIDE) {
+            val p = pixel(gx * (w - 1) / (SIGNATURE_SIDE - 1), gy * (height - 1) / (SIGNATURE_SIDE - 1))
+            out[gy * SIGNATURE_SIDE + gx] =
+                (((p shr 16 and 0xff) * 299 + (p shr 8 and 0xff) * 587 + (p and 0xff) * 114) / 1000)
+        }
+        return out
+    }
+
+    /** Mean absolute difference between two signatures, 0-255. */
+    fun meanAbsDiff(a: IntArray, b: IntArray): Int {
+        if (a.isEmpty() || a.size != b.size) return 255
+        var sum = 0L
+        for (i in a.indices) sum += kotlin.math.abs(a[i] - b[i])
+        return (sum / a.size).toInt()
+    }
+}
+
+/**
+ * Read-only, best-effort view of the system's display facts. Kept in one
+ * place so both owners report the same thing: the REQUESTED flags are not
+ * the truth after a trusted downgrade.
+ */
+internal object VdDisplayInfo {
+    /** DisplayInfo.FLAG_TRUSTED (the public Display.getFlags() bit); null when the display is gone. */
+    fun isTrusted(dm: DisplayManager?, displayId: Int): Boolean? {
+        val d = runCatching { dm?.getDisplay(displayId) }.getOrNull() ?: return null
+        return (d.flags and VdFlags.DISPLAY_FLAG_TRUSTED) != 0
+    }
+
+    /** DisplayInfo.displayGroupId (hidden field); -1 when unreadable. */
+    fun groupOf(displayId: Int): Int = runCatching {
+        val global = Class.forName("android.hardware.display.DisplayManagerGlobal")
+            .getMethod("getInstance").invoke(null)!!
+        val info = global.javaClass.getMethod("getDisplayInfo", Int::class.javaPrimitiveType!!)
+            .invoke(global, displayId)!!
+        info.javaClass.getField("displayGroupId").getInt(info)
+    }.getOrDefault(-1)
+
+    fun stateOf(dm: DisplayManager?, displayId: Int): Int =
+        runCatching { dm?.getDisplay(displayId)?.state }.getOrNull() ?: Display.STATE_UNKNOWN
 }
 
 /**
@@ -652,6 +783,13 @@ object MinisAgentDisplayManager {
 
     private const val TAG = "VdDisplay"
     private const val NAME_PREFIX = "minis-vd"
+
+    /**
+     * AOSP guards OWN_DISPLAY_GROUP with this permission (see
+     * DisplayManagerService.createVirtualDisplayInternal), so its absence
+     * means an in-process display cannot get a private display group.
+     */
+    private const val PERM_ADD_TRUSTED_DISPLAY = "android.permission.ADD_TRUSTED_DISPLAY"
 
     private val lock = Any()
     private val active = LinkedHashMap<Int, AgentDisplayApi>()
@@ -689,13 +827,14 @@ object MinisAgentDisplayManager {
      * that pass it get "same-screen, only one live" semantics via
      * [releaseOtherSessions] / [releaseSession] on session switch/teardown.
      *
-     * Creation tries the trusted flag set first and retries exactly once
-     * without the trust bits when the framework refuses them with a
-     * [SecurityException] (Mika `retryWithoutTrust`: only a permission
-     * denial is worth retrying; other failures are rethrown). M1: when even
-     * that fails (`CREATION_FAILED`), the call automatically falls back to
-     * the Shizuku shell host ([MinisShellClient.createDisplay], display
-     * owned by uid 2000) — see [shellFallback] and docs/virtual-display-M1.md.
+     * Creation never accepts a display in displayGroupId 0. A plain app
+     * uid cannot hold ADD_TRUSTED_DISPLAY (which gates OWN_DISPLAY_GROUP),
+     * so the in-process branch is skipped unless the build is privileged;
+     * otherwise the display is owned by the Shizuku shell host (uid 2000).
+     * The shell host tries TRUSTED + OWN_DISPLAY_GROUP + ALWAYS_UNLOCKED and
+     * may downgrade only the TRUSTED/OWN_FOCUS bits — never the group. A
+     * group-0 result is released and reported as DISPLAY_GROUP_UNSHARED
+     * instead of being registered (it would sleep with the main screen).
      */
     fun create(
         context: Context,
@@ -718,41 +857,64 @@ object MinisAgentDisplayManager {
 
         val name = "$NAME_PREFIX-${System.currentTimeMillis()}"
         val reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
-        var trusted = true
-        var flags = VdFlags.displayFlags(Build.VERSION.SDK_INT, trusted)
+
+        // A plain app uid cannot hold ADD_TRUSTED_DISPLAY, and
+        // OWN_DISPLAY_GROUP is gated by that same permission. Creating an
+        // untrusted display here would "succeed" into displayGroupId 0 and
+        // then silently inherit the main screen's power/lock state — the
+        // observed B8 failure. Do not create that display at all: go
+        // straight to the shell host, which can own a real group.
+        //
+        // API < 33 is the one exception: OWN_DISPLAY_GROUP does not exist
+        // there, so group 0 is the only thing the framework can produce.
+        // Keep the legacy in-process display (foreground-only; the envelope
+        // reports backgroundSafe=false) instead of breaking those devices.
+        val sdk = Build.VERSION.SDK_INT
+        val canOwnGroup = VdFlags.supportsOwnDisplayGroup(sdk)
+        val canTrust = context.checkSelfPermission(PERM_ADD_TRUSTED_DISPLAY) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        if (canOwnGroup && !canTrust) {
+            return shellFallback(
+                context, name, reader, w, h, d, ownerSession,
+                "app uid ${android.os.Process.myUid()} lacks $PERM_ADD_TRUSTED_DISPLAY; " +
+                    "an in-process display would land in displayGroupId 0 and sleep with the main screen",
+            )
+        }
+
+        val flags = VdFlags.displayFlags(sdk, trusted = canTrust)
         val virtualDisplay: VirtualDisplay = try {
             dm.createVirtualDisplay(name, w, h, d, reader.surface, flags)
-        } catch (se: SecurityException) {
-            // Trusted displays need ADD_TRUSTED_DISPLAY, which the framework may
-            // deny to a plain app process. Drop the trust-only bits and retry.
-            AppLogger.warning(TAG, "trusted virtual display rejected (${se.message}); retrying untrusted")
-            trusted = false
-            flags = VdFlags.displayFlags(Build.VERSION.SDK_INT, trusted)
-            try {
-                dm.createVirtualDisplay(name, w, h, d, reader.surface, flags)
-            } catch (e: Throwable) {
-                // M1: the framework refused even an untrusted PUBLIC display in
-                // the app process (the likely outcome on stock framework — a
-                // plain app may only create PRIVATE displays). Hand the same
-                // ImageReader surface to the Shizuku shell host, which owns
-                // the display with shell privilege.
-                // P0 review fix: broad catch (Throwable, not just
-                // SecurityException) so an unexpected retry failure degrades
-                // to the shell fallback instead of escaping the method.
-                return shellFallback(context, name, reader, w, h, d, ownerSession,
-                    "trusted: ${se.message}; untrusted: ${e.javaClass.simpleName}: ${e.message}")
-            }
         } catch (e: Throwable) {
-            // Non-security failure in-process (OOM, …) — still try the shell
-            // host; it is the documented M1 path for any CREATION_FAILED.
+            // Privileged/app builds can hold ADD_TRUSTED_DISPLAY and still be
+            // refused by a ROM. The shell host has the same permission plus a
+            // different uid; try it rather than downgrading to group 0.
             return shellFallback(context, name, reader, w, h, d, ownerSession,
                 "${e.javaClass.simpleName}: ${e.message ?: "unknown"}")
+        }
+
+        val createdGroup = VdDisplayInfo.groupOf(virtualDisplay.display.displayId)
+        if (canOwnGroup && createdGroup == 0) {
+            virtualDisplay.release()
+            drainReader(reader)
+            return shellFallback(
+                context, name, reader, w, h, d, ownerSession,
+                "in-process display landed in displayGroupId=0 " +
+                    "(must be >0; 0 shares the main screen's power/lock state)",
+            )
+        }
+        // -1 means the hidden field is unreadable on this ROM; the
+        // ADD_TRUSTED_DISPLAY check above still guarantees own-group flags
+        // were accepted, so do not reject a possibly-good display here.
+        if (canOwnGroup && createdGroup < 0) {
+            AppLogger.warning(TAG, "displayGroupId unreadable; keeping the display")
+        } else if (!canOwnGroup) {
+            AppLogger.info(TAG, "API $sdk has no OWN_DISPLAY_GROUP; display is foreground-only")
         }
 
         val thread = HandlerThread("$name").apply { start() }
         val display = MinisAgentDisplay(
             context, dm, virtualDisplay, reader, thread,
-            name, w, h, d, flags, trusted,
+            name, w, h, d, flags, createdTrusted = canTrust && canOwnGroup,
         )
         display.setupDisplayConfiguration()
         if (awakeNeeded(display.flags, display.displayId)) awake.start(display.displayId)
@@ -762,7 +924,11 @@ object MinisAgentDisplayManager {
             // releaseOtherSessions can free it on session switch.
             ownerSessions[display.displayId] = ownerSession ?: ""
         }
-        AppLogger.info(TAG, "created $name: displayId=${display.displayId} trusted=$trusted flags=0x${flags.toString(16)}")
+        AppLogger.info(
+            TAG,
+            "created $name: displayId=${display.displayId} trusted=${display.trusted} " +
+                "group=$createdGroup flags=0x${flags.toString(16)}",
+        )
         notifyChanged()
         return VdCreateResult.Ok(display)
     }
@@ -804,13 +970,52 @@ object MinisAgentDisplayManager {
                     "+ Minis authorized in Shizuku — see docs/virtual-display-M1.md.",
             )
         }
+        // The host verifies this too; double-check on the app side because a
+        // group-0 display is worse than no display (it looks alive, then goes
+        // black the moment the user locks the phone). Never register it.
+        // API < 33 has no OWN_DISPLAY_GROUP at all, so group 0 is expected
+        // there (foreground-only) and is not grounds for refusing.
+        // -1 means the hidden field is unreadable here: the host already
+        // validated the group before returning the id, so only a definite 0
+        // is grounds for refusing.
+        val group = VdDisplayInfo.groupOf(shellId)
+        if (VdFlags.supportsOwnDisplayGroup(Build.VERSION.SDK_INT) && group == 0) {
+            MinisShellClient.releaseDisplay(shellId)
+            reader.close()
+            return VdCreateResult.Failed(
+                "DISPLAY_GROUP_UNSHARED",
+                "The shell host created display $shellId in displayGroupId=0; a group-0 display " +
+                    "shares the main screen's power/lock state and cannot render in the background. " +
+                    "Refused to register it. Check that Shizuku runs as shell uid 2000 and holds " +
+                    "ADD_TRUSTED_DISPLAY (ADD_ALWAYS_UNLOCKED_DISPLAY is optional: it only removes " +
+                    "the keyguard from the virtual display).",
+            )
+        }
+        if (group < 0) AppLogger.warning(TAG, "shell displayGroupId unreadable; host already checked it")
         val display = MinisShellAgentDisplay(context, reader, shellId, name, w, h, d)
         // Keep-awake for a shell-owned OWN_DISPLAY_GROUP display lives INSIDE
         // the host process (its own DisplayAwake port); the local one would
         // report user activity for a display it does not own.
         synchronized(lock) { active[shellId] = display; ownerSessions[shellId] = ownerSession ?: "" }
-        AppLogger.info(TAG, "shell host created display $shellId for $name (in-process: $inProcessError)")
+        AppLogger.info(
+            TAG,
+            "shell host created display $shellId for $name (group=$group trusted=${display.trusted}; " +
+                "in-process: $inProcessError)",
+        )
         return VdCreateResult.Ok(display)
+    }
+
+    /**
+     * Drop frames queued by a display we just released, so the shell host's
+     * first frame is not a stale leftover from the in-process attempt. Bounded
+     * (4) — the reader is about to be handed to the new owner, not drained
+     * forever.
+     */
+    private fun drainReader(reader: ImageReader) {
+        repeat(4) {
+            val img = runCatching { reader.acquireLatestImage() }.getOrNull() ?: return
+            runCatching { img.close() }
+        }
     }
 
     fun get(displayId: Int): AgentDisplayApi? = synchronized(lock) { active[displayId] }
@@ -1029,27 +1234,59 @@ object VdFlags {
     const val FLAG_OWN_FOCUS = 1 shl 14
     const val FLAG_STEAL_TOP_FOCUS_DISABLED = 1 shl 16
 
+    // DisplayInfo / Display.getFlags() bits (NOT the VirtualDisplay bits above).
+    const val DISPLAY_FLAG_TRUSTED = 1 shl 7
+    const val DISPLAY_FLAG_OWN_DISPLAY_GROUP = 1 shl 8
+    const val DISPLAY_FLAG_ALWAYS_UNLOCKED = 1 shl 9
+
+    /** OWN_DISPLAY_GROUP only exists from API 33; older frameworks cannot give a private group. */
+    fun supportsOwnDisplayGroup(sdk: Int): Boolean = sdk >= Build.VERSION_CODES.TIRAMISU
+
     /**
-     * Flags for an agent virtual display. When [trusted] is false the bits
-     * that only work on trusted displays are dropped: on systems where the
-     * creator lacks ADD_TRUSTED_DISPLAY, a TRUSTED request is rejected with
-     * a SecurityException; OWN_DISPLAY_GROUP / ALWAYS_UNLOCKED and
-     * OWN_FOCUS/STEAL_TOP_FOCUS_DISABLED are likewise only usable on
-     * trusted displays. The rest are independent of trust and kept.
+     * Flags for an agent virtual display.
+     *
+     * [ownDisplayGroup] keeps the display out of display group 0. That is
+     * the load-bearing bit for background work: without it the display
+     * inherits the main screen's power state and stops producing frames the
+     * moment the user locks the phone. It requires ADD_TRUSTED_DISPLAY
+     * (AOSP DisplayManagerService checks the permission even when the
+     * TRUSTED flag itself is not set).
+     *
+     * [trusted] adds TRUSTED plus, on API 34+, OWN_FOCUS /
+     * STEAL_TOP_FOCUS_DISABLED so the virtual display never steals the main
+     * display's focused window. A shell that lacks ADD_TRUSTED_DISPLAY can
+     * still take the own-group + always-unlocked fallback (the host does
+     * that explicitly), but it must never fall back to group 0.
+     *
+     * ALWAYS_UNLOCKED requires ADD_ALWAYS_UNLOCKED_DISPLAY and is only
+     * valid when the display is not in the default group. It is optional:
+     * a shell that has ADD_TRUSTED_DISPLAY but not the always-unlocked one
+     * still gets a private, background-safe group, just with the keyguard
+     * allowed on it — so [alwaysUnlocked] can be turned off without losing
+     * the load-bearing OWN_DISPLAY_GROUP bit.
      */
-    fun displayFlags(sdk: Int, trusted: Boolean): Int {
+    fun displayFlags(
+        sdk: Int,
+        trusted: Boolean,
+        ownDisplayGroup: Boolean = trusted,
+        alwaysUnlocked: Boolean = ownDisplayGroup,
+    ): Int {
         var flags = FLAG_PUBLIC or FLAG_OWN_CONTENT_ONLY or FLAG_SUPPORTS_TOUCH or
             FLAG_ROTATES_WITH_CONTENT or FLAG_DESTROY_CONTENT_ON_REMOVAL
         if (sdk >= Build.VERSION_CODES.TIRAMISU) {
             flags = flags or FLAG_TOUCH_FEEDBACK_DISABLED
-            if (trusted) flags = flags or FLAG_TRUSTED or FLAG_OWN_DISPLAY_GROUP or FLAG_ALWAYS_UNLOCKED
+            if (ownDisplayGroup) {
+                flags = flags or FLAG_OWN_DISPLAY_GROUP
+                if (alwaysUnlocked) flags = flags or FLAG_ALWAYS_UNLOCKED
+            }
+            if (trusted) flags = flags or FLAG_TRUSTED
         }
         // With OWN_FOCUS alone, starting an app on the virtual display (or the
         // app opening a new page itself) makes it the top focus display and
         // the main display's focused window is cleared;
         // STEAL_TOP_FOCUS_DISABLED (needs OWN_FOCUS + TRUSTED) stops it
         // stealing the main display's focus.
-        if (sdk >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && trusted) {
+        if (sdk >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && trusted && ownDisplayGroup) {
             flags = flags or FLAG_OWN_FOCUS or FLAG_STEAL_TOP_FOCUS_DISABLED
         }
         return flags

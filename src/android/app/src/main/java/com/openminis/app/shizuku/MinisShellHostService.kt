@@ -47,6 +47,7 @@ import android.view.MotionEvent
 import android.view.Surface
 import androidx.annotation.Keep
 import com.openminis.app.BuildConfig
+import com.openminis.app.display.VdFlags
 import java.lang.reflect.Method
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -132,6 +133,21 @@ class MinisShellHostService : IMinisShell.Stub {
     override fun launchedApp(displayId: Int): String? {
         requireCaller()
         return delegate.launchedApp(displayId)
+    }
+
+    override fun launchedUser(displayId: Int): Int {
+        requireCaller()
+        return delegate.launchedUser(displayId)
+    }
+
+    override fun lastCreateError(): String? {
+        requireCaller()
+        return delegate.lastCreateError()
+    }
+
+    override fun removeTasksOn(displayId: Int): Int {
+        requireCaller()
+        return delegate.removeTasksOn(displayId)
     }
 
     override fun moveTask(taskId: Int, displayId: Int): Boolean {
@@ -222,8 +238,13 @@ internal class MinisShellDisplay(
     private val context: Context = ShellContext.create()
     private val displays = HashMap<Int, VirtualDisplay>()
     /** Last (packageName, user) launched per display — the target uid for API 33+
-     *  targeted input injection (avoids re-resolving the top task via hidden APIs). */
-    private val lastLaunched = HashMap<Int, Pair<String, Int>>()
+     *  targeted input injection (avoids re-resolving the top task via hidden APIs).
+     *  Concurrent: binder calls for launch/read can interleave with the frame owner. */
+    private val lastLaunched = java.util.concurrent.ConcurrentHashMap<Int, Pair<String, Int>>()
+
+    /** Why the last [createDisplay] returned -1 (null after a success). */
+    @Volatile
+    private var createError: String? = null
 
     // 不能用 getSystemService:那样拿到的 DisplayManager 绑的是系统上下文,包名与 shell uid 对不上
     @SuppressLint("PrivateApi")
@@ -262,51 +283,145 @@ internal class MinisShellDisplay(
 
     // ── create / release ──────────────────────────────────────────────────
 
-    fun createDisplay(surface: Surface, width: Int, height: Int, dpi: Int): Int = try {
-        createVirtualDisplay(surface, width, height, dpi, trusted = true)
-    } catch (t: Throwable) {
-        if (!retryWithoutTrust(t)) {
-            Log.e(TAG, "createDisplay failed", t)
-            -1
-        } else {
-            // shell 没有 ADD_TRUSTED_DISPLAY 时(有的系统不给):去掉只对可信屏可用的几项再建一次。
-            Log.w(TAG, "createDisplay without trusted display flags, retrying", t)
+    fun createDisplay(surface: Surface, width: Int, height: Int, dpi: Int): Int {
+        createError = null
+        // AOSP gates both TRUSTED and OWN_DISPLAY_GROUP on
+        // ADD_TRUSTED_DISPLAY, and ALWAYS_UNLOCKED on its own permission.
+        // Without ADD_TRUSTED_DISPLAY the only display this process can
+        // create is group 0 — refuse it with a precise reason instead of
+        // returning a display that goes black when the main screen locks.
+        // ALWAYS_UNLOCKED is optional: dropping only that flag still leaves
+        // a private group (the keyguard may show on it, but it keeps
+        // producing frames), so it degrades instead of failing.
+        val hasTrusted = hasPermission(PERM_ADD_TRUSTED_DISPLAY)
+        val hasAlwaysUnlocked = hasPermission(PERM_ADD_ALWAYS_UNLOCKED_DISPLAY)
+        val canOwnGroup = VdFlags.supportsOwnDisplayGroup(Build.VERSION.SDK_INT)
+        if (canOwnGroup && !hasTrusted) {
+            createError = "shell uid ${Process.myUid()} lacks $PERM_ADD_TRUSTED_DISPLAY"
+            Log.e(TAG, "createDisplay refused: $createError")
+            return -1
+        }
+        if (!hasTrusted) {
+            Log.w(TAG, "API ${Build.VERSION.SDK_INT} has no OWN_DISPLAY_GROUP; creating a foreground-only display")
+        }
+        if (!hasAlwaysUnlocked) {
+            Log.w(TAG, "shell lacks $PERM_ADD_ALWAYS_UNLOCKED_DISPLAY; own group kept, keyguard allowed")
+        }
+        return try {
+            createVirtualDisplay(
+                surface, width, height, dpi,
+                trusted = true, ownDisplayGroup = canOwnGroup, alwaysUnlocked = hasAlwaysUnlocked,
+            )
+        } catch (t: Throwable) {
+            Log.w(TAG, "trusted display refused; retrying with OWN_DISPLAY_GROUP but no TRUSTED", t)
             try {
-                createVirtualDisplay(surface, width, height, dpi, trusted = false)
+                val id = createVirtualDisplay(
+                    surface, width, height, dpi,
+                    trusted = false, ownDisplayGroup = canOwnGroup, alwaysUnlocked = hasAlwaysUnlocked,
+                )
+                Log.w(TAG, "created display $id without TRUSTED; own group kept")
+                id
             } catch (e: Throwable) {
-                Log.e(TAG, "createDisplay failed", e)
+                createError =
+                    "trusted: ${t.javaClass.simpleName}: ${t.message ?: "unknown"}; " +
+                        "own-group fallback: ${e.javaClass.simpleName}: ${e.message ?: "unknown"}"
+                Log.e(TAG, "createDisplay failed: $createError")
                 -1
             }
         }
     }
 
     private fun createVirtualDisplay(
-        surface: Surface, width: Int, height: Int, dpi: Int, trusted: Boolean,
+        surface: Surface,
+        width: Int,
+        height: Int,
+        dpi: Int,
+        trusted: Boolean,
+        ownDisplayGroup: Boolean,
+        alwaysUnlocked: Boolean,
     ): Int {
-        val flags = displayFlags(Build.VERSION.SDK_INT, trusted)
+        val flags = VdFlags.displayFlags(Build.VERSION.SDK_INT, trusted, ownDisplayGroup, alwaysUnlocked)
         val vd = displayManager.createVirtualDisplay("minis-shell", width, height, dpi, surface, flags)
         val id = vd.display.displayId
+        val group = displayGroup(id)
+        if (VdFlags.supportsOwnDisplayGroup(Build.VERSION.SDK_INT) && (group == null || group <= 0)) {
+            // Do NOT register a group-0 display: it inherits the main
+            // screen's power state and produces a black/lock-screen frame
+            // the moment the user locks the phone. Release it and make the
+            // failure visible instead. Pre-33 has no OWN_DISPLAY_GROUP, so
+            // group 0 is expected there and the display is foreground-only.
+            runCatching { vd.release() }
+            throw IllegalStateException(
+                "display $id landed in displayGroupId=${group ?: "unreadable"}; " +
+                    "a group-0 display cannot render in the background",
+            )
+        }
         synchronized(displays) { displays[id] = vd }
         setFullscreenWindowingMode(id)
         setImePolicy(id)
-        if (MinisShellDisplayAwake.needed(flags, FLAG_OWN_DISPLAY_GROUP, displayGroup(id))) {
+        if (MinisShellDisplayAwake.needed(flags, VdFlags.FLAG_OWN_DISPLAY_GROUP, group ?: 0)) {
             awake.start(id)
         }
         return id
     }
 
+    private fun hasPermission(permission: String): Boolean = runCatching {
+        context.checkSelfPermission(permission) == android.content.pm.PackageManager.PERMISSION_GRANTED
+    }.getOrDefault(false)
+
     fun releaseDisplay(displayId: Int) {
+        // A released display otherwise leaves its task/window rows behind on
+        // some ROMs (DESTROY_CONTENT_ON_REMOVAL is not honoured everywhere),
+        // so the next `dumpsys` still shows the app on a dead display.
+        // Remove its tasks first; only then free the framebuffer.
+        val removedTasks = removeTasksOn(displayId)
         awake.stop(displayId)
         val vd = synchronized(displays) { displays.remove(displayId) }
         lastLaunched.remove(displayId)
         vd?.release()
+        if (removedTasks > 0) Log.i(TAG, "releaseDisplay($displayId) removed $removedTasks task(s)")
     }
 
     fun releaseAll() {
         awake.stopAll()
-        val all = synchronized(displays) { displays.values.toList().also { displays.clear() } }
+        val all = synchronized(displays) {
+            displays.entries.map { it.key to it.value }.also { displays.clear() }
+        }
         lastLaunched.clear()
-        all.forEach { runCatching { it.release() } }
+        all.forEach { (id, vd) ->
+            runCatching { removeTasksOn(id) }
+            runCatching { vd.release() }
+        }
+    }
+
+    fun lastCreateError(): String? = createError
+
+    fun launchedUser(displayId: Int): Int = lastLaunched[displayId]?.second ?: -1
+
+    /**
+     * Remove every task currently on [displayId]; returns how many were
+     * removed. Used by release and by the app before releasing an
+     * in-process display. Display 0 is refused outright — this method must
+     * never be a way to close the user's real tasks.
+     */
+    fun removeTasksOn(displayId: Int): Int {
+        if (displayId == Display.DEFAULT_DISPLAY || displayId < 0) return 0
+        val ids = runCatching {
+            tasksOn(displayId).map { TASK_INFO.getField("taskId").getInt(it) }
+        }.getOrDefault(emptyList())
+        var removed = 0
+        for (id in ids) if (removeTask(id)) removed++
+        return removed
+    }
+
+    private fun removeTask(taskId: Int): Boolean = try {
+        taskManager.javaClass.getMethod("removeTask", Int::class.javaPrimitiveType!!)
+            .invoke(taskManager, taskId) as Boolean
+    } catch (t: Throwable) {
+        // Same shell-command fallback shape as moveTask: the direct binder
+        // call is sometimes refused to shell, `am stack remove` is not.
+        Log.w(TAG, "removeTask($taskId) reflection failed; falling back to am", t)
+        exec("am", "stack", "remove", taskId.toString()) == 0
     }
 
     /**
@@ -595,18 +710,32 @@ internal class MinisShellDisplay(
         return tasks.filterNotNull().filter { displayField.getInt(it) == displayId }
     }
 
-    /** Active (non-closed) tasks on a display — for visibility checks. */
-    private fun activeTasksOn(displayId: Int): List<Any> {
+    /**
+     * VISIBLE tasks on a display. The 4-arg AIDL signature is
+     * `getTasks(int maxNum, boolean filterOnlyVisibleRecents,
+     * boolean keepIntentExtra, int displayId)` — the third argument is NOT
+     * `hideClosedTasks`; passing true there only keeps intent extras and
+     * lets every historical/background task through. That is how the launch
+     * guard became a 100% false positive. Filter on the TaskInfo.isVisible
+     * field as well, so a ROM that ignores filterOnlyVisibleRecents still
+     * cannot pass a hidden task off as "in front".
+     */
+    private fun visibleTasksOn(displayId: Int): List<Any> {
         val methods = taskManager.javaClass.methods.filter { it.name == "getTasks" }
         val withDisplay = methods.firstOrNull { it.parameterTypes.size == 4 }
         val tasks = if (withDisplay != null) {
-            withDisplay.invoke(taskManager, MAX_TASKS, false, true, displayId)
+            withDisplay.invoke(taskManager, MAX_TASKS, true, false, displayId)
         } else {
             methods.first { it.parameterTypes.size == 3 }
-                .invoke(taskManager, MAX_TASKS, false, true)
+                .invoke(taskManager, MAX_TASKS, true, false)
         } as List<*>
         val displayField = TASK_INFO.getField("displayId")
-        return tasks.filterNotNull().filter { displayField.getInt(it) == displayId }
+        val visibleField = runCatching { TASK_INFO.getField("isVisible") }.getOrNull()
+        return tasks.filterNotNull().filter { t ->
+            displayField.getInt(t) == displayId &&
+                (visibleField == null ||
+                    runCatching { visibleField.getBoolean(t) }.getOrDefault(false))
+        }
     }
 
     /** Tasks on every display (Mika ShellService:709–719). */
@@ -715,21 +844,22 @@ internal class MinisShellDisplay(
         val anyUser = userId == myUser
         val visibleField = runCatching { TASK_INFO.getField("isVisible") }.getOrNull()
         val userField = runCatching { TASK_INFO.getField("userId") }.getOrNull()
-        // Use hideClosedTasks=true so stopped/killed tasks don't trigger false positives
-        val activeMain = runCatching { activeTasksOn(Display.DEFAULT_DISPLAY) }
+        // visibleTasksOn passes filterOnlyVisibleRecents=true (the correct
+        // AIDL parameter) and also checks isVisible. Never treat a stopped,
+        // background or historical task as "the user has it in front".
+        val activeMain = runCatching { visibleTasksOn(Display.DEFAULT_DISPLAY) }
         if (activeMain.isFailure) {
             Log.w(TAG, "cannot read main-screen tasks; treating $packageName as in use")
             return true
         }
-        return (activeMain.getOrNull() ?: emptyList()).any { t ->
-            val pkg = packageName in packagesOf(t)
-            val userOk = if (anyUser) true else {
-                val tUser = userField?.let { runCatching { it.getInt(t) }.getOrNull() }
-                tUser == null || tUser == userId
-            }
-            // Active tasks (hideClosedTasks=true) are by definition visible
-            pkg && userOk
+        val rows = (activeMain.getOrNull() ?: emptyList()).map { t ->
+            MainTaskRow(
+                packages = packagesOf(t),
+                userId = userField?.let { runCatching { it.getInt(t) }.getOrNull() },
+                visible = visibleField?.let { runCatching { it.getBoolean(t) }.getOrDefault(false) } ?: true,
+            )
         }
+        return mainScreenHit(rows, packageName, userId, anyUser)
     }
 
     /** Bundle for AIDL listTasksOn. */
@@ -974,13 +1104,14 @@ internal class MinisShellDisplay(
         return p.exitValue() to output.get()
     }
 
-    // ── flag sets (Mika ShellService.displayFlags, verbatim) ──────────────
-
-    /** 只有缺权限(SecurityException,如 shell 没有 ADD_TRUSTED_DISPLAY)才值得去掉可信标志再试。 */
-    private fun retryWithoutTrust(t: Throwable): Boolean = t is SecurityException
-
     companion object {
         private const val TAG = "MinisShell"
+
+        /** Required for TRUSTED and (independently) for OWN_DISPLAY_GROUP. */
+        private const val PERM_ADD_TRUSTED_DISPLAY = "android.permission.ADD_TRUSTED_DISPLAY"
+
+        /** Required for ALWAYS_UNLOCKED (no keyguard on the virtual display). */
+        private const val PERM_ADD_ALWAYS_UNLOCKED_DISPLAY = "android.permission.ADD_ALWAYS_UNLOCKED_DISPLAY"
 
         // startAppInUser result codes (see IMinisShell.aidl)
         const val START_OK = 0
@@ -1008,41 +1139,6 @@ internal class MinisShellDisplay(
         // real Android 14 device — IME opens on the virtual display, the
         // main display's focus is untouched).
         private const val IME_POLICY_LOCAL = 0
-
-        // DisplayManager.VIRTUAL_DISPLAY_FLAG_* (部分为隐藏常量,值与 P0 VdFlags 一致)
-        private const val FLAG_PUBLIC = 1 shl 0
-        private const val FLAG_OWN_CONTENT_ONLY = 1 shl 3
-        private const val FLAG_SUPPORTS_TOUCH = 1 shl 6
-        private const val FLAG_ROTATES_WITH_CONTENT = 1 shl 7
-        private const val FLAG_DESTROY_CONTENT_ON_REMOVAL = 1 shl 8
-        private const val FLAG_TRUSTED = 1 shl 10
-        private const val FLAG_OWN_DISPLAY_GROUP = 1 shl 11
-        private const val FLAG_ALWAYS_UNLOCKED = 1 shl 12
-        private const val FLAG_TOUCH_FEEDBACK_DISABLED = 1 shl 13
-        private const val FLAG_OWN_FOCUS = 1 shl 14
-        private const val FLAG_STEAL_TOP_FOCUS_DISABLED = 1 shl 16
-
-        /**
-         * Ported verbatim from Mika ShellService.displayFlags: when
-         * [trusted] is false the trust-only bits are dropped; a system
-         * where shell lacks ADD_TRUSTED_DISPLAY rejects TRUSTED with a
-         * SecurityException and this set is the retry.
-         */
-        internal fun displayFlags(sdk: Int, trusted: Boolean): Int {
-            var flags = FLAG_PUBLIC or FLAG_OWN_CONTENT_ONLY or FLAG_SUPPORTS_TOUCH or
-                FLAG_ROTATES_WITH_CONTENT or FLAG_DESTROY_CONTENT_ON_REMOVAL
-            if (sdk >= Build.VERSION_CODES.TIRAMISU) {
-                flags = flags or FLAG_TOUCH_FEEDBACK_DISABLED
-                if (trusted) flags = flags or FLAG_TRUSTED or FLAG_OWN_DISPLAY_GROUP or FLAG_ALWAYS_UNLOCKED
-            }
-            // With OWN_FOCUS alone, starting an app on the virtual display makes it the
-            // top focus display and clears the main display's focused window;
-            // STEAL_TOP_FOCUS_DISABLED (needs OWN_FOCUS + TRUSTED) stops that.
-            if (sdk >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && trusted) {
-                flags = flags or FLAG_OWN_FOCUS or FLAG_STEAL_TOP_FOCUS_DISABLED
-            }
-            return flags
-        }
 
         /** 按键等到系统定下投给谁;触摸照旧不等。 */
         internal fun injectMode(key: Boolean, waitForFinish: Boolean): Int = when {
@@ -1128,4 +1224,35 @@ internal class MinisShellDisplayAwake(private val poke: (Int) -> Boolean) {
             Int::class.javaPrimitiveType!!,
         )
     }
+}
+
+/**
+ * One main-screen task row, reduced to the fields the launch guard needs.
+ * Top-level (not tied to the binder/reflection path) so the decision is
+ * unit-testable without a device.
+ */
+internal data class MainTaskRow(
+    val packages: List<String>,
+    val userId: Int?,
+    val visible: Boolean,
+)
+
+/**
+ * True when [packageName] has a VISIBLE task on the main screen for the
+ * requested user. A hidden/recents task must never count: that is exactly
+ * what made every `launch` fail with APP_VISIBLE_ON_MAIN while the user was
+ * looking at an unrelated app.
+ *
+ * @param anyUser true when the launch user is the host's own user; the
+ *                task's userId is then irrelevant. Otherwise a task in a
+ *                different user does not block this launch.
+ */
+internal fun mainScreenHit(
+    rows: List<MainTaskRow>,
+    packageName: String,
+    userId: Int,
+    anyUser: Boolean,
+): Boolean = rows.any { row ->
+    packageName in row.packages && row.visible &&
+        (anyUser || row.userId == null || row.userId == userId)
 }

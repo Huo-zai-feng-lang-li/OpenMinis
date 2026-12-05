@@ -62,7 +62,7 @@ object MinisShellClient {
      * Shizuku recreates user services whose version differs from the
      * running one (ShizukuUserServiceManager's apk-changed handling).
      */
-    private const val HOST_VERSION = 2
+    private const val HOST_VERSION = 3
 
     @Volatile
     private var shell: IMinisShell? = null
@@ -170,13 +170,23 @@ object MinisShellClient {
 
     fun createDisplay(surface: Surface, width: Int, height: Int, dpi: Int): Int {
         val s = ensureShell() ?: return -1
-        return runCatching { s.createDisplay(surface, width, height, dpi) }
+        val id = runCatching { s.createDisplay(surface, width, height, dpi) }
             .onFailure { lastError = "createDisplay binder call failed: ${it.message}" }
             .getOrDefault(-1)
+        if (id < 0) {
+            // The host knows WHY (missing permission vs group-0 refusal);
+            // "SHELL_CREATION_FAILED" alone sends users to the wrong fix.
+            runCatching { s.lastCreateError() }.getOrNull()
+                ?.takeIf { it.isNotBlank() }
+                ?.let { lastError = it }
+        }
+        return id
     }
 
     fun releaseDisplay(displayId: Int) {
-        val s = shell ?: return
+        // Release can be called after the UI process outlived a binder death;
+        // a short bind is worth it here (leaking a whole display is worse).
+        val s = ensureShell(timeoutMs = 1_000) ?: return
         runCatching { s.releaseDisplay(displayId) }
             .onFailure { AppLogger.warning(TAG, "releaseDisplay($displayId) failed: ${it.message}") }
     }
@@ -258,21 +268,37 @@ object MinisShellClient {
             .getOrNull()
     }
 
+    /** Tri-state so the caller can name SHIZUKU_NOT_READY instead of a false APP_VISIBLE_ON_MAIN. */
+    enum class MainScreenUse { IN_USE, FREE, UNKNOWN }
+
     /**
-     * Is [packageName] visible on the main screen? fail-closed: when the
-     * binder is unreachable the answer is true (assume the user has it in
-     * front — do not kill or move it).
+     * Whether [packageName] is VISIBLE on the main screen. Unlike the old
+     * `visibleOnMainScreen` boolean, UNKNOWN is distinct from IN_USE: a
+     * missing binder is not evidence that the user has the app open, and
+     * turning it into APP_VISIBLE_ON_MAIN hid the real blocker.
      */
-    fun visibleOnMainScreen(packageName: String, userId: Int): Boolean {
-        val s = shell ?: return true
-        return runCatching { s.visibleOnMainScreen(packageName, userId) }
-            .onFailure { lastError = "visibleOnMainScreen binder call failed: ${it.message}" }
-            .getOrDefault(true)
+    fun mainScreenUse(packageName: String, userId: Int): MainScreenUse {
+        // Bind on demand: the first `launch` of a session arrives before
+        // anything else has started the shell host, and the old `shell ?:
+        // return true` made every such launch fail 100% of the time.
+        val s = ensureShell(timeoutMs = 2_000) ?: return MainScreenUse.UNKNOWN
+        return runCatching {
+            if (s.visibleOnMainScreen(packageName, userId)) MainScreenUse.IN_USE else MainScreenUse.FREE
+        }.onFailure {
+            lastError = "visibleOnMainScreen binder call failed: ${it.message}"
+        }.getOrDefault(MainScreenUse.UNKNOWN)
     }
+
+    /**
+     * Boolean compatibility wrapper. fail-closed: UNKNOWN counts as true
+     * (do not force-stop a package when the task list is unreadable).
+     */
+    fun visibleOnMainScreen(packageName: String, userId: Int): Boolean =
+        mainScreenUse(packageName, userId) != MainScreenUse.FREE
 
     /** Re-pin [packageName]'s task back onto [displayId]; false when unreachable. */
     fun repinIfNeeded(displayId: Int, packageName: String): Boolean {
-        val s = shell ?: return false
+        val s = ensureShell(timeoutMs = 2_000) ?: return false
         return runCatching { s.repinIfNeeded(displayId, packageName) }
             .onFailure { lastError = "repinIfNeeded binder call failed: ${it.message}" }
             .getOrDefault(false)
@@ -290,6 +316,31 @@ object MinisShellClient {
         return runCatching { s.launchedApp(displayId) }
             .onFailure { AppLogger.warning(TAG, "launchedApp($displayId) binder call failed: ${it.message}") }
             .getOrNull()
+    }
+
+    /** User id of the app last launched on [displayId]; -1 when unknown/unreachable. */
+    fun launchedUser(displayId: Int): Int {
+        val s = shell ?: return -1
+        return runCatching { s.launchedUser(displayId) }
+            .onFailure { AppLogger.warning(TAG, "launchedUser($displayId) binder call failed: ${it.message}") }
+            .getOrDefault(-1)
+    }
+
+    /** Re-pin the last app launched on [displayId]; null when there is none / unreachable. */
+    fun repinLaunched(displayId: Int): Boolean? {
+        val pkg = launchedApp(displayId) ?: return null
+        return repinIfNeeded(displayId, pkg)
+    }
+
+    /**
+     * Remove every task left on [displayId]; returns the count (0 when the
+     * host is unreachable or nothing was there). Never touches display 0.
+     */
+    fun removeTasksOn(displayId: Int): Int {
+        val s = shell ?: return 0
+        return runCatching { s.removeTasksOn(displayId) }
+            .onFailure { AppLogger.warning(TAG, "removeTasksOn($displayId) binder call failed: ${it.message}") }
+            .getOrDefault(0)
     }
 
     /** Release every shell-host display (call on app teardown). */

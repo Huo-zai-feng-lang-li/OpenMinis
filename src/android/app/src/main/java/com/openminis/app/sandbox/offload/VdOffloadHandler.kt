@@ -2,11 +2,13 @@ package com.openminis.app.sandbox.offload
 
 import android.content.Context
 import android.os.SystemClock
+import android.view.Display
 import com.openminis.app.accessibility.MinisAccessibilityService
 import com.openminis.app.display.AgentDisplayApi
 import com.openminis.app.display.MinisAgentDisplayManager
 import com.openminis.app.display.MinisShellAgentDisplay
 import com.openminis.app.display.VdCreateResult
+import com.openminis.app.display.VdFlags
 import com.openminis.app.logging.AppLogger
 import com.openminis.app.offload.ShizukuManager
 import com.openminis.app.sandbox.ExecutionCoordinator
@@ -65,9 +67,12 @@ class VdOffloadHandler(private val context: Context) : NativeOffloadHandler {
         /** More than this many FRESH displays ⇒ sweep them all before creating. */
         private const val MAX_IDLE_DISPLAYS = 2
 
-        /** `run --wait` default: 15s is long enough for cold starts of any
-         *  target app, short enough that an agent shell call never hangs. */
-        private const val RUN_DEFAULT_WAIT_MS = 15_000L
+        /** `run --wait` default: field-measured Alipay cold start is 41s,
+         *  so the old 15s guarantee was false. `--wait` still overrides. */
+        private const val RUN_DEFAULT_WAIT_MS = 45_000L
+
+        /** Even in the >2-survivor branch, never kill a display younger than this. */
+        private const val NEW_DISPLAY_PROTECT_MS = 15_000L
 
         private const val HELP = """android-vd-cli — P0 in-process virtual display.
 
@@ -82,27 +87,29 @@ Usage:
 Subcommands:
   create [--w N] [--h N] [--dpi N]
                    Create a virtual display. Defaults to the main display's
-                   physical size/density. Tries the in-process trusted flag
-                   set first and downgrades once when the framework refuses
-                   it; if even the untrusted PUBLIC display is refused
-                   (the common outcome for a plain app uid), it AUTOMATICALLY
-                   falls back to the Shizuku shell host (display owned by
-                   uid 2000 — docs/virtual-display-M1.md). SHELL_CREATION_
-                   FAILED means both owners refused — check Shizuku.
-                   Leak guard: before creating, idle displays are released
-                   automatically (never produced a frame, or last frame
-                   >10 min old); if >2 idle displays survive, all are
-                   released first — see the `released` array in the
-                   envelope.
-  list             Active in-process displays (+ keep-awake state, last
-                   frame) and the display ids visible to the a11y service.
+                   physical size/density. A plain app uid cannot hold
+                   ADD_TRUSTED_DISPLAY, so normally the display is owned by
+                   the Shizuku shell host (uid 2000), with
+                   TRUSTED|OWN_DISPLAY_GROUP|ALWAYS_UNLOCKED. A group-0
+                   display is NEVER accepted: it inherits the main screen's
+                   lock/power state and goes black when the phone locks.
+                   When the host cannot get a private group, create fails
+                   with SHELL_CREATION_FAILED and the real reason in the
+                   message. Envelope: trusted (ACTUAL, not requested),
+                   displayGroupId (>0), displayState, backgroundSafe,
+                   focusIsolated, released[].
+                   Leak guard: idle displays (no frame for >10 min, or no
+                   frame and older than 60 s) are released first; a brand-new
+                   display is never swept before it can produce a frame.
+  list             Active displays (actual trusted/group/state/settled)
+                   and the display ids visible to the a11y service.
   shot <displayId> PNG of the latest frame →
                    /var/minis/attachments/screenshots/vd_<ts>.png
                    (same session dir as a11y shots; `path` is ready for
                    read_image). NO_FRAME while the pipeline hasn't
                    produced a frame; `blackFrame=true` means the capture
-                   path is broken on this ROM (e.g. emulators after the
-                   trusted downgrade).
+                   path is broken on this ROM. `settled=false` means the
+                   frame is still changing (splash/transition) — retry.
   launch <displayId> --user <u> <component>
                    Move <component> onto <displayId> as user <u> via
                    Shizuku: `am force-stop --user <u> <package>` FIRST,
@@ -114,26 +121,39 @@ Subcommands:
                    fails outright — killing the target's own instance is
                    how it actually lands on the virtual display. Needs
                    Shizuku READY (`android-shizuku-cli service status`).
-                   The task is re-pinned after launch (repinIfNeeded);
-                   APP_VISIBLE_ON_MAIN means the user has it in front.
+                   The task is re-pinned after launch and again after a
+                   1.2 s splash window. APP_VISIBLE_ON_MAIN means a VISIBLE
+                   task on display 0 (not a background/recents row);
+                   SHIZUKU_NOT_READY means the task list could not be read.
                    Envelope: pinned (bool), taskId (int).
   run <component> [--user <u>] [--w N --h N --dpi N] [--wait <ms>]
                    One-shot: create the display (leak-sweep included),
-                   move <component> onto it, wait for its first
-                   non-black frame, and save that first-frame PNG.
-                   `framed=false` on --wait timeout / all-black frames
-                   (the created display stays up — `release` it after);
-                   any earlier failure releases it again.
-                   If the first frame stalls (splash), a nudge cascade
-                   (tap -> BACK -> cold restart) is tried; framedReason
-                   = SPLASH_STALLED when all fail. Envelope: pinned,
-                   taskId, nudgeUsed (tap-center|keyevent-back|cold-restart).
+                   move <component> onto it, wait up to 45s (field-measured
+                   Alipay cold start 41s) for the first non-black frame,
+                   then give it up to 2s to settle (two consecutive similar
+                   frames), and save the frame. `framed=false` on --wait
+                   timeout / all-black frames (the created display stays
+                   up — `release` it after); any earlier failure releases
+                   it again. `settled=false` in the envelope means the PNG
+                   may still be a splash. If the first frame stalls, a nudge
+                   cascade (tap -> BACK -> cold restart) is tried;
+                   framedReason = SPLASH_STALLED when all fail. Envelope:
+                   pinned, taskId, settled, blackFrame, nudgeUsed
+                   (tap-center|keyevent-back|cold-restart).
   tap <displayId> <x> <y>
                    Tap on the display via Shizuku: `input -d <displayId>
                    tap <x> <y>`.
   release <displayId>
-                   Destroy the display, stop its keep-awake, free the
-                   frame pipeline.
+                   Remove the display's tasks/windows, destroy the display,
+                   stop its keep-awake, free the frame pipeline. Envelope:
+                   released, removedTasks.
+  selfcheck <displayId>
+                   One-shot hardware truth: trusted/displayGroupId/state/
+                   backgroundSafe, a11y visibility, task pinned, frame
+                   black/settled. `pass` requires a private display group
+                   (groupId>0), state ON and a non-black frame. Use after
+                   create/launch to tell "not created" from "asleep" from
+                   "app spilled".
 
 P0 verification checklist (details: docs/virtual-display-P0.md):
   1. create  — a 1080x2520 PUBLIC display is created (trusted→untrusted
@@ -202,6 +222,7 @@ Common flags: --compact / -q / --quiet.
                 "text"    -> text(args)
                 "find"    -> find(args)
                 "release" -> release(args)
+                "selfcheck" -> selfcheck(args)
                 else      -> NativeOffloadResult(2, "$TOOL: unknown subcommand '$sub'\n$HELP")
             }
         } catch (t: Throwable) {
@@ -227,6 +248,10 @@ Common flags: --compact / -q / --quiet.
                         .put("height", d.bufferHeight)
                         .put("dpi", d.dpi)
                         .put("trusted", d.trusted)
+                        .put("displayGroupId", d.displayGroupId)
+                        .put("displayState", stateName(d.displayState))
+                        .put("backgroundSafe", d.displayGroupId > 0 && d.displayState == Display.STATE_ON)
+                        .put("focusIsolated", d.trusted && (d.flags and VdFlags.FLAG_OWN_FOCUS) != 0)
                         .put("flags", "0x" + d.flags.toString(16))
                         .put("released", JSONArray(lastSweepReleased))
                         .put("hint", "launch apps onto it: $TOOL launch ${d.displayId} --user 999 <component>"),
@@ -270,11 +295,17 @@ Common flags: --compact / -q / --quiet.
      */
     private fun sweepIdleDisplays(): List<Int> {
         val nowNanos = SystemClock.elapsedRealtimeNanos()
+        val nowWall = System.currentTimeMillis()
         val released = mutableListOf<Int>()
         val survivors = MinisAgentDisplayManager.list()
             .filter { d ->
-                val t = d.lastFrameAt()
-                val idle = t == null || nowNanos - t > IDLE_FRAME_LIMIT_MS * 1_000_000L
+                val idle = VdIdlePolicy.isIdle(
+                    createdWallMs = d.createdWallMs,
+                    lastFrameNanos = d.lastFrameAt(),
+                    nowWallMs = nowWall,
+                    nowRealtimeNanos = nowNanos,
+                    limitMs = IDLE_FRAME_LIMIT_MS,
+                )
                 if (idle) {
                     if (MinisAgentDisplayManager.release(d.displayId)) released += d.displayId
                     false
@@ -283,10 +314,13 @@ Common flags: --compact / -q / --quiet.
         if (survivors.size > MAX_IDLE_DISPLAYS) {
             // The survivors are the ones WITH recent frames; holding >2 of
             // them is the accumulation case — drop them all, new create
-            // follows.
-            survivors.forEach { d ->
-                if (MinisAgentDisplayManager.release(d.displayId)) released += d.displayId
-            }
+            // follows. Protect a display created moments ago: another
+            // session's create may not have produced its first frame yet.
+            survivors
+                .filter { nowWall - it.createdWallMs > NEW_DISPLAY_PROTECT_MS }
+                .forEach { d ->
+                    if (MinisAgentDisplayManager.release(d.displayId)) released += d.displayId
+                }
         }
         return released
     }
@@ -310,10 +344,23 @@ Common flags: --compact / -q / --quiet.
     private fun release(args: OffloadArgs): NativeOffloadResult {
         val id = args.positional.getOrNull(0)?.toIntOrNull()
             ?: return errEnvelope("INVALID_ARGS", "usage: $TOOL release <displayId>", args)
+        // Remove the task/window rows first: DESTROY_CONTENT_ON_REMOVAL is
+        // not honoured by every ROM, and a dead display id still showing in
+        // `dumpsys` is exactly the residue the field report saw. The host
+        // does this again on shell-owned displays (idempotent).
+        val removedTasks = MinisShellClient.removeTasksOn(id)
         if (!MinisAgentDisplayManager.release(id)) {
-            return errEnvelope("VD_NOT_FOUND", "no in-process virtual display $id; `list` shows the active ones", args)
+            return errEnvelope(
+                "VD_NOT_FOUND",
+                "no managed virtual display $id; `list` shows the active ones" +
+                    if (removedTasks > 0) " (removed $removedTasks orphan task(s) anyway)" else "",
+                args,
+            )
         }
-        return okEnvelope(JSONObject().put("displayId", id).put("released", true), args)
+        return okEnvelope(
+            JSONObject().put("displayId", id).put("released", true).put("removedTasks", removedTasks),
+            args,
+        )
     }
 
     private fun displayToJson(d: AgentDisplayApi): JSONObject = JSONObject()
@@ -323,10 +370,23 @@ Common flags: --compact / -q / --quiet.
         .put("height", d.bufferHeight)
         .put("dpi", d.dpi)
         .put("trusted", d.trusted)
+        .put("displayGroupId", d.displayGroupId)
+        .put("displayState", stateName(d.displayState))
+        .put("backgroundSafe", d.displayGroupId > 0 && d.displayState == Display.STATE_ON)
         .put("flags", "0x" + d.flags.toString(16))
         .put("hasFrame", d.hasFrameNow)
         .put("blackFrame", d.isLastFrameBlack())
+        .put("settled", d.settled)
         .put("createdWallMs", d.createdWallMs)
+
+    private fun stateName(state: Int): String = when (state) {
+        Display.STATE_ON -> "ON"
+        Display.STATE_OFF -> "OFF"
+        Display.STATE_DOZE -> "DOZE"
+        Display.STATE_DOZE_SUSPEND -> "DOZE_SUSPEND"
+        Display.STATE_VR -> "VR"
+        else -> "UNKNOWN"
+    }
 
     // ── shot ───────────────────────────────────────────────────────────────
 
@@ -335,6 +395,13 @@ Common flags: --compact / -q / --quiet.
             ?: return errEnvelope("INVALID_ARGS", "usage: $TOOL shot <displayId>", args)
         val d = MinisAgentDisplayManager.get(id)
             ?: return errEnvelope("VD_NOT_FOUND", "no in-process virtual display $id; `create` it first", args)
+
+        // [vd-repair-spec 4d] stable hook before every frame: if the last
+        // launched app escaped to the main screen after its splash, pull it
+        // back BEFORE encoding, so `shot` does not silently capture a dead
+        // or unrelated display. repinIfNeeded refuses to steal a task the
+        // user has visible on the main screen.
+        val pinned = if (d is MinisShellAgentDisplay) MinisShellClient.repinLaunched(id) else null
 
         val png = d.latestFramePng()
             ?: return errEnvelope(
@@ -354,6 +421,11 @@ Common flags: --compact / -q / --quiet.
                     .put("host_path", w.hostPath)
                     .put("sizeBytes", w.sizeBytes)
                     .put("blackFrame", d.isLastFrameBlack())
+                    .put("settled", d.settled)
+                    .put("trusted", d.trusted)
+                    .put("displayGroupId", d.displayGroupId)
+                    .put("displayState", stateName(d.displayState))
+                    .put("pinned", pinned ?: JSONObject.NULL)
                     .put("width", d.width)
                     .put("height", d.height),
                 args,
@@ -448,14 +520,22 @@ Common flags: --compact / -q / --quiet.
 
         // [vd-repair-spec 4b] never force-stop an app the user has on the
         // physical main screen in front of them — moving it would steal their
-        // foreground. Fail-closed: unreadable task state counts as "in use".
-        if (MinisShellClient.visibleOnMainScreen(pkg, uid)) {
-            return LaunchResult.Err(
+        // foreground. A binder that is not up yet is UNKNOWN, not "in use":
+        // the old boolean path returned true before the first bind and made
+        // every launch fail with APP_VISIBLE_ON_MAIN.
+        when (MinisShellClient.mainScreenUse(pkg, uid)) {
+            MinisShellClient.MainScreenUse.IN_USE -> return LaunchResult.Err(
                 "APP_VISIBLE_ON_MAIN",
-                "$pkg is visible on the main screen (user has it in front); not force-stopping " +
+                "$pkg has a VISIBLE task on the main screen (user has it in front); not force-stopping " +
                     "to avoid disturbing the user. Close it on the main screen, or run on a " +
                     "secondary user where it is not in use.",
             )
+            MinisShellClient.MainScreenUse.UNKNOWN -> return LaunchResult.Err(
+                "SHIZUKU_NOT_READY",
+                "cannot read the main-screen task list: ${MinisShellClient.lastError() ?: "Shizuku not READY"}. " +
+                    "`launch` needs the Shizuku shell host for the visibility guard and `am start`.",
+            )
+            MinisShellClient.MainScreenUse.FREE -> Unit
         }
 
         val stop = shizukuRun(listOf("am", "force-stop", "--user", user, pkg))
@@ -492,7 +572,14 @@ Common flags: --compact / -q / --quiet.
             // path (Mika ShellService:776-785) — it also refuses to steal a
             // task that is VISIBLE on the main screen (visibleTaskIdFor
             // guard), so a repin that returns false means "the app won".
-            val pinned = MinisShellClient.repinIfNeeded(id, pkg)
+            // PDD/淘宝 escape AFTER the splash, not necessarily at `am
+            // start` time. Check once immediately, and once after a short
+            // splash window; `run` then does the longer 2.5s recheck.
+            var pinned = MinisShellClient.repinIfNeeded(id, pkg)
+            if (!pinned) {
+                Thread.sleep(1_200L)
+                pinned = MinisShellClient.repinIfNeeded(id, pkg)
+            }
             AppLogger.info(TAG, "launch: $pkg on display $id repin=$pinned")
             LaunchResult.Ok(pkg, r.stdout.trim().take(400), pinned)
         } else LaunchResult.Err("OPERATION_FAILED", "am start failed: ${r.combined.take(500)}")
@@ -579,15 +666,23 @@ Common flags: --compact / -q / --quiet.
         //     path); in-process displays skip this check entirely.
         val shellManaged = d is MinisShellAgentDisplay
         val pinned0 = (launchOutcome as LaunchResult.Ok).pinned
-        if (shellManaged && !pinned0) {
-            Thread.sleep(3_000)
-            val rePinned = MinisShellClient.repinIfNeeded(d.displayId, pkg)
+        if (shellManaged) {
+            // Always recheck, not only when the immediate repin failed:
+            // PDD is pinned at launch and escapes right after its splash.
+            // Two chances (2.5s + 1.5s) match the field-observed window.
+            Thread.sleep(2_500L)
+            var rePinned = MinisShellClient.repinIfNeeded(d.displayId, pkg)
+            if (!rePinned) {
+                Thread.sleep(1_500L)
+                rePinned = MinisShellClient.repinIfNeeded(d.displayId, pkg)
+            }
             if (!rePinned) {
                 MinisAgentDisplayManager.release(d.displayId)
                 return errEnvelope(
                     "APP_ESCAPED",
-                    "$pkg is not on display ${d.displayId} after launch + repin; the app likely " +
-                        "detects non-default displays and resists the virtual screen " +
+                    "$pkg is not on display ${d.displayId} after launch + repin" +
+                        (if (pinned0) "" else " (it never pinned)") +
+                        "; the app likely detects non-default displays and resists the virtual screen " +
                         "(display released). Fall back to main-screen a11y or tell the user.", args)
             }
         }
@@ -596,6 +691,11 @@ Common flags: --compact / -q / --quiet.
         // 3. wait for the first real frame: skip null and black, keep
         //    waiting otherwise.
         var waited = waitForFirstFrame(d, waitMs)
+        // A non-black frame can still be a half-initialised splash (the
+        // field-reported Chrome half-black/half-white). Give it up to 2s to
+        // become two-consecutive-similar-frames; on timeout the PNG is still
+        // returned with settled=false instead of blocking the agent.
+        if (waited.framed && !d.settled) waitForSettled(d, 2_000L)
         // [vd-repair-spec 4d + cascade] when the wait times out the display
         // is either stalled on a splash (PDD/淘宝 卡死型) or the app escaped
         // and the screen is black (逃逸型, repinIfNeeded already said so in
@@ -617,8 +717,11 @@ Common flags: --compact / -q / --quiet.
                 if (shortFrameWait(d, 5_000L)) nudgeUsed = "keyevent-back"
             }
             if (nudgeUsed.isEmpty()) {
-                // Guard: don't force-stop an app the user has visible on the main screen
-                if (!MinisShellClient.visibleOnMainScreen(pkg, user.toInt())) {
+                // Guard: don't force-stop an app the user has visible on the main screen.
+                // UNKNOWN (binder down) also skips the restart — `am` would fail anyway.
+                if (MinisShellClient.mainScreenUse(pkg, user.toInt()) ==
+                    MinisShellClient.MainScreenUse.FREE
+                ) {
                     shizukuRun(listOf("am", "force-stop", "--user", user, pkg))
                     shizukuRun(listOf("am", "start", "--user", user, "--display", d.displayId.toString(), "-n", component))
                     MinisShellClient.repinIfNeeded(d.displayId, pkg)
@@ -635,6 +738,7 @@ Common flags: --compact / -q / --quiet.
                         "(agent: report honestly, or operate it on the main screen instead)")
             }
         }
+        if (waited.framed && !d.settled) waitForSettled(d, 2_000L)
         val framed = waited.framed
         val waitedMs = SystemClock.elapsedRealtime() - t0
         // In-process displays are not in the shell host's `displays` map,
@@ -659,6 +763,12 @@ Common flags: --compact / -q / --quiet.
             .put("framed", framed)
             .put("framedReason", waited.reason)
             .put("waitedMs", waitedMs)
+            .put("settled", d.settled)
+            .put("blackFrame", d.isLastFrameBlack())
+            .put("trusted", d.trusted)
+            .put("displayGroupId", d.displayGroupId)
+            .put("displayState", stateName(d.displayState))
+            .put("backgroundSafe", d.displayGroupId > 0 && d.displayState == Display.STATE_ON)
             // [vd-repair-spec 4d] `pinned` = the FINAL repin state (one more
             // repinIfNeeded as the authoritative answer: does the task sit
             // on the display now); `taskId` = the task `am display
@@ -706,6 +816,21 @@ Common flags: --compact / -q / --quiet.
             Thread.sleep(250L)
         }
         return d.frames.value != null && d.isLastFrameBlack() != true
+    }
+
+    /**
+     * Block until two consecutive frames are similar ([AgentDisplayApi.settled])
+     * or [ms] elapses. A splash→content transition clears `settled`; a static
+     * splash never does, so this is a preference with a hard timeout, not a
+     * gate that can hang the agent.
+     */
+    private fun waitForSettled(d: AgentDisplayApi, ms: Long): Boolean {
+        val deadline = SystemClock.elapsedRealtime() + ms
+        while (SystemClock.elapsedRealtime() < deadline) {
+            if (d.settled) return true
+            Thread.sleep(100L)
+        }
+        return d.settled
     }
 
     /**
@@ -825,6 +950,9 @@ Common flags: --compact / -q / --quiet.
             ?: return errEnvelope("VD_NOT_FOUND",
                 "no active virtual display $id; `create` it first " +
                     "(the shell host can only type on a display it owns)", args)
+        // Same stable hook as `tap`: typing into a task that escaped to the
+        // main screen would type into the user's real window.
+        if (MinisShellClient.launchedApp(id) != null) MinisShellClient.repinLaunched(id)
         val ok = MinisShellClient.injectText(id, text)
         if (!ok) {
             // Injection failed on the host (Shizuku down, binder null, …):
@@ -874,6 +1002,19 @@ Common flags: --compact / -q / --quiet.
         val type = args.get("type") ?: "node"
         if (type != "node" && type != "image") {
             return errEnvelope("INVALID_ARGS", "--type must be node or image (got '$type')", args)
+        }
+        val launchedUser = MinisShellClient.launchedUser(id)
+        if (launchedUser > 0) {
+            // The user-0 a11y service cannot read another user's windows on
+            // most ROMs; returning an empty match list would look like "the
+            // screen is blank". Name the boundary instead.
+            return errEnvelope(
+                "A11Y_CROSS_USER_BLIND",
+                "display $id was launched as user $launchedUser; the Minis a11y service runs in user 0 " +
+                    "and normally cannot read another user's window tree. Use `$TOOL shot $id` + visual " +
+                    "coordinates (or `tap $id x y`) instead of node search.",
+                args,
+            )
         }
         val svc = MinisAccessibilityService.getInstance()
             ?: return errEnvelope(
@@ -983,6 +1124,65 @@ Common flags: --compact / -q / --quiet.
             .put("clickY", rect.centerY())
     }
 
+    // ── selfcheck: the on-device truth table ──────────────────────────────
+
+    /**
+     * `selfcheck <displayId>` — the fastest honest answer to "is the
+     * virtual screen actually usable?". It separates the three failures
+     * that look identical in a screenshot: the display is not private
+     * (group 0), it is asleep (state OFF), or the app spilled/never
+     * produced a frame. `trusted=false` and `a11yVisible=false` are
+     * warnings, not hard failures: a group-owning untrusted display can
+     * still render in the background, and a11y can be restricted while
+     * screenshots work.
+     */
+    private fun selfcheck(args: OffloadArgs): NativeOffloadResult {
+        val id = args.positional.getOrNull(0)?.toIntOrNull()
+            ?: return errEnvelope("INVALID_ARGS", "usage: $TOOL selfcheck <displayId>", args)
+        val d = MinisAgentDisplayManager.get(id)
+            ?: return errEnvelope("VD_NOT_FOUND", "no managed virtual display $id; `list` shows the active ones", args)
+
+        val pkg = MinisShellClient.launchedApp(id)
+        val pinned: Boolean? = if (d is MinisShellAgentDisplay && pkg != null) {
+            MinisShellClient.repinIfNeeded(id, pkg)
+        } else null
+        val black = d.isLastFrameBlack()
+        val a11yVisible = runCatching {
+            MinisAccessibilityService.getInstance()?.visibleDisplayIds()?.contains(id) ?: false
+        }.getOrDefault(false)
+
+        val issues = JSONArray()
+        if (VdFlags.supportsOwnDisplayGroup(android.os.Build.VERSION.SDK_INT) &&
+            d.displayGroupId <= 0
+        ) {
+            issues.put("DISPLAY_GROUP_UNSHARED")
+        }
+        if (d.displayState != Display.STATE_ON) issues.put("DISPLAY_ASLEEP")
+        if (!d.hasFrameNow) issues.put("NO_FRAME")
+        if (black == true) issues.put("BLACK_FRAME")
+        if (pinned == false) issues.put("APP_SPILLED")
+
+        return okEnvelope(
+            JSONObject()
+                .put("displayId", id)
+                .put("exists", true)
+                .put("trusted", d.trusted)
+                .put("displayGroupId", d.displayGroupId)
+                .put("displayState", stateName(d.displayState))
+                .put("backgroundSafe", d.displayGroupId > 0 && d.displayState == Display.STATE_ON)
+                .put("focusIsolated", d.trusted && (d.flags and VdFlags.FLAG_OWN_FOCUS) != 0)
+                .put("hasFrame", d.hasFrameNow)
+                .put("blackFrame", black)
+                .put("settled", d.settled)
+                .put("launchedApp", pkg ?: JSONObject.NULL)
+                .put("pinned", pinned ?: JSONObject.NULL)
+                .put("a11yVisible", a11yVisible)
+                .put("issues", issues)
+                .put("pass", issues.length() == 0),
+            args,
+        )
+    }
+
     // ── envelope helpers (same shape as the sibling handlers) ─────────────
 
     private fun okEnvelope(payload: Any, args: OffloadArgs): NativeOffloadResult {
@@ -994,5 +1194,30 @@ Common flags: --compact / -q / --quiet.
         val body = JSONObject().put("ok", false)
             .put("error", JSONObject().put("code", code).put("message", message)).toString()
         return NativeOffloadResult(1, OffloadOutput.formatBody(body, args) + "\n")
+    }
+}
+
+/**
+ * Leak-guard policy, separated from the Android calls so it is testable.
+ *
+ * The old rule treated `lastFrameAt() == null` as idle immediately. A
+ * display created seconds ago (especially a long-running one whose app is
+ * still starting) has no frame yet, so a concurrent `create` would release
+ * it. A 60s creation grace makes "no frames yet" meaningfully different
+ * from "used to produce frames, now dead".
+ */
+internal object VdIdlePolicy {
+    const val CREATED_GRACE_MS = 60_000L
+
+    fun isIdle(
+        createdWallMs: Long,
+        lastFrameNanos: Long?,
+        nowWallMs: Long,
+        nowRealtimeNanos: Long,
+        limitMs: Long,
+    ): Boolean {
+        val age = nowWallMs - createdWallMs
+        if (lastFrameNanos == null) return age > CREATED_GRACE_MS
+        return nowRealtimeNanos - lastFrameNanos > limitMs * 1_000_000L
     }
 }
