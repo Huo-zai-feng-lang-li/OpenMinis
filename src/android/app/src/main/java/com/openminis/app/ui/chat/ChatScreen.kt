@@ -989,6 +989,11 @@ fun ChatScreen(
     // [T-android-media-gallery] In-app album grid (MediaStore) replacing the
     // system photo picker as the default "Choose Photos & Videos" route.
     var showMediaGallery by remember { mutableStateOf(false) }
+    // [T-2.00-attach-inline-composer] The attach sheet's send button must reach
+    // `performSendOrEnqueue`, which is declared further down this composable.
+    // A remembered plain holder carries it across that gap without a snapshot
+    // write during composition (which a `mutableStateOf` assignment would be).
+    val sheetSend = remember { SendRelay() }
     var showChatMenu by remember { mutableStateOf(false) }
     // [T-speed-tier] The "Speed ›" submenu, opened from the chat menu.
     var showSpeedMenu by remember { mutableStateOf(false) }
@@ -1280,6 +1285,22 @@ fun ChatScreen(
                     context,
                     "ChatScreen",
                 )
+            },
+            // [T-2.00-attach-inline-composer] The panel draws its own copy of
+            // the composer and binds it to this same state: a caption typed in
+            // the panel is typed into the real input, and a chip removed there
+            // is removed from the real message — same ViewModel, no shadow copy.
+            attachments = attachments,
+            inputText = inputText,
+            onInputChange = { viewModel.setInputText(it) },
+            onRemoveAttachment = { viewModel.removeAttachment(it.id) },
+            onSend = {
+                // The canonical send path (slash commands, queueing while
+                // streaming, scroll re-pin) is a local value declared further
+                // down, so it arrives through a holder; a tap happens long
+                // after that assignment.
+                showMediaGallery = false
+                sheetSend.invoke(viewModel.inputText.value)
             },
         )
     }
@@ -1994,6 +2015,10 @@ fun ChatScreen(
     val performSendOrEnqueue: (String) -> Unit = { rawText ->
         performSendOrEnqueueNow(rawText)
     }
+    // [T-2.00-attach-inline-composer] Hand the canonical send path to the attach
+    // sheet's composer. Re-assigned on every composition, so the sheet always
+    // calls the handler bound to the current frame's state.
+    sheetSend.invoke = performSendOrEnqueue
     // T196: timestamp of the last drag-stop. The streaming auto-follow LE
     // below has three stages (initial scroll → re-pin after frame → settle
     // after 220 ms) any of which can fire on the *next* token after a drag
@@ -8298,3 +8323,15 @@ private fun SpeedTierNavBadge(tier: com.openminis.app.data.SpeedTier, textSize: 
  */
 internal fun hasMovableShareContent(inputText: String, attachmentCount: Int): Boolean =
     inputText.isNotBlank() || attachmentCount > 0
+
+/**
+ * [T-2.00-attach-inline-composer] One-slot relay for a local lambda.
+ *
+ * The attach sheet is composed before `performSendOrEnqueue` exists in
+ * ChatScreen's body, and a Kotlin local cannot be referenced above its
+ * declaration. A remembered instance of this class carries the handler down to
+ * the sheet without writing snapshot state during composition.
+ */
+private class SendRelay {
+    var invoke: (String) -> Unit = {}
+}

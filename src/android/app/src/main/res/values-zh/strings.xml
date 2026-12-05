@@ -2609,6 +2609,7 @@
     <string name="media_gallery_grant">允许访问</string>
     <string name="media_gallery_empty">这里还没有照片</string>
     <string name="media_gallery_counter">已选 %1$d / %2$d</string>
+    <string name="attach_sheet_input_hint">输入问题或直接发送图片</string>
     <string name="media_gallery_cancel">取消</string>
     <string name="media_block_camera">相机</string>
     <string name="media_block_album">相册</string>

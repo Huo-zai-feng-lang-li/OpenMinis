@@ -2812,6 +2812,7 @@
     <string name="media_gallery_grant">Allow access</string>
     <string name="media_gallery_empty">No photos here yet</string>
     <string name="media_gallery_counter">Selected %1$d / %2$d</string>
+    <string name="attach_sheet_input_hint">Type a message, or just send the photos</string>
     <string name="media_gallery_cancel">Cancel</string>
     <string name="media_block_camera">Camera</string>
     <string name="media_block_album">Album</string>

@@ -45,11 +45,14 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
@@ -69,6 +72,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.SheetValue
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -88,7 +92,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.draw.clip
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
@@ -419,6 +425,20 @@ fun AttachSheet(
     onTakePhoto: () -> Unit,
     onAddFile: () -> Unit,
     onUseSystemPicker: (() -> Unit)? = null,
+    /**
+     * [T-2.00-attach-inline-composer] Doubao keeps the message box above the
+     * attachment panel: picking a photo leaves the chip row and the caret
+     * visible, so you can add a caption and send without closing the sheet and
+     * reopening the keyboard. The sheet therefore hosts a compact copy of the
+     * composer that is bound to the SAME state as the real one — [inputText]
+     * plus the composer's attachment list — so nothing is duplicated or lost
+     * when the sheet closes.
+     */
+    attachments: List<InputAttachment> = emptyList(),
+    inputText: String = "",
+    onInputChange: (String) -> Unit = {},
+    onRemoveAttachment: (InputAttachment) -> Unit = {},
+    onSend: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -498,6 +518,21 @@ fun AttachSheet(
         scope.launch { sheetState.expand() }
     }
 
+    // [T-2.00-attach-inline-composer] One compact composer, shared by both
+    // panes and bound to the real composer's state. MainActivity runs
+    // adjustResize, so when the caret is focused the window shrinks and this
+    // row rides up above the keyboard on its own — no imePadding needed (adding
+    // it here would double-count the inset).
+    val inlineComposer: @Composable () -> Unit = {
+        SheetComposer(
+            attachments = attachments,
+            text = inputText,
+            onTextChange = onInputChange,
+            onRemove = onRemoveAttachment,
+            onSend = onSend,
+        )
+    }
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
@@ -508,6 +543,7 @@ fun AttachSheet(
                 modifier = Modifier
                     .fillMaxWidth()
                     .fillMaxHeight(0.52f),
+                composer = inlineComposer,
                 items = items,
                 hasAccess = hasAccess,
                 loading = loading,
@@ -554,6 +590,7 @@ fun AttachSheet(
                 modifier = Modifier
                     .fillMaxWidth()
                     .fillMaxHeight(1f),
+                composer = inlineComposer,
                 items = items,
                 loading = loading,
                 loadingMore = loadingMore,
@@ -594,9 +631,108 @@ fun AttachSheet(
     }
 }
 
+/**
+ * [T-2.00-attach-inline-composer] The message box that lives INSIDE the attach
+ * sheet, matching Doubao: chips on top, a capsule input under them, send on the
+ * right. It is a copy of the composer's *look*, never of its state — the text
+ * and the attachment list are the ones the ViewModel already owns, so typing
+ * here types into the real input and removing a chip here removes it from the
+ * real message. That is what lets the sheet stay open while you caption a photo
+ * and send in one motion.
+ *
+ * Deliberately not reusing the ChatScreen composer: that one is ~800 lines of
+ * voice, model picker, thinking toggle and queue, and it sits behind
+ * `ModalBottomSheet`, so it would be covered by the sheet anyway.
+ */
+@Composable
+private fun SheetComposer(
+    attachments: List<InputAttachment>,
+    text: String,
+    onTextChange: (String) -> Unit,
+    onRemove: (InputAttachment) -> Unit,
+    onSend: () -> Unit,
+) {
+    val canSend = text.isNotBlank() || attachments.isNotEmpty()
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+    ) {
+        if (attachments.isNotEmpty()) {
+            LazyRow(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                items(attachments, key = { it.id }) { attachment ->
+                    AttachmentChip(
+                        attachment = attachment,
+                        onRemove = { onRemove(attachment) },
+                    )
+                }
+            }
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Surface(
+                shape = RoundedCornerShape(50),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                modifier = Modifier.weight(1f),
+            ) {
+                Box(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 11.dp),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    if (text.isEmpty()) {
+                        Text(
+                            text = stringResource(R.string.attach_sheet_input_hint),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    BasicTextField(
+                        value = text,
+                        onValueChange = onTextChange,
+                        textStyle = MaterialTheme.typography.bodyMedium.copy(
+                            color = MaterialTheme.colorScheme.onSurface,
+                        ),
+                        cursorBrush = SolidColor(SelectAccent),
+                        maxLines = 4,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+            Spacer(Modifier.width(8.dp))
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .background(
+                        if (canSend) SelectAccent
+                        else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                IconButton(onClick = onSend, enabled = canSend) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.Send,
+                        contentDescription = stringResource(R.string.send),
+                        tint = if (canSend) Color.White
+                        else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun CollapsedPane(
     modifier: Modifier,
+    composer: @Composable () -> Unit,
     items: List<MediaEntry>,
     hasAccess: Boolean,
     loading: Boolean,
@@ -656,6 +792,14 @@ private fun CollapsedPane(
     }
 
     Column(modifier.then(swipeModifier)) {
+        // [T-2.00-attach-inline-composer] Doubao's order: the message box sits
+        // ABOVE the entry blocks, so the chips you just picked stay visible
+        // while you add a caption, and the keyboard never covers them.
+        composer()
+        HorizontalDivider(
+            modifier = Modifier.padding(top = 2.dp),
+            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),
+        )
         Spacer(Modifier.height(4.dp))
         Row(
             modifier = Modifier
@@ -833,6 +977,7 @@ private fun PermissionRow(onRequestAccess: () -> Unit) {
 @Composable
 private fun GalleryPane(
     modifier: Modifier,
+    composer: @Composable () -> Unit,
     items: List<MediaEntry>,
     loading: Boolean,
     loadingMore: Boolean,
@@ -1191,6 +1336,10 @@ private fun GalleryPane(
                 }
             }
         }
+        // [T-2.00-attach-inline-composer] Full screen: Doubao floats the message
+        // box at the very bottom, under the N/limit counter, so the grid keeps
+        // the whole screen and the composer is still one tap away.
+        composer()
     }
 }
 
