@@ -4,6 +4,15 @@ on:
   workflow_dispatch:
   push:
     branches: [ feature/doubao-asr ]
+    # 文档、计划、脚本类提交不需要出包：一次构建 7–8 分钟，还会用同一
+    # versionName 把已发布的 APK 覆盖一遍。代码或构建配置变了才跑。
+    paths-ignore:
+      - '**.md'
+      - '.agents/**'
+      - 'docs/**'
+      - 'scripts/**'
+      - 'LICENSE'
+      - '.gitignore'
 
 permissions:
   contents: write
