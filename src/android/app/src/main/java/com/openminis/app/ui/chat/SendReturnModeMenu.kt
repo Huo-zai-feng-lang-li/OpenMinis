@@ -204,12 +204,6 @@ fun ComposerSendButton(
     canActivate: Boolean,
     onSend: () -> Unit,
     modifier: Modifier = Modifier,
-    /**
-     * [T-voice-send-busy] A voice send is waiting for recognition: a greyed
-     * circle with a spinner that takes no taps, until the message has gone
-     * out or the wait was abandoned (iOS b48cfdbfe).
-     */
-    busy: Boolean = false,
 ) {
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
@@ -227,13 +221,12 @@ fun ComposerSendButton(
         modifier = modifier
             .size(38.dp)
             .background(
-                if (canActivate && !busy) ChatColors.sendButton else ChatColors.sendButtonDisabled,
+                if (canActivate) ChatColors.sendButton else ChatColors.sendButtonDisabled,
                 CircleShape,
             )
             .clip(CircleShape)
             .combinedClickable(
                 onClick = {
-                    if (busy) return@combinedClickable
                     val since = if (lastDismissAt < 0) -1L else SystemClock.uptimeMillis() - lastDismissAt
                     if (SendReturnMode.tapShouldSend(canActivate, menuVisible, since)) onSend()
                 },
@@ -252,21 +245,13 @@ fun ComposerSendButton(
             },
         contentAlignment = Alignment.Center,
     ) {
-        if (busy) {
-            DecorativeSpinner(
-                color = ChatColors.primaryText.copy(alpha = 0.6f),
-                modifier = Modifier.size(16.dp),
-                strokeWidth = 1.5.dp,
-            )
-        } else {
-            Icon(
-                Icons.Default.ArrowUpward,
-                contentDescription = "Send",
-                tint = if (canActivate) ChatColors.background
-                else ChatColors.primaryText.copy(alpha = 0.5f),
-                modifier = Modifier.size(20.dp),
-            )
-        }
+        Icon(
+            Icons.Default.ArrowUpward,
+            contentDescription = "Send",
+            tint = if (canActivate) ChatColors.background
+            else ChatColors.primaryText.copy(alpha = 0.5f),
+            modifier = Modifier.size(20.dp),
+        )
         SendReturnModeMenu(
             expanded = menuVisible,
             sendsOnReturn = sendsOnReturn,

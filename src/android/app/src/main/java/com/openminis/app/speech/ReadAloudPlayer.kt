@@ -281,15 +281,6 @@ class ReadAloudPlayer(context: Context) {
         if (!VoiceOutputState.canPlay) return
         // [T-android-tts-scope-align] Mic-capture suppression, from iOS
         // canSpeakNow (feedDynamicTTS logs "DROP — read-replies off
-        // (capturing)"): while the VAD/recognizer is actively capturing,
-        // reply TTS must not play — the speaker feeds straight back into the
-        // dictation mic (echo), and capture/playback also fight over the
-        // audio route. iOS drops the text outright; mirrored here.
-        val recState = SpeechRecognitionManager.state.value
-        if (recState == RecognitionState.RECORDING || recState == RecognitionState.STARTING) {
-            AppLogger.info(TAG, "enqueue dropped — mic capturing (state=$recState)")
-            return
-        }
         // Sanitize here, not at playback: a chunk that is pure Markdown (e.g. a
         // fenced code block) sanitizes to empty and must not occupy the queue.
         val clean = VoiceTextSanitizer.sanitize(raw, linkPhrases)

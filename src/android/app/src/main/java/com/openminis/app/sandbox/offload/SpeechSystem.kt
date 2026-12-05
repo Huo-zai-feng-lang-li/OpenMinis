@@ -46,7 +46,13 @@ internal interface SpeechSystem {
     /** Open and cancel one session, to see whether Android connects at all. */
     fun probe(timeoutMs: Long): JSONObject
     fun resolveSourcePath(source: String): File?
-    /** Non-null while the chat voice input is capturing (it owns the microphone). */
+    /**
+     * Non-null while something else in the app owns the microphone.
+     *
+     * Chat voice input is gone (1.95), so this is always null now; kept so the
+     * speech tool's "mic busy" story stays a single seam if a future capture
+     * path returns.
+     */
     fun micBusyReason(): String?
 
     /**
@@ -335,15 +341,7 @@ internal class AndroidSpeechSystem(private val context: Context) : SpeechSystem 
     override fun recognize(request: RecognizeRequest): RecognizeOutcome =
         session(request, request.onDevice && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
 
-    override fun micBusyReason(): String? {
-        val state = com.openminis.app.speech.SpeechRecognitionManager.state.value
-        return when (state) {
-            com.openminis.app.speech.RecognitionState.STARTING,
-            com.openminis.app.speech.RecognitionState.RECORDING,
-            -> "The chat voice input is using the microphone (state: $state)."
-            else -> null
-        }
-    }
+    override fun micBusyReason(): String? = null
 
     /**
      * [T-android-speech-error10] Every exit path destroys the recognizer

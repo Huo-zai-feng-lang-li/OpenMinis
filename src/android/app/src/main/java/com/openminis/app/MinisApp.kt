@@ -1046,9 +1046,6 @@ class MinisApp : Application(), ImageLoaderFactory {
         // Initialize offload permission manager
         OffloadPermissionManager.init(this)
 
-        // Initialize speech-recognition adapter layer (system + provider engines).
-        com.openminis.app.speech.SpeechRecognitionManager.init(this)
-
         // Refresh model lists once per calendar day (mirrors iOS MinisApp.swift).
         // Runs per-instance in parallel; `autoRefreshModels` skips instances with custom models.
         providerRepository.refreshAllModelsIfNeeded(
