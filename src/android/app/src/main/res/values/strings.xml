@@ -2800,7 +2800,7 @@
     <string name="media_mode_scroll">Scroll</string>
     <string name="media_mode_select">Select</string>
     <string name="media_multi_done">Done</string>
-    <string name="media_multi_hint">Tap Select (or one photo), then drag to pick more</string>
+    <string name="media_multi_hint">Tap Select (or one photo), then drag · drag back over picked to undo</string>
     <string name="media_select_mode">Select</string>
     <string name="media_select_done">Done</string>
     <string name="media_gallery_system_picker">Use system picker</string>

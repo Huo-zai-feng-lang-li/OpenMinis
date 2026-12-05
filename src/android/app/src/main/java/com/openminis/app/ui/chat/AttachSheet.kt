@@ -1117,6 +1117,10 @@ private fun GalleryPane(
                             // selection the user made; before that the drag
                             // belongs to the grid's scroll.
                             marqueeEnabled = { marqueeArmed },
+                            // [T-1.99-attach-drag-toggle] In the full album a
+                            // drag flips what it crosses, so sliding back over
+                            // the picked cells cancels them.
+                            dragToggles = true,
                             onTap = { entry ->
                                 marqueeArmed = true
                                 toggleState.value(entry)
@@ -1319,6 +1323,14 @@ private fun Modifier.marqueeGridSelection(
      * scroll and answers true.
      */
     marqueeEnabled: () -> Boolean = { true },
+    /**
+     * [T-1.99-attach-drag-toggle] True where the surface has an explicit select
+     * mode (the full album): a drag then flips every cell it crosses — picked
+     * photos get un-picked, so "swipe back to cancel" works without a second
+     * gesture. False on the compact strip, where a drag has to stay additive or
+     * the tap that seeded it would be erased by the very next swipe.
+     */
+    dragToggles: Boolean = false,
     onTap: (MediaEntry) -> Unit,
     onCommit: (added: List<MediaEntry>, removed: List<Uri>) -> Unit,
 ): Modifier = this.pointerInput(Unit) {
@@ -1327,7 +1339,14 @@ private fun Modifier.marqueeGridSelection(
     fun atIndex(position: Offset): Int =
         gridIndexAt(gridState, position).takeIf { it in itemsOf().indices } ?: -1
 
-    fun paint(anchor: Int, focus: Int, to: Boolean) {
+    /**
+     * [T-1.99-attach-drag-toggle] Every cell the rectangle touches flips once:
+     * an already-picked photo gets un-picked, an un-picked one gets picked. The
+     * flip is latched per cell in [decisions] the first time it is touched, so
+     * sweeping back and forth over the same row does not flicker, and shrinking
+     * the rectangle restores the cells it leaves behind.
+     */
+    fun paint(anchor: Int, focus: Int, decisions: MutableMap<Long, Boolean>) {
         if (anchor < 0 || focus < 0) return
         val list = itemsOf()
         val picked = pickedOf()
@@ -1341,7 +1360,12 @@ private fun Modifier.marqueeGridSelection(
             for (c in minOf(aCol, fCol)..maxOf(aCol, fCol)) {
                 val entry = list.getOrNull(r * GRID_COLUMNS + c) ?: continue
                 val committed = picked.containsKey(entry.uri.toString())
-                if (to) {
+                val want = if (dragToggles) {
+                    decisions.getOrPut(entry.id) { !committed }
+                } else {
+                    true
+                }
+                if (want) {
                     if (committed) continue
                     if (badge >= maxSelection) continue
                     badge++
@@ -1389,13 +1413,10 @@ private fun Modifier.marqueeGridSelection(
         down.consume()
         onDragState(true)
         val entry = itemsOf()[anchor]
-        // [T-1.98-attach-drag-adds] A drag only ever ADDS. 1.97 derived the
-        // direction from the anchor cell ("started on a picked cell ⇒ you mean
-        // to un-pick"), which made the most natural gesture — tap one photo,
-        // then drag from that same photo — erase it instead of extending the
-        // range, and that read as "multi-select is broken". Un-picking is a tap
-        // on the cell; a drag never removes.
-        val to = true
+        // [T-1.99-attach-drag-toggle] The latch for this gesture: cell → "should
+        // end up picked". Filled on first touch, never rewritten, so a photo the
+        // finger merely passes over twice keeps the state it got the first time.
+        val decisions = HashMap<Long, Boolean>()
         var focus = anchor
         var travelled = 0f
         // [T-1.78-attach-strip-flick] Nothing is painted until the finger has
@@ -1442,7 +1463,7 @@ private fun Modifier.marqueeGridSelection(
                 if (!painting && travelled >= viewConfiguration.touchSlop) painting = true
                 if (!painting) continue
                 onEdgeSpeed(edgeSpeed(change.position))
-                paint(anchor, focus, to)
+                paint(anchor, focus, decisions)
             }
         } finally {
             onEdgeSpeed(0f)

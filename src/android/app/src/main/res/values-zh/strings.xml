@@ -2597,7 +2597,7 @@
     <string name="media_mode_scroll">滚动</string>
     <string name="media_mode_select">选择</string>
     <string name="media_multi_done">完成</string>
-    <string name="media_multi_hint">点「多选」或点一张照片，然后拖动连选</string>
+    <string name="media_multi_hint">点「多选」或点一张照片，然后拖动连选 · 划过已选可取消</string>
     <string name="media_select_mode">多选</string>
     <string name="media_select_done">完成</string>
     <string name="media_gallery_system_picker">使用系统选择器</string>
