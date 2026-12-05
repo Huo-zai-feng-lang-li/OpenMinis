@@ -540,9 +540,11 @@ fun AttachSheet(
     ) {
         when (pane) {
             AttachPane.Blocks -> CollapsedPane(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .fillMaxHeight(0.52f),
+                // [T-2.03-attach-strip-height] Wrap the content instead of
+                // pinning the pane to 52% of the screen: a fixed pane taller
+                // than its content is exactly the black band the user saw under
+                // the photo strip.
+                modifier = Modifier.fillMaxWidth(),
                 composer = inlineComposer,
                 items = items,
                 hasAccess = hasAccess,
@@ -844,6 +846,15 @@ private fun CollapsedPane(
                 // range without going full screen first.
                 val stripState = rememberLazyGridState()
                 val strip = remember(items) { items.take(RECENT_ROWS * GRID_COLUMNS) }
+                // [T-2.03-attach-strip-height] The strip must be exactly as tall
+                // as the rows it actually has. A fixed 3-row box painted a photo
+                // wall with dead space under it once the composer moved in, and a
+                // `weight` on the grid fought the footer's own weight for the same
+                // leftover pixels (the two split it 50/50, which is why the panel
+                // showed one lonely row and a black hole). Rows derived from the
+                // data, height derived from the rows: no dead space either way.
+                val stripRows = ((strip.size + GRID_COLUMNS - 1) / GRID_COLUMNS)
+                    .coerceAtLeast(1)
                 val optimistic = remember { mutableStateMapOf<Long, Int>() }
                 val stripHolder = androidx.compose.runtime.rememberUpdatedState(strip)
                 val pickedHolder = androidx.compose.runtime.rememberUpdatedState(preselected)
@@ -859,13 +870,11 @@ private fun CollapsedPane(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 12.dp)
-                        // [T-2.00-attach-inline-composer] The strip used to be pinned to exactly
-                        // RECENT_ROWS rows via aspectRatio. The sheet now also hosts a
-                        // composer (and its chip row), so a fixed strip overflowed the
-                        // panel and clipped the "show all" hint. `weight` hands it
-                        // whatever height is left: three rows on a tall phone, fewer on
-                        // a short one, never past the edge.
-                        .weight(1f)
+                        // [T-2.03-attach-strip-height] Square cells plus a ratio
+                        // of "columns / actual rows" keeps the strip at exactly
+                        // the height its photos need — no measuring infinity, no
+                        // dead space when there are fewer than 12 shots.
+                        .aspectRatio(GRID_COLUMNS.toFloat() / stripRows)
                         .marqueeGridSelection(
                             gridState = stripState,
                             itemsOf = { stripHolder.value },
@@ -897,7 +906,10 @@ private fun CollapsedPane(
             }
         }
 
-        Spacer(Modifier.weight(1f))
+        // [T-2.03-attach-strip-height] No `Spacer(weight(1f))` here any more: it
+        // used to push the footer to the bottom, but with the pane now wrapping
+        // its content the footer simply follows the strip, and the weight would
+        // steal the height the strip needs.
         Row(
             modifier = Modifier
                 .fillMaxWidth()
