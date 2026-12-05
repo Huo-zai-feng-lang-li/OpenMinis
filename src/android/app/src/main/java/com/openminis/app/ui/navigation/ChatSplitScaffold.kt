@@ -997,6 +997,9 @@ fun ChatSplitScaffoldRoute(
                 // from the Move-to sheet's New Chat row, which works here for
                 // the same reason onNewChat does.
                 onMoveToSession = { targetId -> onMoveToInPane(targetId) },
+                // [T-android-session-branch] A fork is a brand-new session id:
+                // swap the detail pane to it exactly like a Move-to target.
+                onForkCreated = { newId -> onMoveToInPane(newId) },
                 onBrowseChatFiles = { navController.safeNavigate(Routes.chatFiles(sessionId)) },
                 onBrowseChatFolder = { path -> navController.safeNavigate(Routes.chatFiles(sessionId, path)) },
                 onPreviewAttachment = { item ->

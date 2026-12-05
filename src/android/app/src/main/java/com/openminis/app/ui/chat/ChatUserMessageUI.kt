@@ -232,6 +232,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.filled.Cancel
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.CallSplit
 import androidx.compose.material.icons.outlined.Public
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
@@ -291,6 +292,10 @@ internal fun UserMessageBubble(
     onCopy: () -> Unit = {},
     onRetry: (() -> Unit)? = {},
     onEdit: (() -> Unit)? = null,
+    // [T-android-session-branch] Copy this turn (and everything before it) into
+    // a new session, leaving this one intact. Null hides the action — same
+    // streaming/queued gate as Retry and Edit.
+    onFork: (() -> Unit)? = null,
     // [T-android-delete-from-here] Delete this message and everything after
     // it. Null hides the action (streaming, or a host with no truncation
     // capability).
@@ -519,6 +524,18 @@ internal fun UserMessageBubble(
                         text = { Text(stringResource(R.string.chat_longpress_edit)) },
                         onClick = { showMenu = false; onEdit() },
                         leadingIcon = { Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                    )
+                }
+                // [T-android-session-branch] Fork copies this turn and everything
+                // before it into a NEW session; the conversation you are looking
+                // at keeps its original answer. Retry/Edit rewrite the branch,
+                // Fork is the only action here that preserves it, so it sits
+                // directly under Edit.
+                if (onFork != null) {
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.chat_longpress_fork)) },
+                        onClick = { showMenu = false; onFork() },
+                        leadingIcon = { Icon(Icons.Default.CallSplit, contentDescription = null, modifier = Modifier.size(18.dp)) },
                     )
                 }
                 // [T-in-chat-search] Beside the reading actions (iOS user menu).

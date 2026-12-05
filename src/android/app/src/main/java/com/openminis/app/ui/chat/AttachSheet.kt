@@ -26,7 +26,6 @@ import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.awaitLongPressOrCancellation
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -98,8 +97,6 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -866,10 +863,16 @@ private fun GalleryPane(
 ) {
     val context = LocalContext.current
     val gridState = rememberLazyGridState()
-    // [T-1.96-attach-scroll-vs-select] Long press is what separates "paint a
-    // range" from "scroll the album"; the buzz is the only confirmation the
-    // user gets that the mode changed under their finger.
-    val haptic = LocalHapticFeedback.current
+    // [T-1.97-attach-select-after-tap] True once the user has tapped a photo in
+    // this sheet. It is the whole "multi-select mode": while false the grid
+    // scrolls, while true drags paint. Derived from the tap, not a timer, so it
+    // cannot fail to arm the way a long-press window can.
+    var marqueeArmed by remember { mutableStateOf(false) }
+    // Empty selection = nothing to extend: give scrolling back. This also
+    // covers the sheet being reopened with no attachments.
+    LaunchedEffect(preselected.isEmpty()) {
+        if (preselected.isEmpty()) marqueeArmed = false
+    }
     var showOverflow by remember { mutableStateOf(false) }
     // [T-1.78-tap-stale] The marquee is installed once (pointerInput(Unit)),
     // so a callback captured at that moment would keep the sheet's first
@@ -956,6 +959,19 @@ private fun GalleryPane(
                         modifier = Modifier.size(20.dp),
                     )
                 }
+            }
+            // [T-1.98-attach-select-toggle] A visible switch for the mode that
+            // 1.97 derived invisibly from "did you tap a photo yet". Users kept
+            // reporting they could not drag to select because nothing on screen
+            // said the grid was in scroll mode. The button states the mode and
+            // flips it in one tap; tapping a photo still arms it as before.
+            TextButton(onClick = { marqueeArmed = !marqueeArmed }) {
+                Text(
+                    stringResource(
+                        if (marqueeArmed) R.string.media_select_done
+                        else R.string.media_select_mode,
+                    ),
+                )
             }
             Box {
                 IconButton(onClick = { showOverflow = true }) {
@@ -1062,12 +1078,17 @@ private fun GalleryPane(
                 )
             }
 
-            // [T-1.96-attach-scroll-vs-select] Scrolling and marquee used to
-            // fight over the same finger: the grid was pinned shut
-            // (`userScrollEnabled = false`) and ANY drag painted a selection,
-            // so swiping up to see more photos silently picked one. The grid
-            // scrolls natively again; the marquee now starts only after a
-            // long press, which is the gesture every gallery app teaches.
+            // [T-1.97-attach-select-after-tap] Two failed arrangements came
+            // before this one, both guessing at the gesture:
+            //   1.95 — grid pinned shut, any drag painted a selection, so
+            //          scrolling the album silently picked a photo.
+            //   1.96 — long press to paint, drag to scroll. The long press
+            //          never fired reliably (the cell's own tap detector
+            //          consumes the down first), so multi-select was dead.
+            // The mode now follows the selection instead of the clock: an
+            // empty selection means the album scrolls; the first tapped photo
+            // arms the marquee and the grid locks; clearing the selection
+            // gives scrolling back. No timers, nothing to discover.
             else -> Box(
                 modifier = Modifier
                     .weight(1f)
@@ -1076,7 +1097,11 @@ private fun GalleryPane(
                 LazyVerticalGrid(
                     columns = GridCells.Fixed(GRID_COLUMNS),
                     state = gridState,
-                    userScrollEnabled = true,
+                    // [T-1.98-attach-select-toggle] Locked by the mode switch
+                    // itself, not by "we happen to have a selection": the user
+                    // can enter select mode before picking anything and drag
+                    // straight away.
+                    userScrollEnabled = !marqueeArmed,
                     contentPadding = PaddingValues(horizontal = 8.dp),
                     modifier = Modifier
                         .fillMaxSize()
@@ -1088,11 +1113,14 @@ private fun GalleryPane(
                             optimistic = optimistic,
                             onEdgeSpeed = { edgeScrollPx = it },
                             onDragState = {},
-                            // [T-1.96-attach-scroll-vs-select] A bare drag is a
-                            // scroll; only a finger that rests first may paint.
-                            startOnLongPress = true,
-                            onLongPressStart = { haptic.performHapticFeedback(HapticFeedbackType.LongPress) },
-                            onTap = { entry -> toggleState.value(entry) },
+                            // [T-1.97] Paint only once this sheet has a
+                            // selection the user made; before that the drag
+                            // belongs to the grid's scroll.
+                            marqueeEnabled = { marqueeArmed },
+                            onTap = { entry ->
+                                marqueeArmed = true
+                                toggleState.value(entry)
+                            },
                             onCommit = { added, removed -> commitState.value(added, removed) },
                         ),
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -1102,7 +1130,10 @@ private fun GalleryPane(
                         MediaCell(
                             entry = entry,
                             selectedIndex = optimistic[entry.id] ?: committedOrder[entry.id] ?: 0,
-                            onClick = { onToggle(entry) },
+                            onClick = {
+                                marqueeArmed = true
+                                onToggle(entry)
+                            },
                         )
                     }
                     if (loadingMore) {
@@ -1282,17 +1313,15 @@ private fun Modifier.marqueeGridSelection(
      */
     onSwipeUp: (() -> Unit)? = null,
     /**
-     * [T-1.96-attach-scroll-vs-select] When true the marquee does not claim the
-     * pointer at touch-down: a plain drag stays a scroll (the caller leaves the
-     * grid scrollable) and only a long press flips the surface into painting.
-     * False keeps the old immediate-paint behaviour, which the compact strip
-     * still wants — it is one row tall and has nothing to scroll.
+     * [T-1.97-attach-select-after-tap] Whether a drag on this surface may paint
+     * at all. The album grid answers "only once the user has tapped a photo"
+     * so an empty selection still scrolls; the compact strip has nothing to
+     * scroll and answers true.
      */
-    startOnLongPress: Boolean = false,
-    onLongPressStart: () -> Unit = {},
+    marqueeEnabled: () -> Boolean = { true },
     onTap: (MediaEntry) -> Unit,
     onCommit: (added: List<MediaEntry>, removed: List<Uri>) -> Unit,
-): Modifier = this.pointerInput(Unit, startOnLongPress) {
+): Modifier = this.pointerInput(Unit) {
     val edgeBand = 64.dp.toPx()
 
     fun atIndex(position: Offset): Int =
@@ -1351,34 +1380,28 @@ private fun Modifier.marqueeGridSelection(
         )
         val anchor = atIndex(down.position)
         if (anchor < 0) return@awaitEachGesture
-        if (startOnLongPress) {
-            // [T-1.96-attach-scroll-vs-select] Do not claim the pointer yet:
-            // until the press turns into a long press this gesture still
-            // belongs to the grid (scroll) or to the cell (tap). Consuming
-            // here was the whole bug — every swipe up over the album painted
-            // a selection instead of paging.
-            val held = awaitLongPressOrCancellation(down.id)
-                ?: return@awaitEachGesture
-            held.consume()
-            onLongPressStart()
-        } else {
-            // Claiming the DOWN kills the cell's own click, so one press can never
-            // both paint and toggle.
-            down.consume()
-        }
+        // [T-1.97-attach-select-after-tap] No selection yet → this drag is the
+        // grid's scroll (or the cell's tap). Leaving the pointer untouched is
+        // what lets the album page normally.
+        if (!marqueeEnabled()) return@awaitEachGesture
+        // Claiming the DOWN kills the cell's own click, so one press can never
+        // both paint and toggle.
+        down.consume()
         onDragState(true)
         val entry = itemsOf()[anchor]
-        val to = !pickedOf().containsKey(entry.uri.toString())
+        // [T-1.98-attach-drag-adds] A drag only ever ADDS. 1.97 derived the
+        // direction from the anchor cell ("started on a picked cell ⇒ you mean
+        // to un-pick"), which made the most natural gesture — tap one photo,
+        // then drag from that same photo — erase it instead of extending the
+        // range, and that read as "multi-select is broken". Un-picking is a tap
+        // on the cell; a drag never removes.
+        val to = true
         var focus = anchor
         var travelled = 0f
         // [T-1.78-attach-strip-flick] Nothing is painted until the finger has
         // actually travelled a slop: a tap must not flash a badge, and a flick
         // must not flash a column on its way to full screen.
-        // [T-1.96-attach-scroll-vs-select] The long press itself is the
-        // confirmation, so the anchor cell lights up immediately and the rest
-        // of the range follows the finger.
-        var painting = startOnLongPress
-        if (startOnLongPress) paint(anchor, anchor, to)
+        var painting = false
         // [T-1.78-attach-strip-flick] A drag that leaves the strip through its
         // TOP edge is a pull-up, not a selection: by then the finger is over
         // the blocks row, so arming expand costs nothing.
@@ -1397,15 +1420,9 @@ private fun Modifier.marqueeGridSelection(
             return if (fromTop > fromBottom) -step else step
         }
 
-        // [T-1.96-attach-scroll-vs-select] In long-press mode the grid below is
-        // scrollable again, so the paint loop must consume on the Initial pass:
-        // the scrollable is a child, and on the Main pass it would see the move
-        // first and page the album mid-marquee.
-        val pass =
-            if (startOnLongPress) PointerEventPass.Initial else PointerEventPass.Main
         try {
             while (true) {
-                val event = awaitPointerEvent(pass)
+                val event = awaitPointerEvent(PointerEventPass.Main)
                 val change = event.changes.firstOrNull { it.id == down.id } ?: break
                 change.consume()
                 // Track the UP sample too: the fling calculator needs two
@@ -1438,10 +1455,8 @@ private fun Modifier.marqueeGridSelection(
             // the sheet's expand gesture, not a pick.
             optimistic.clear()
             onSwipeUp()
-        } else if (!startOnLongPress && travelled < 12.dp.toPx()) {
+        } else if (travelled < 12.dp.toPx()) {
             // A press that never travelled is a tap, not a one-cell marquee.
-            // [T-1.96] Long-press mode never lands here: its tap was already
-            // handled by the cell's own click, and a held press is a real pick.
             optimistic.clear()
             onTap(entry)
         } else {

@@ -1377,6 +1377,8 @@
     <string name="add_models_to_group_all_in_group">所有模型都已在该分组里。</string>
     <string name="add_models_to_group_no_match">没有匹配的模型。</string>
     <string name="chat_longpress_edit">编辑</string>
+    <!-- [T-android-session-branch] 长按用户消息：把这一轮复制成一个新会话。 -->
+    <string name="chat_longpress_fork">从这里分叉</string>
     <string name="chat_longpress_delete_from_here">从此处删除</string>
     <string name="chat_delete_from_here_confirm">删除</string>
     <plurals name="chat_delete_from_here_dialog_body">
@@ -2493,6 +2495,8 @@
     <string name="response_idle_timeout_seconds_field">秒数（30–3600）</string>
     <!-- [ISS-038] Suffix word of a duplicated session's title: "Foo (Copy)", "Foo (Copy 2)". The word only. -->
     <string name="session_duplicate_suffix">副本</string>
+    <!-- [T-android-session-branch] 分叉出来的会话标题后缀："原标题（分支）"。 -->
+    <string name="session_fork_suffix">分支</string>
     <!-- [T-storage-orphan-cleanup] Settings > Storage: orphaned session files -->
     <string name="storage_overview_orphaned">孤立会话文件</string>
     <string name="storage_orphan_clean_button">清理孤立会话文件</string>
@@ -2593,7 +2597,9 @@
     <string name="media_mode_scroll">滚动</string>
     <string name="media_mode_select">选择</string>
     <string name="media_multi_done">完成</string>
-    <string name="media_multi_hint">长按后拖动即多选 · 划回去可取消</string>
+    <string name="media_multi_hint">点「多选」或点一张照片，然后拖动连选</string>
+    <string name="media_select_mode">多选</string>
+    <string name="media_select_done">完成</string>
     <string name="media_gallery_system_picker">使用系统选择器</string>
     <string name="media_gallery_settings">应用设置</string>
     <string name="media_gallery_partial_hint">当前只显示你已授权的照片。</string>

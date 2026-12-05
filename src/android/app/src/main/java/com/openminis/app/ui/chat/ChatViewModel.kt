@@ -43,6 +43,7 @@ import com.openminis.app.data.model.hasImageInput
 import com.openminis.app.data.model.ThinkingLevel
 import com.openminis.app.R
 import com.openminis.app.data.repository.ChatRepository
+import com.openminis.app.ui.sessions.SessionDuplicateTitle
 import com.openminis.app.data.repository.MemoryRepository
 import com.openminis.app.data.repository.ProviderRepository
 import com.openminis.app.provider.DsmlLeak
@@ -8340,6 +8341,68 @@ class ChatViewModel(
             }
         }
         return true
+    }
+
+    /**
+     * [T-android-session-branch] Copy this chat up to [messageId]'s turn into a
+     * new session, then hand the new id to [onCreated] so the host can open it.
+     *
+     * Fork is a copy, not a rewind: the source keeps every message. That is the
+     * difference from retry/edit, which both truncate the original branch. The
+     * user gets two continuations of the same conversation and can compare
+     * them side by side in the session list.
+     */
+    fun forkFromMessage(messageId: String, onCreated: (String) -> Unit = {}) {
+        if (_isStreaming.value) return
+        viewModelScope.launch {
+            val source = try {
+                chatRepository.getSession(sessionId)
+            } catch (e: Exception) {
+                AppLogger.warning(TAG, "forkFromMessage: load session failed: ${e.message}")
+                null
+            } ?: return@launch
+            val newId = try {
+                // Same numbering rule as Duplicate ("Foo (Branch 2)"), so a
+                // session forked repeatedly never stacks suffixes.
+                val existingTitles = chatRepository.observeSessions().first().mapNotNull { it.title }
+                val title = SessionDuplicateTitle.make(
+                    sourceTitle = source.title,
+                    existingTitles = existingTitles,
+                    suffixWord = context.getString(R.string.session_fork_suffix),
+                    knownSuffixWords = forkSuffixWords(),
+                    untitledTitle = context.getString(R.string.chat_title_pill_session_default),
+                )
+                forkManager.branchSession(sessionId, messageId, title)
+            } catch (e: Exception) {
+                AppLogger.warning(TAG, "forkFromMessage: branch failed: ${e.message}")
+                null
+            }
+            if (newId != null) onCreated(newId)
+        }
+    }
+
+    /** [T-android-session-branch] Lazily wired: most chats never fork. */
+    private val forkManager by lazy {
+        com.openminis.app.data.SessionForkManager(
+            chatRepository = chatRepository,
+            skillRepository = skillRepository,
+            filesDir = context.filesDir,
+        )
+    }
+
+    /**
+     * [T-android-session-branch] The fork word in every language the app ships
+     * it in, so a branch made under one language still parses as a suffix
+     * after the user switches (parity with SessionListViewModel's copy words).
+     */
+    private fun forkSuffixWords(): List<String> = listOf(
+        java.util.Locale.ENGLISH,
+        java.util.Locale.SIMPLIFIED_CHINESE,
+        java.util.Locale.TRADITIONAL_CHINESE,
+    ).map { loc ->
+        val cfg = android.content.res.Configuration(context.resources.configuration)
+            .apply { setLocale(loc) }
+        context.createConfigurationContext(cfg).getString(R.string.session_fork_suffix)
     }
 
     /**

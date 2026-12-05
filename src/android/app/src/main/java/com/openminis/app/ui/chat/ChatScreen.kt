@@ -559,6 +559,10 @@ fun ChatScreen(
      *  responsible for navigating; this screen has already stashed the
      *  pending transfer in [ChatViewModelStore.stashPendingTransfer]. */
     onMoveToSession: (sessionId: String) -> Unit = {},
+    /** [T-android-session-branch] A fork finished: open the freshly created
+     *  session. Same navigation contract as [onMoveToSession] — the caller
+     *  decides whether that swaps a pane or pushes a screen. */
+    onForkCreated: (sessionId: String) -> Unit = {},
     onBrowseChatFiles: () -> Unit = {},
     /** [T-minis-folder-link] Open the chat file browser at a Linux folder path. */
     onBrowseChatFolder: (String) -> Unit = {},
@@ -4992,6 +4996,15 @@ fun ChatScreen(
                                             tracedScrollToItem("EDIT-MSG", 0, 0)
                                         }
                                         inputFocusRequester.requestFocus()
+                                    }
+                                }),
+                                // [T-android-session-branch] Fork copies this turn
+                                // into a new chat and opens it. Gated like Edit:
+                                // the fork reads the persisted transcript, and a
+                                // half-written turn would be copied truncated.
+                                onFork = if (isStreaming || item.message.isQueued) null else ({
+                                    viewModel.forkFromMessage(item.message.id) { newId ->
+                                        onForkCreated(newId)
                                     }
                                 }),
                                 onWithdraw = if (item.message.isQueued) {

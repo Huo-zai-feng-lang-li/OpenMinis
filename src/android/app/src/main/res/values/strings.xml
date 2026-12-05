@@ -1515,6 +1515,8 @@
 
     <!-- T187 — user-bubble long-press Edit + Exit Edit Mode + Clear Chat dialog -->
     <string name="chat_longpress_edit">Edit</string>
+    <!-- [T-android-session-branch] Long-press action on a user message: copy this turn into a new chat. -->
+    <string name="chat_longpress_fork">Fork from here</string>
     <string name="chat_longpress_delete_from_here">Delete From Here</string>
     <string name="chat_delete_from_here_confirm">Delete</string>
     <plurals name="chat_delete_from_here_dialog_body">
@@ -2695,6 +2697,8 @@
     <string name="response_idle_timeout_seconds_field">Seconds (30–3600)</string>
     <!-- [ISS-038] Suffix word of a duplicated session's title: "Foo (Copy)", "Foo (Copy 2)". The word only. -->
     <string name="session_duplicate_suffix">Copy</string>
+    <!-- [T-android-session-branch] Suffix word of a forked session's title: "Foo (Branch)", "Foo (Branch 2)". -->
+    <string name="session_fork_suffix">Branch</string>
     <!-- [T-storage-orphan-cleanup] Settings > Storage: orphaned session files -->
     <string name="storage_overview_orphaned">Orphaned Session Files</string>
     <string name="storage_orphan_clean_button">Clean Up Orphaned Session Files</string>
@@ -2796,7 +2800,9 @@
     <string name="media_mode_scroll">Scroll</string>
     <string name="media_mode_select">Select</string>
     <string name="media_multi_done">Done</string>
-    <string name="media_multi_hint">Press and hold, then drag to pick · drag back to undo</string>
+    <string name="media_multi_hint">Tap Select (or one photo), then drag to pick more</string>
+    <string name="media_select_mode">Select</string>
+    <string name="media_select_done">Done</string>
     <string name="media_gallery_system_picker">Use system picker</string>
     <string name="media_gallery_settings">App settings</string>
     <string name="media_gallery_partial_hint">Only the photos you selected are visible.</string>
