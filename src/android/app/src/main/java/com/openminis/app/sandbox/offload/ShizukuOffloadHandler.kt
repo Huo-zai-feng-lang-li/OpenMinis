@@ -733,13 +733,18 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
      * compositor ignored). Null when the display is not visible to this app.
      */
     private fun actualDisplayMetrics(id: Int): Pair<String, Int>? {
-        val dm = context.getSystemService(DisplayManager::class.java) ?: return null
-        val display = dm.getDisplay(id) ?: return null
-        val metrics = DisplayMetrics()
-        @Suppress("DEPRECATION")
-        display.getRealMetrics(metrics)
-        if (metrics.widthPixels <= 0 || metrics.heightPixels <= 0) return null
-        return "${metrics.widthPixels}x${metrics.heightPixels}" to metrics.densityDpi
+        return try {
+            val dm = context.getSystemService(DisplayManager::class.java) ?: return null
+            val display = dm.getDisplay(id) ?: return null
+            val metrics = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            display.getRealMetrics(metrics)
+            if (metrics.widthPixels <= 0 || metrics.heightPixels <= 0) return null
+            "${metrics.widthPixels}x${metrics.heightPixels}" to metrics.densityDpi
+        } catch (t: Throwable) {
+            AppLogger.warning(TAG, "display $id metrics unavailable: ${t.message}")
+            null
+        }
     }
 
     /** R2 verification: requested size may be swapped by rotation. */
