@@ -81,11 +81,13 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
             args.get("user")?.let { raw ->
                 val id = raw.toIntOrNull()
                     ?: return errEnvelope("INVALID_ARGS", "--user expects a numeric user id (got '$raw')", args)
+                if (id < 0) return errEnvelope("INVALID_ARGS", "--user must be >= 0 (got $id)", args)
                 if (!userExists(id)) return errEnvelope("USER_NOT_FOUND", "no Android user with id $id", args)
             }
             args.get("display")?.let { raw ->
                 val id = raw.toIntOrNull()
                     ?: return errEnvelope("INVALID_ARGS", "--display expects a numeric display id (got '$raw')", args)
+                if (id < 0) return errEnvelope("INVALID_ARGS", "--display must be >= 0 (got $id)", args)
                 if (!displayExists(id)) return errEnvelope("DISPLAY_NOT_FOUND", "no display $id", args)
             }
         }
@@ -638,7 +640,10 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
 
     private fun displayTargetError(args: OffloadArgs): NativeOffloadResult {
         val target = args.getInt("display") ?: DEFAULT_DISPLAY_ID
-        if (target >= 0 && !displayExists(target)) {
+        if (target < 0) {
+            return errEnvelope("INVALID_ARGS", "--display must be >= 0 (got $target)", args)
+        }
+        if (!displayExists(target)) {
             return errEnvelope("DISPLAY_NOT_FOUND", "no display $target", args)
         }
         return errEnvelope(
@@ -853,6 +858,10 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
         if (pkg.isNullOrBlank()) return errEnvelope("INVALID_ARGS", "network ${if (restrict) "restrict" else "allow"} <pkg>", args)
         val results = JSONObject()
         val all = args.hasFlag("all")
+        // Resolve the uid once, only when a netpolicy branch needs it. An
+        // unresolved package must fail here: passing uid 0 would edit the
+        // system bucket.
+        val uid by lazy { pkgUid(pkg) }
         if (args.hasFlag("background") || all) {
             // RUN_ANY_IN_BACKGROUND appop
             val mode = if (restrict) "ignore" else "allow"
@@ -860,14 +869,16 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
             results.put("background", r.exitCode == 0)
         }
         if (args.hasFlag("wifi") || all) {
+            val id = uid ?: return errEnvelope("PACKAGE_NOT_FOUND", "cannot resolve uid for $pkg", args)
             // cmd netpolicy is the modern surface; older devices use `cmd netpolicy set restrict-background`
             val r = ShizukuManager.runProcess(arrayOf("cmd", "netpolicy",
-                if (restrict) "add" else "remove", "restrict-background-whitelist", pkgUid(pkg)))
+                if (restrict) "add" else "remove", "restrict-background-whitelist", id.toString()))
             results.put("wifi", r.exitCode == 0)
         }
         if (args.hasFlag("data") || all) {
+            val id = uid ?: return errEnvelope("PACKAGE_NOT_FOUND", "cannot resolve uid for $pkg", args)
             val r = ShizukuManager.runProcess(arrayOf("cmd", "netpolicy",
-                if (restrict) "add" else "remove", "restrict-background-blacklist", pkgUid(pkg)))
+                if (restrict) "add" else "remove", "restrict-background-blacklist", id.toString()))
             results.put("data", r.exitCode == 0)
         }
         return okEnvelope(results, args)
@@ -880,9 +891,7 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
         // privileged call regularly came back empty → uid 0 → every byte
         // counter read as zero.
         val uid = pkgUid(pkg)
-        if (uid <= 0) {
-            return errEnvelope("PACKAGE_NOT_FOUND", "cannot resolve uid for $pkg (pm list packages / dumpsys package returned no userId)", args)
-        }
+            ?: return errEnvelope("PACKAGE_NOT_FOUND", "cannot resolve uid for $pkg (pm list packages / dumpsys package returned no userId)", args)
         // dumpsys netstats detail; surface the per-uid block.
         val r = ShizukuManager.runProcess(arrayOf("dumpsys", "netstats", "detail"), timeoutMs = 10_000)
         if (r.exitCode != 0) return errEnvelope("OPERATION_FAILED", failMessage(r), args)
@@ -891,17 +900,20 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
         return okEnvelope(obj, args)
     }
 
-    private fun pkgUid(pkg: String): Int {
+    /** Resolved uid, or null when the package is not installed for this user. */
+    private fun pkgUid(pkg: String): Int? {
         // `pm list packages -U` is cheap and prints `package:<pkg> uid:<n>`.
         val list = ShizukuManager.runProcess(arrayOf("pm", "list", "packages", "-U", pkg), timeoutMs = 6_000)
         if (list.exitCode == 0) {
             for (line in list.stdout.lineSequence()) {
                 val m = Regex("""package:(\S+)\s+uid:(\d+)""").find(line.trim())
-                if (m != null && m.groupValues[1] == pkg) return m.groupValues[2].toIntOrNull() ?: 0
+                if (m != null && m.groupValues[1] == pkg) {
+                    return m.groupValues[2].toIntOrNull()?.takeIf { it > 0 }
+                }
             }
         }
         val dump = ShizukuManager.runProcess(arrayOf("dumpsys", "package", pkg), timeoutMs = 8_000)
-        return Regex("""userId=(\d+)""").find(dump.stdout)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+        return Regex("""userId=(\d+)""").find(dump.stdout)?.groupValues?.get(1)?.toIntOrNull()?.takeIf { it > 0 }
     }
 
     private fun packageExists(pkg: String): Boolean {
@@ -1033,7 +1045,7 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
             arr.put(JSONObject()
                 .put("packageName", pkg)
                 .put("id", m.groupValues[2].toIntOrNull() ?: -1)
-                .put("tag", m.groupValues[3].ifBlank { null }))
+                .put("tag", m.groupValues[3].takeUnless { it.isBlank() || it == "null" }))
         }
         return okEnvelope(arr, args)
     }
@@ -1441,7 +1453,7 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
             // display
             "width", "height", "density", "force",
             // settings / network
-            "prefix", "background", "wifi", "all",
+            "prefix", "background", "wifi", "data", "all",
             // notification
             "id", "block", "unblock", "importance",
             // file / device / exec
@@ -1577,8 +1589,13 @@ Usage:
 
 Usage:
   android-shizuku-cli display list
-  android-shizuku-cli display set [--width N] [--height N] [--density DPI]
-  android-shizuku-cli display reset
+  android-shizuku-cli display set [--display ID] [--width N] [--height N] [--density DPI] [--force]
+  android-shizuku-cli display reset [--display ID]
+
+--display defaults to 0 (the phone's own screen). `set` on display 0 requires
+--force: those overrides change what the USER sees and can leave the UI
+unusable. `reset` is the recovery path and never needs --force. Target a
+virtual display id (android-vd-cli list) to resize an agent screen instead.
 """
 
         private const val SETTINGS_HELP = """settings — system Settings DB.

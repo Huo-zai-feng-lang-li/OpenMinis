@@ -119,7 +119,22 @@ OWN_FOCUS+STEAL_TOP_FOCUS_DISABLED（API34+；降级后无此保护，见 P0 文
    `MinisShellClient`（binder 连接）；宿主进程 `com.openminis.app:shizuku`
    （ps 里 uid 2000）。
 
-## 5. 已知风险（M1 特有）
+## 4.1 显示组与容量（2.05 起）
+
+**显示组（B3，A 方案）**：`DisplayInfo.displayGroupId` 由 shell 宿主（uid 2000）读取，
+不再由 App 进程反射猜测。`create` 只在**读到 `displayGroupId > 0`** 时注册并返回；
+读到 `<= 0` 或不可读时立即 `release` 并返回 `SHELL_CREATION_FAILED`，message 说明
+是 ROM/宿主限制（默认组 -1 会继承主屏锁屏/电源态，后台必黑屏）。AIDL 因此新增
+`displayGroupId(int)`（transaction 22），`HOST_VERSION` 4 → 5：升级 App 后 Shizuku
+会重建旧 user service，旧 helper 不会继续返回不可信的值。
+
+**容量与回收（M1）**：ROM 同时最多保留 2 块虚拟屏。`create`/`run` 达到 2 块时返回
+`CAPACITY`，不再让框架静默顶掉旧屏。创建前只回收 idle 屏：从未出帧且创建超过
+60s，或最后一帧超过 10min；**已 launch 应用的屏（pinned/常驻）不参与自动回收**。
+`released[]` 字段保留，列出本次 create 真正回收的 display id。需要腾位时显式
+`android-vd-cli release <id>`（60s 内重复 release 幂等返回 `released:false`）。
+
+
 
 | 风险 | 说明 / 对策 |
 |---|---|

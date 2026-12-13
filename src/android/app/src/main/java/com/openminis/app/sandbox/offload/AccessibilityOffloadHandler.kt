@@ -123,12 +123,11 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
   input text <s> [--node id] [--clear|--append]
   input clear [--node id]
   input key BACK|HOME|RECENTS|NOTIFICATIONS
-
-  Accessibility can only perform the four GLOBAL_ACTIONs above. ENTER / DPAD /
-  TAB / DEL need real key injection: use
-  `android-shizuku-cli input key <KEYCODE>` instead.
-  BACK/HOME/RECENTS act on the focused display (normally the phone's own
-  screen) and will disturb whatever the user is doing.
+      Real key events are injected through Shizuku (must be READY):
+      ENTER DEL FORWARD_DEL TAB SPACE ESC DPAD_UP/DOWN/LEFT/RIGHT
+      MOVE_HOME MOVE_END PAGE_UP PAGE_DOWN
+      Injected keys go to the focused display (normally the phone's own
+      screen); the four global actions act on the focused display too.
 """
         private const val SCROLL_HELP = """scroll — scroll a node / coordinate / until text.
 
@@ -813,8 +812,12 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
             ?: return err(args, "INVALID_ARGS", "tap xy: missing or non-numeric <y>")
         val displayId = args.getInt("display") ?: Display.DEFAULT_DISPLAY
         // M9: a tap outside the screen is a caller mistake, not a gesture.
-        // It used to be dispatched and silently produce nothing.
-        val (w, h) = displaySize(displayId)
+        // It used to be dispatched and silently produce nothing. A missing
+        // display is worse: the stroke would land on the focused (main)
+        // screen, so refuse it explicitly.
+        val size = displaySize(displayId)
+            ?: return err(args, "DISPLAY_NOT_FOUND", "no display $displayId (run `ui displays`)")
+        val (w, h) = size
         if (x < 0 || y < 0 || (w > 0 && x >= w) || (h > 0 && y >= h)) {
             return err(args, "INVALID_ARGS",
                 "tap xy ($x,$y) is outside display $displayId (${w}x$h)")
@@ -822,9 +825,10 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
         return tapXYRaw(svc, x, y, args)
     }
 
-    private fun displaySize(displayId: Int): Pair<Int, Int> {
+    /** Real size of [displayId], or null when the display does not exist. */
+    private fun displaySize(displayId: Int): Pair<Int, Int>? {
         val dm = context.getSystemService(android.hardware.display.DisplayManager::class.java)
-        val d = dm?.getDisplay(displayId) ?: return 0 to 0
+        val d = dm?.getDisplay(displayId) ?: return null
         val m = android.util.DisplayMetrics()
         @Suppress("DEPRECATION")
         d.getRealMetrics(m)
@@ -833,14 +837,18 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
 
     private fun tapXYRaw(svc: MinisAccessibilityService, x: Int, y: Int, args: OffloadArgs): NativeOffloadResult {
         val duration = args.getLong("duration") ?: if (args.hasFlag("long")) 1000L else 50L
+        // M7: the gesture must follow the tree. `ui dump --display 2` reads a
+        // virtual display's nodes, so tapping those coordinates must be
+        // routed to display 2 instead of the focused (main) screen.
+        val displayId = args.getInt("display") ?: Display.DEFAULT_DISPLAY
         val path = Path().apply {
             moveTo(x.toFloat(), y.toFloat())
             lineTo(x.toFloat() + 0.1f, y.toFloat() + 0.1f)
         }
-        val gestureOk = svc.dispatchSimpleGesture(path, 0L, duration)
+        val gestureOk = svc.dispatchGestureOn(displayId, path, 0L, duration)
         if (args.hasFlag("double")) {
             Thread.sleep(80)
-            svc.dispatchSimpleGesture(path, 0L, duration)
+            svc.dispatchGestureOn(displayId, path, 0L, duration)
         }
         return if (gestureOk) ok(args, JSONObject().put("x", x).put("y", y).put("action", "tap"))
         else err(args, "GESTURE_FAILED", "dispatchGesture returned cancelled / timed out")
@@ -866,10 +874,16 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
         val n = matches.getOrNull(index)
             ?: return err(args, "NODE_NOT_FOUND",
                 "no node with text${if (contains) " containing " else "="}\"$text\" on display $displayId (matches: ${matches.size})")
-        if (n.isClickable) n.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-        else {
+        if (n.isClickable) {
+            if (!n.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                return err(args, "ACTION_FAILED", "performAction(CLICK) returned false on \"$text\"")
+            }
+        } else {
             val r = Rect(); n.getBoundsInScreen(r)
-            tapXYRaw(svc, r.centerX(), r.centerY(), args)
+            // Do not report success when the stroke itself failed (wrong
+            // display, cancelled gesture): the old code always said ok:true.
+            val tap = tapXYRaw(svc, r.centerX(), r.centerY(), args)
+            if (tap.exitCode != 0) return tap
         }
         return ok(args, JSONObject().put("text", text).put("displayId", displayId).put("action", "click"))
     }
@@ -931,8 +945,12 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
         val svc = svcOrThrow()
         val text = args.positional.getOrNull(2)
             ?: return NativeOffloadResult(2, "$TOOL input text: missing <text>\n")
-        val node = resolveTargetEditable(svc, args)
-            ?: return err(args, "NODE_NOT_FOUND", "no editable focus and no --node specified")
+        val displayId = args.getInt("display") ?: Display.DEFAULT_DISPLAY
+        if (!a11yDisplayExists(svc, displayId)) {
+            return err(args, "DISPLAY_NOT_FOUND", "no display $displayId (run `ui displays`)")
+        }
+        val node = resolveTargetEditable(svc, args, displayId)
+            ?: return err(args, "NODE_NOT_FOUND", "no editable focus on display $displayId and no --node specified")
         val finalText = when {
             args.hasFlag("clear")  -> text
             args.hasFlag("append") -> (node.text?.toString() ?: "") + text
@@ -945,8 +963,12 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
 
     private fun inputClear(args: OffloadArgs): NativeOffloadResult {
         val svc = svcOrThrow()
-        val node = resolveTargetEditable(svc, args)
-            ?: return err(args, "NODE_NOT_FOUND", "no editable focus and no --node specified")
+        val displayId = args.getInt("display") ?: Display.DEFAULT_DISPLAY
+        if (!a11yDisplayExists(svc, displayId)) {
+            return err(args, "DISPLAY_NOT_FOUND", "no display $displayId (run `ui displays`)")
+        }
+        val node = resolveTargetEditable(svc, args, displayId)
+            ?: return err(args, "NODE_NOT_FOUND", "no editable focus on display $displayId and no --node specified")
         return if (svc.setNodeText(node, ""))
             ok(args, JSONObject().put("action", "clear"))
         else err(args, "ACTION_FAILED", "ACTION_SET_TEXT('') failed")
@@ -989,9 +1011,13 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
         }
     }
 
-    private fun resolveTargetEditable(svc: MinisAccessibilityService, args: OffloadArgs): AccessibilityNodeInfo? {
+    private fun resolveTargetEditable(
+        svc: MinisAccessibilityService,
+        args: OffloadArgs,
+        displayId: Int = Display.DEFAULT_DISPLAY,
+    ): AccessibilityNodeInfo? {
         args.get("node")?.let { id -> return svc.nodeRegistry.get(id) }
-        for (root in svc.rootNodes()) {
+        for (root in rootsOf(svc, displayId)) {
             val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
             if (focused != null) return focused
         }
@@ -1044,8 +1070,14 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
             "right" -> -distance to 0
             else -> return err(args, "INVALID_ARGS", "--direction must be up|down|left|right")
         }
+        val displayId = args.getInt("display") ?: Display.DEFAULT_DISPLAY
+        // A swipe aimed at a virtual display must not land on the phone's
+        // screen: verify the target and carry its id in the gesture.
+        if (displaySize(displayId) == null) {
+            return err(args, "DISPLAY_NOT_FOUND", "no display $displayId (run `ui displays`)")
+        }
         val path = Path().apply { moveTo(x.toFloat(), y.toFloat()); lineTo((x + dx).toFloat(), (y + dy).toFloat()) }
-        return if (svc.dispatchSimpleGesture(path, 0L, duration))
+        return if (svc.dispatchGestureOn(displayId, path, 0L, duration))
             ok(args, JSONObject().put("direction", direction).put("distance", distance))
         else err(args, "GESTURE_FAILED", "scroll gesture cancelled")
     }
@@ -1056,6 +1088,10 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
             ?: return NativeOffloadResult(2, "$TOOL scroll to-text: missing <text>\n")
         val maxScrolls = args.getInt("max-scrolls") ?: 10
         val direction = args.get("direction") ?: "down"
+        val displayId = args.getInt("display") ?: Display.DEFAULT_DISPLAY
+        if (!a11yDisplayExists(svc, displayId)) {
+            return err(args, "DISPLAY_NOT_FOUND", "no display $displayId (run `ui displays`)")
+        }
         val containerId = args.get("container")
         val container: AccessibilityNodeInfo? = containerId?.let { svc.nodeRegistry.get(it) }
         val action = when (direction) {
@@ -1065,14 +1101,14 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
         }
         repeat(maxScrolls) {
             val matches = ArrayList<AccessibilityNodeInfo>()
-            for (root in svc.rootNodes()) findByTextOrDesc(root, text, contains = true, 30, 0, matches)
+            for (root in rootsOf(svc, displayId)) findByTextOrDesc(root, text, contains = true, 30, 0, matches)
             val hit = matches.firstOrNull()
             if (hit != null) return ok(args, JSONObject()
                 .put("found", true)
                 .put("node", nodeToJson(svc.nodeRegistry, hit, 0, compact = true)))
             val scrolled = container?.performAction(action) ?: run {
                 var any = false
-                for (root in svc.rootNodes()) {
+                for (root in rootsOf(svc, displayId)) {
                     val s = firstScrollable(root, 30, 0)
                     if (s != null) { any = s.performAction(action); break }
                 }
@@ -1270,15 +1306,11 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
 
     private fun eventWatch(args: OffloadArgs, once: Boolean): NativeOffloadResult {
         val svc = svcOrThrow()
-        // M12: the window is already finite (30 s default) and both
-        // --duration and --timeout are honoured; --timeout-ms is accepted as
-        // the alias the FIXLIST names. What was missing is a single JSON
-        // envelope with the collected events instead of NDJSON fragments.
-        val duration = if (once) {
-            args.getLong("timeout") ?: args.getLong("timeout-ms") ?: 30_000L
-        } else {
-            args.getLong("duration") ?: args.getLong("timeout-ms") ?: 30_000L
-        }
+        // M12: a finite window is mandatory. `--duration` and `--timeout`
+        // are the documented aliases; `--timeout-ms` is accepted too. Values
+        // may carry a unit (`5s`, `500ms`, `1m`) because the field report's
+        // acceptance command is literally `event watch --timeout 5s`.
+        val duration = durationArg(args, "duration", "timeout", "timeout-ms") ?: 30_000L
         val typeFilter = args.get("type")?.split(",")?.map(String::trim)?.toSet()
         val pkgFilter = args.get("package")
         val textContains = args.get("text-contains")
@@ -1540,6 +1572,33 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
 
     /** Help is prose, not an envelope — print it verbatim (M10/M11). */
     private fun help(text: String): NativeOffloadResult = NativeOffloadResult(0, text)
+
+    /**
+     * First present duration flag, parsed with an optional unit. Returns null
+     * when none is given so the caller can apply its own default; an
+     * unparsable value is treated as absent (the finite default still holds,
+     * so `event watch` can never block forever).
+     */
+    private fun durationArg(args: OffloadArgs, vararg names: String): Long? {
+        for (name in names) {
+            val raw = args.get(name) ?: continue
+            parseDuration(raw)?.let { return it }
+        }
+        return null
+    }
+
+    private fun parseDuration(raw: String): Long? {
+        val m = Regex("""^([0-9]+(?:\.[0-9]+)?)(ms|s|m)?$""").find(raw.trim().lowercase())
+            ?: return null
+        val value = m.groupValues[1].toDoubleOrNull() ?: return null
+        val ms = when (m.groupValues[2]) {
+            "ms" -> value
+            "s" -> value * 1_000
+            "m" -> value * 60_000
+            else -> value
+        }
+        return ms.toLong().coerceAtLeast(0)
+    }
 
     private fun ok(args: OffloadArgs, data: Any): NativeOffloadResult {
         val body = JSONObject().put("ok", true).put("data", data).toString()

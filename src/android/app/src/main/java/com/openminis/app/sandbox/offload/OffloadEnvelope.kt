@@ -35,9 +35,11 @@ internal object OffloadEnvelope {
     ): NativeOffloadResult {
         val argv = request.argv.drop(1)
         // Help/version are prose by contract; wrapping them would make the
-        // CLI unreadable exactly when the user asked how to use it.
+        // CLI unreadable exactly when the user asked how to use it. `help`
+        // only counts as the FIRST token: `sessions search help` is a query.
         if (argv.isEmpty() ||
-            argv.any { it == "--help" || it == "-h" || it == "help" || it == "--version" }
+            argv[0] == "help" || argv[0] == "--version" ||
+            argv.any { it == "--help" || it == "-h" }
         ) {
             return result
         }

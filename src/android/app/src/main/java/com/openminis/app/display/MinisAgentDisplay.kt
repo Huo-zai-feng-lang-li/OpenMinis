@@ -1235,10 +1235,13 @@ object MinisAgentDisplayManager {
         if (flags and VdFlags.FLAG_OWN_DISPLAY_GROUP == 0) return false
         // Reports to the default group (the user's main screen) would keep the
         // user's screen alive too — only screens that truly own a group.
-        return displayGroup(displayId) != VdAwake.DEFAULT_DISPLAY_GROUP
+        // Unreadable (null) is not evidence of a private group: poking a
+        // wrong display is worse than one that sleeps, so refuse.
+        val group = displayGroup(displayId) ?: return false
+        return group > 0
     }
 
-    /** DisplayInfo.displayGroupId (hidden field); null when unreadable → treat as own group. */
+    /** DisplayInfo.displayGroupId (hidden field); null when unreadable (never "own group"). */
     private fun displayGroup(displayId: Int): Int? = runCatching {
         val global = Class.forName("android.hardware.display.DisplayManagerGlobal")
             .getMethod("getInstance").invoke(null)!!
@@ -1399,8 +1402,8 @@ private class VdAwake(private val poke: (Int) -> Boolean) {
         const val PERIOD_MS = 4_000L
         // PowerManager.USER_ACTIVITY_EVENT_TOUCH
         const val EVENT_TOUCH = 2
-        // Display.DEFAULT_DISPLAY_GROUP (hidden constant) is -1, not 0.
-        const val DEFAULT_DISPLAY_GROUP = -1
+        // NOTE: AOSP Display.DEFAULT_DISPLAY_GROUP is -1, not 0. We never
+        // compare against it: only >0 means "truly a private group".
 
         /**
          * The per-display `userActivity(int displayId, long time, int event, int flags)`

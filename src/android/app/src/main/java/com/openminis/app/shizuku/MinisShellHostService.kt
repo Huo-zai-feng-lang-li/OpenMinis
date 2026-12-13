@@ -369,7 +369,12 @@ internal class MinisShellDisplay(
         synchronized(displays) { displays[id] = vd }
         setFullscreenWindowingMode(id)
         setImePolicy(id)
-        if (MinisShellDisplayAwake.needed(flags, VdFlags.FLAG_OWN_DISPLAY_GROUP, group ?: 0)) {
+        // B3: only poke a display that really owns a private group (>0).
+        // The old code compared against 0, but AOSP's default group is -1,
+        // so a shared display slipped through and the keep-awake kept the
+        // USER's main screen alive. Null (unreadable) also means "do not
+        // poke": a wrong poke is worse than a display that sleeps.
+        if (MinisShellDisplayAwake.needed(flags, VdFlags.FLAG_OWN_DISPLAY_GROUP, group)) {
             awake.start(id)
         }
         return id
@@ -476,7 +481,7 @@ internal class MinisShellDisplay(
         }
     }
 
-    /** DisplayInfo.displayGroupId (hidden field); unreadable → null (treated as own group). */
+    /** DisplayInfo.displayGroupId (hidden field); unreadable → null (never treated as private). */
     @SuppressLint("PrivateApi")
     private fun displayGroup(displayId: Int): Int? = runCatching {
         val global = Class.forName("android.hardware.display.DisplayManagerGlobal")
@@ -1231,15 +1236,14 @@ internal class MinisShellDisplayAwake(private val poke: (Int) -> Boolean) {
         const val PERIOD_MS = 4_000L
         // PowerManager.USER_ACTIVITY_EVENT_TOUCH
         const val EVENT_TOUCH = 2
-        // Display.DEFAULT_DISPLAY_GROUP (hidden constant)
-        private const val DEFAULT_DISPLAY_GROUP = 0
 
         /**
-         * 要不要替这块屏报:只有它真的自成一组时才报。报到默认组(用户主屏所在组)
-         * 会让用户的主屏也一直不灭。[groupId] 读不到为 null,按带没带组标志算。
+         * 要不要替这块屏报:只有它真的自成一组(displayGroupId > 0)时才报。
+         * 报到默认组(-1, Display.DEFAULT_DISPLAY_GROUP)或读不到(null)都会
+         * 让用户的主屏跟着不灭,所以一律不报。
          */
         fun needed(flags: Int, ownGroupFlag: Int, groupId: Int?): Boolean =
-            flags and ownGroupFlag != 0 && groupId != DEFAULT_DISPLAY_GROUP
+            flags and ownGroupFlag != 0 && groupId != null && groupId > 0
 
         /**
          * The per-display `userActivity(int, long, int, int)` overload on

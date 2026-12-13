@@ -83,6 +83,9 @@ class VdOffloadHandler(private val context: Context) : NativeOffloadHandler {
          */
         private const val MAX_ACTIVE_DISPLAYS = 2
 
+        /** M4: argument/target mistakes → exit 2; everything else runtime → 1. */
+        private val ARG_ERROR_CODES = setOf("INVALID_ARGS", "DISPLAY_NOT_FOUND", "VD_NOT_FOUND")
+
         /** `run --wait` default: field-measured Alipay cold start is 41s,
          *  so the old 15s guarantee was false. `--wait` still overrides. */
         private const val RUN_DEFAULT_WAIT_MS = 45_000L
@@ -96,7 +99,7 @@ class VdOffloadHandler(private val context: Context) : NativeOffloadHandler {
 
 Builds a physically-invisible virtual display inside the Minis app process
 (frames land in an app-side ImageReader, never on a physical screen), then
-launches any app onto it (incl. dual-app user 999), screenshots its frames
+launches any app onto it (default user 0), screenshots its frames
 and drives input — the full agent-loop backend, main screen untouched.
 
 Usage:
@@ -219,7 +222,8 @@ Common flags: --compact / -q / --quiet.
 
     override fun handle(request: NativeOffloadRequest): NativeOffloadResult {
         val argv = request.argv.drop(1)
-        if (argv.isEmpty() || argv[0] in setOf("--help", "-h", "help")) return NativeOffloadResult(0, HELP)
+        if (argv.isEmpty()) return NativeOffloadResult(2, HELP)
+        if (argv[0] in setOf("--help", "-h", "help")) return NativeOffloadResult(0, HELP)
         // M11: --help is pure help wherever it appears; never execute the
         // subcommand it was attached to (`create --help` used to create one).
         if (argv.any { it == "--help" || it == "-h" }) return NativeOffloadResult(0, HELP)
@@ -281,7 +285,9 @@ Common flags: --compact / -q / --quiet.
                         .put("focusIsolated", d.trusted && (d.flags and VdFlags.FLAG_OWN_FOCUS) != 0)
                         .put("flags", "0x" + d.flags.toString(16))
                         .put("released", JSONArray(lastSweepReleased))
-                        .put("hint", "launch apps onto it: $TOOL launch ${d.displayId} --user 999 <component>"),
+                        // Default user only: user 999 is Xiaomi's XSpace and
+                        // must not be touched by agent automation.
+                        .put("hint", "launch apps onto it: $TOOL launch ${d.displayId} <component>"),
                     args,
                 )
             }
@@ -324,8 +330,9 @@ Common flags: --compact / -q / --quiet.
     /**
      * Pre-create sweep: release displays with no active app, conservatively
      * judged by frame freshness — [AgentDisplayApi.lastFrameAt] is the
-     * producer's monotonic timestamp in NANOseconds, so compare it against
-     * [SystemClock.elapsedRealtimeNanos], not wall-clock millis. A display is
+     * producer's monotonic timestamp in NANOseconds (`System.nanoTime()`), so
+     * compare it against that same clock, not wall-clock millis and not
+     * elapsedRealtime (BOOTTIME includes deep sleep). A display is
      * idle when it never produced a frame for >60s or its last frame is
      * > [IDLE_FRAME_LIMIT_MS] old.
      *
@@ -335,16 +342,28 @@ Common flags: --compact / -q / --quiet.
      * dark). When the cap is reached the caller gets CAPACITY instead.
      */
     private fun sweepIdleDisplays(): List<Int> {
-        val nowNanos = SystemClock.elapsedRealtimeNanos()
+        // ImageReader timestamps are `System.nanoTime()` (CLOCK_MONOTONIC).
+        // elapsedRealtimeNanos() is CLOCK_BOOTTIME, which includes deep sleep:
+        // after an overnight suspend the two differ by hours, so every fresh
+        // frame looked stale and a live display was swept. Compare in the
+        // producer's own timebase.
+        val nowNanos = System.nanoTime()
         val nowWall = System.currentTimeMillis()
         val released = mutableListOf<Int>()
         MinisAgentDisplayManager.list()
+            // A display that still hosts a launched app is pinned in practice
+            // (the resident-island repin loop keeps it there). Never sweep it
+            // on frame staleness alone: a static screen legitimately produces
+            // no new frames, and killing it turned another session's screen
+            // black while the CLI reported success. The cap below reports
+            // CAPACITY instead, and `release` remains the explicit way out.
+            .filter { MinisShellClient.launchedApp(it.displayId) == null }
             .filter { d ->
                 VdIdlePolicy.isIdle(
                     createdWallMs = d.createdWallMs,
                     lastFrameNanos = d.lastFrameAt(),
                     nowWallMs = nowWall,
-                    nowRealtimeNanos = nowNanos,
+                    nowNanos = nowNanos,
                     limitMs = IDLE_FRAME_LIMIT_MS,
                 )
             }
@@ -1362,7 +1381,10 @@ Common flags: --compact / -q / --quiet.
     private fun errEnvelope(code: String, message: String, args: OffloadArgs): NativeOffloadResult {
         val body = JSONObject().put("ok", false)
             .put("error", JSONObject().put("code", code).put("message", message)).toString()
-        return NativeOffloadResult(1, OffloadOutput.formatBody(body, args) + "\n")
+        // M4: caller mistakes exit 2, runtime failures exit 1. CAPACITY and
+        // SHELL_CREATION_FAILED are runtime states, so they stay 1.
+        val exit = if (code in ARG_ERROR_CODES) 2 else 1
+        return NativeOffloadResult(exit, OffloadOutput.formatBody(body, args) + "\n")
     }
 }
 
@@ -1382,11 +1404,12 @@ internal object VdIdlePolicy {
         createdWallMs: Long,
         lastFrameNanos: Long?,
         nowWallMs: Long,
-        nowRealtimeNanos: Long,
+        /** Same clock as [lastFrameNanos]: `System.nanoTime()`. */
+        nowNanos: Long,
         limitMs: Long,
     ): Boolean {
         val age = nowWallMs - createdWallMs
         if (lastFrameNanos == null) return age > CREATED_GRACE_MS
-        return nowRealtimeNanos - lastFrameNanos > limitMs * 1_000_000L
+        return nowNanos - lastFrameNanos > limitMs * 1_000_000L
     }
 }
