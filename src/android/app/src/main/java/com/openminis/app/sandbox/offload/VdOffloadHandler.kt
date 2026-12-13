@@ -83,8 +83,12 @@ class VdOffloadHandler(private val context: Context) : NativeOffloadHandler {
          */
         private const val MAX_ACTIVE_DISPLAYS = 2
 
-        /** M4: argument/target mistakes → exit 2; everything else runtime → 1. */
-        private val ARG_ERROR_CODES = setOf("INVALID_ARGS", "DISPLAY_NOT_FOUND", "VD_NOT_FOUND")
+        /**
+         * M4: argument mistakes → exit 2. `VD_NOT_FOUND` intentionally stays
+         * exit 1: the field contract and the acceptance script treat a
+         * missing/stale display id as a runtime state, not a syntax error.
+         */
+        private val ARG_ERROR_CODES = setOf("INVALID_ARGS", "DISPLAY_NOT_FOUND")
 
         /** `run --wait` default: field-measured Alipay cold start is 41s,
          *  so the old 15s guarantee was false. `--wait` still overrides. */
