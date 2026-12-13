@@ -657,6 +657,18 @@ class CalendarOffloadHandler(private val context: Context) : NativeOffloadHandle
      * --start/--end (explicit, defaults to last 24h on either side). Returns
      * null only when --start/--end are supplied but unparseable.
      */
+    /** 23:59:59.999 of the local day containing [ms] (Calendar arithmetic, DST-safe). */
+    private fun endOfLocalDay(ms: Long): Long {
+        val cal = Calendar.getInstance().apply {
+            timeInMillis = ms
+            set(Calendar.HOUR_OF_DAY, 23)
+            set(Calendar.MINUTE, 59)
+            set(Calendar.SECOND, 59)
+            set(Calendar.MILLISECOND, 999)
+        }
+        return cal.timeInMillis
+    }
+
     private fun resolveDateRange(args: OffloadArgs): Pair<Long, Long>? {
         val now = System.currentTimeMillis()
         if (args.hasFlag("today")) {
@@ -680,7 +692,11 @@ class CalendarOffloadHandler(private val context: Context) : NativeOffloadHandle
         val endStr = args.get("end")
         val startMs = if (startStr != null) parseDate(startStr) ?: return null
                       else now - 24 * 60 * 60 * 1000L
+        // MINOR ⑭: `list --start <that morning>` used to end at "now", so an
+        // afternoon event on the requested day was silently dropped. A lone
+        // --start now means "from there through the end of that local day".
         val endMs = if (endStr != null) parseDate(endStr) ?: return null
+                    else if (startStr != null) endOfLocalDay(startMs)
                     else now
         // EventStore predicates don't tolerate start > end on iOS; mirror that.
         return if (startMs > endMs) endMs to startMs else startMs to endMs

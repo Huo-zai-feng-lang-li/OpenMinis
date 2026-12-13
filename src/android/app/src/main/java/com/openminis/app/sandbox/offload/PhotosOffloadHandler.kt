@@ -107,7 +107,8 @@ class PhotosOffloadHandler(private val context: Context) : NativeOffloadHandler 
     // ── list (T59: + --type, --start, --end, --days, --limit) ────────────
 
     private fun handleList(args: OffloadArgs): NativeOffloadResult {
-        val limit = (args.getInt("limit") ?: args.getInt("max") ?: 20).coerceIn(1, 100)
+        val limit = limitOf(args, default = 20, max = 100)
+            ?: return NativeOffloadResult(2, "android-photos list: --max/--limit must be a positive integer\n")
         val type = (args.get("type") ?: "all").lowercase()
         if (type !in setOf("photo", "video", "all")) {
             return NativeOffloadResult(2, "android-photos list: --type must be photo|video|all\n")
@@ -194,7 +195,8 @@ class PhotosOffloadHandler(private val context: Context) : NativeOffloadHandler 
         }
         ensureMediaLocationPermission(args)?.let { return it }
         val radius = args.getDouble("radius") ?: 1.0
-        val max = (args.getInt("limit") ?: args.getInt("max") ?: 20).coerceIn(1, 100)
+        val max = limitOf(args, default = 20, max = 100)
+            ?: return NativeOffloadResult(2, "android-photos near: --max/--limit must be a positive integer\n")
         AppLogger.info(TAG, "near: lat=$lat lon=$lon radius=${radius}km max=$max")
         return NativeOffloadResult(0, OffloadOutput.formatBody(nearPhotos(lat, lon, radius, max), args) + "\n")
     }
@@ -405,7 +407,8 @@ class PhotosOffloadHandler(private val context: Context) : NativeOffloadHandler 
         if (bucketId == null && bucketName == null) {
             return NativeOffloadResult(2, "android-photos album: --id <bucket_id> or --name <bucket_name> is required\n")
         }
-        val limit = (args.getInt("limit") ?: args.getInt("max") ?: 50).coerceIn(1, 200)
+        val limit = limitOf(args, default = 50, max = 200)
+            ?: return NativeOffloadResult(2, "android-photos album: --max/--limit must be a positive integer\n")
         val arr = JSONArray()
         val selection: String
         val selArgs: Array<String>
@@ -879,6 +882,17 @@ class PhotosOffloadHandler(private val context: Context) : NativeOffloadHandler 
      * through now) wins over --start/--end. Returns (startMs?, endMs?)
      * as a Pair; either side may be null when no flag set.
      */
+    /**
+     * MINOR ⑪: `--max -5` used to be swallowed as a flag (→ default 20) and
+     * `--max 0` silently became 1. A non-positive limit is a caller mistake,
+     * so it is INVALID_ARGS now; the upper clamp stays a convenience.
+     */
+    private fun limitOf(args: OffloadArgs, default: Int, max: Int): Int? {
+        val raw = args.getInt("limit") ?: args.getInt("max") ?: return default
+        if (raw <= 0) return null
+        return raw.coerceAtMost(max)
+    }
+
     private fun resolveDateRange(args: OffloadArgs): Pair<Long?, Long?> {
         args.getInt("days")?.let { days ->
             val n = if (days <= 0) 7 else days

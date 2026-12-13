@@ -5,6 +5,7 @@ import android.os.SystemClock
 import android.view.Display
 import com.openminis.app.accessibility.MinisAccessibilityService
 import com.openminis.app.display.AgentDisplayApi
+import com.openminis.app.display.DISPLAY_GROUP_UNREADABLE
 import com.openminis.app.display.MinisAgentDisplayManager
 import com.openminis.app.display.MinisShellAgentDisplay
 import com.openminis.app.display.VdCreateResult
@@ -51,6 +52,14 @@ class VdOffloadHandler(private val context: Context) : NativeOffloadHandler {
      */
     private var lastSweepReleased: List<Int> = emptyList()
 
+    /**
+     * MINOR ⑩: displays this handler released recently, so a second
+     * `release <id>` is a no-op receipt (`released:false`) instead of
+     * VD_NOT_FOUND. An id that was never ours still gets VD_NOT_FOUND — that
+     * expected error is part of the contract (B5 report).
+     */
+    private val recentlyReleased = LinkedHashMap<Int, Long>()
+
     companion object {
         private const val TAG = "VdOffload"
         private const val TOOL = "android-vd-cli"
@@ -66,8 +75,13 @@ class VdOffloadHandler(private val context: Context) : NativeOffloadHandler {
 
         /** Idle-frame threshold for the pre-create sweep (see [sweepIdleDisplays]). */
         private const val IDLE_FRAME_LIMIT_MS = 10 * 60_000L
-        /** More than this many FRESH displays ⇒ sweep them all before creating. */
-        private const val MAX_IDLE_DISPLAYS = 2
+        /**
+         * The ROM keeps at most 2 virtual displays alive at once; a third
+         * `createVirtualDisplay` silently reclaims an older one. We refuse
+         * with CAPACITY instead of letting the framework kill a display
+         * another session is still using.
+         */
+        private const val MAX_ACTIVE_DISPLAYS = 2
 
         /** `run --wait` default: field-measured Alipay cold start is 41s,
          *  so the old 15s guarantee was false. `--wait` still overrides. */
@@ -75,8 +89,8 @@ class VdOffloadHandler(private val context: Context) : NativeOffloadHandler {
         /** Reuse is already showing a live frame; give it one short settle window. */
         private const val REUSE_SETTLE_WAIT_MS = 800L
 
-        /** Even in the >2-survivor branch, never kill a display younger than this. */
-        private const val NEW_DISPLAY_PROTECT_MS = 15_000L
+        /** Window in which a repeated `release` is a receipt, not VD_NOT_FOUND. */
+        private const val RELEASE_IDEMPOTENT_MS = 60_000L
 
         private const val HELP = """android-vd-cli — P0 in-process virtual display.
 
@@ -94,17 +108,22 @@ Subcommands:
                    physical size/density. A plain app uid cannot hold
                    ADD_TRUSTED_DISPLAY, so normally the display is owned by
                    the Shizuku shell host (uid 2000), with
-                   TRUSTED|OWN_DISPLAY_GROUP|ALWAYS_UNLOCKED. A group-0
-                   display is NEVER accepted: it inherits the main screen's
-                   lock/power state and goes black when the phone locks.
-                   When the host cannot get a private group, create fails
-                   with SHELL_CREATION_FAILED and the real reason in the
-                   message. Envelope: trusted (ACTUAL, not requested),
-                   displayGroupId (>0), displayState, backgroundSafe,
-                   focusIsolated, released[].
+                   TRUSTED|OWN_DISPLAY_GROUP|ALWAYS_UNLOCKED. A display in the
+                   default group (displayGroupId<=0) is NEVER accepted: it
+                   inherits the main screen's lock/power state and goes black
+                   when the phone locks. The group is read by the host as
+                   shell uid; when it cannot be read or is not private,
+                   create fails with SHELL_CREATION_FAILED, releases the
+                   display and puts the real reason in the message.
+                   Envelope: trusted (ACTUAL, not requested), displayGroupId
+                   (>0; -2147483648 = unreadable), displayState,
+                   backgroundSafe, focusIsolated, released[].
+                   Capacity: the ROM keeps at most 2 live virtual displays;
+                   with 2 already active create fails with CAPACITY instead of
+                   letting the framework reclaim one.
                    Leak guard: idle displays (no frame for >10 min, or no
-                   frame and older than 60 s) are released first; a brand-new
-                   display is never swept before it can produce a frame.
+                   frame and older than 60 s) are released first; displays
+                   with a live frame are never killed here.
   list             Active displays (actual trusted/group/state/settled)
                    and the display ids visible to the a11y service.
   shot <displayId> PNG of the latest frame →
@@ -149,7 +168,9 @@ Subcommands:
   release <displayId>
                    Remove the display's tasks/windows, destroy the display,
                    stop its keep-awake, free the frame pipeline. Envelope:
-                   released, removedTasks.
+                   released, alreadyReleased, removedTasks. Releasing the same
+                   id again within 60s returns released:false (idempotent);
+                   an id Minis never owned is VD_NOT_FOUND.
   selfcheck <displayId>
                    One-shot hardware truth: trusted/displayGroupId/state/
                    backgroundSafe, a11y visibility, task pinned, frame
@@ -199,6 +220,9 @@ Common flags: --compact / -q / --quiet.
     override fun handle(request: NativeOffloadRequest): NativeOffloadResult {
         val argv = request.argv.drop(1)
         if (argv.isEmpty() || argv[0] in setOf("--help", "-h", "help")) return NativeOffloadResult(0, HELP)
+        // M11: --help is pure help wherever it appears; never execute the
+        // subcommand it was attached to (`create --help` used to create one).
+        if (argv.any { it == "--help" || it == "-h" }) return NativeOffloadResult(0, HELP)
         if (argv[0] == "--version") return NativeOffloadResult(0, "$TOOL 0.1 (P0)\n")
 
         val sub = argv[0]
@@ -267,11 +291,22 @@ Common flags: --compact / -q / --quiet.
 
     /**
      * Shared create path for `create` and `run`: the [sweepIdleDisplays]
-     * leak guard plus [MinisAgentDisplayManager.create] — one place that
-     * owns the ordering, so both commands can't drift apart.
+     * leak guard, the ROM's active-display cap, then
+     * [MinisAgentDisplayManager.create] — one place that owns the ordering,
+     * so both commands can't drift apart.
      */
     private fun createDisplay(args: OffloadArgs, ownerSession: String? = null): VdCreateResult {
         lastSweepReleased = sweepIdleDisplays()
+        val live = MinisAgentDisplayManager.list()
+        if (live.size >= MAX_ACTIVE_DISPLAYS) {
+            return VdCreateResult.Failed(
+                "CAPACITY",
+                "already ${live.size} live virtual displays (ids ${live.map { it.displayId }}, " +
+                    "ROM max $MAX_ACTIVE_DISPLAYS); creating another would make the framework reclaim " +
+                    "one of them. Release one with `$TOOL release <id>` (idle ones older than " +
+                    "${IDLE_FRAME_LIMIT_MS / 60_000} min are swept automatically).",
+            )
+        }
         return MinisAgentDisplayManager.create(
             context,
             width = args.getInt("w", "width"),
@@ -287,44 +322,35 @@ Common flags: --compact / -q / --quiet.
     }
 
     /**
-     * Pre-create sweep: release in-process displays with no active app,
-     * conservatively judged by frame freshness — [AgentDisplayApi.lastFrameAt]
-     * is the producer's monotonic timestamp in NANOseconds, so compare it
-     * against [SystemClock.elapsedRealtimeNanos], not wall-clock millis.
-     * A display is idle when it never produced a frame (null) or its last
-     * frame is > [IDLE_FRAME_LIMIT_MS] old. If MORE THAN two fresh
-     * displays survive (framebuffer accumulation), release them all before
-     * the new one is created.
+     * Pre-create sweep: release displays with no active app, conservatively
+     * judged by frame freshness — [AgentDisplayApi.lastFrameAt] is the
+     * producer's monotonic timestamp in NANOseconds, so compare it against
+     * [SystemClock.elapsedRealtimeNanos], not wall-clock millis. A display is
+     * idle when it never produced a frame for >60s or its last frame is
+     * > [IDLE_FRAME_LIMIT_MS] old.
+     *
+     * Only idle displays are swept. A display with a live frame belongs to
+     * some session's running app; killing it to make room was M1's worst
+     * failure (the CLI reported success while another agent's screen went
+     * dark). When the cap is reached the caller gets CAPACITY instead.
      */
     private fun sweepIdleDisplays(): List<Int> {
         val nowNanos = SystemClock.elapsedRealtimeNanos()
         val nowWall = System.currentTimeMillis()
         val released = mutableListOf<Int>()
-        val survivors = MinisAgentDisplayManager.list()
+        MinisAgentDisplayManager.list()
             .filter { d ->
-                val idle = VdIdlePolicy.isIdle(
+                VdIdlePolicy.isIdle(
                     createdWallMs = d.createdWallMs,
                     lastFrameNanos = d.lastFrameAt(),
                     nowWallMs = nowWall,
                     nowRealtimeNanos = nowNanos,
                     limitMs = IDLE_FRAME_LIMIT_MS,
                 )
-                if (idle) {
-                    if (MinisAgentDisplayManager.release(d.displayId)) released += d.displayId
-                    false
-                } else true
             }
-        if (survivors.size > MAX_IDLE_DISPLAYS) {
-            // The survivors are the ones WITH recent frames; holding >2 of
-            // them is the accumulation case — drop them all, new create
-            // follows. Protect a display created moments ago: another
-            // session's create may not have produced its first frame yet.
-            survivors
-                .filter { nowWall - it.createdWallMs > NEW_DISPLAY_PROTECT_MS }
-                .forEach { d ->
-                    if (MinisAgentDisplayManager.release(d.displayId)) released += d.displayId
-                }
-        }
+            .forEach { d ->
+                if (MinisAgentDisplayManager.release(d.displayId)) released += d.displayId
+            }
         return released
     }
 
@@ -353,18 +379,39 @@ Common flags: --compact / -q / --quiet.
         // does this again on shell-owned displays (idempotent).
         val removedTasks = MinisShellClient.removeTasksOn(id)
         if (!MinisAgentDisplayManager.release(id)) {
-            return errEnvelope(
-                "VD_NOT_FOUND",
-                "no managed virtual display $id; `list` shows the active ones" +
-                    if (removedTasks > 0) " (removed $removedTasks orphan task(s) anyway)" else "",
-                args,
-            )
+            val releasedAt = recentlyReleased[id]
+            if (releasedAt != null && System.currentTimeMillis() - releasedAt <= RELEASE_IDEMPOTENT_MS) {
+                return okEnvelope(
+                    JSONObject()
+                        .put("displayId", id)
+                        .put("released", false)
+                        .put("alreadyReleased", true)
+                        .put("removedTasks", removedTasks),
+                    args,
+                )
+            }
+            return vdNotFound(id, args, removedTasks)
         }
+        recentlyReleased[id] = System.currentTimeMillis()
+        if (recentlyReleased.size > 32) recentlyReleased.remove(recentlyReleased.keys.first())
         return okEnvelope(
-            JSONObject().put("displayId", id).put("released", true).put("removedTasks", removedTasks),
+            JSONObject()
+                .put("displayId", id)
+                .put("released", true)
+                .put("alreadyReleased", false)
+                .put("removedTasks", removedTasks),
             args,
         )
     }
+
+    /** One VD_NOT_FOUND shape for every subcommand (MINOR ⑩ wording). */
+    private fun vdNotFound(id: Int, args: OffloadArgs, removedTasks: Int = 0): NativeOffloadResult =
+        errEnvelope(
+            "VD_NOT_FOUND",
+            "no active virtual display $id owned by Minis; `$TOOL list` shows the active ids" +
+                if (removedTasks > 0) " (removed $removedTasks orphan task(s) anyway)" else "",
+            args,
+        )
 
     private fun displayToJson(d: AgentDisplayApi): JSONObject = JSONObject()
         .put("displayId", d.displayId)
@@ -397,7 +444,7 @@ Common flags: --compact / -q / --quiet.
         val id = args.positional.getOrNull(0)?.toIntOrNull()
             ?: return errEnvelope("INVALID_ARGS", "usage: $TOOL shot <displayId>", args)
         val d = MinisAgentDisplayManager.get(id)
-            ?: return errEnvelope("VD_NOT_FOUND", "no in-process virtual display $id; `create` it first", args)
+            ?: return vdNotFound(id, args)
 
         // [vd-repair-spec 4d] stable hook before every frame: if the last
         // launched app escaped to the main screen after its splash, pull it
@@ -602,8 +649,7 @@ Common flags: --compact / -q / --quiet.
             ?: return errEnvelope("INVALID_ARGS", "usage: $TOOL launch <displayId> --user <u> <component> " +
                 "(component: pkg/activity or pkg/.MainActivity)", args)
         val target = MinisAgentDisplayManager.get(id)
-            ?: return errEnvelope("VD_NOT_FOUND", "no in-process virtual display $id; `create` it first " +
-                "(the target display must exist before launching onto it)", args)
+            ?: return vdNotFound(id, args)
 
         return when (val r = launchComponent(target, user, component)) {
             is LaunchResult.Ok -> okEnvelope(
@@ -891,7 +937,9 @@ Common flags: --compact / -q / --quiet.
      * The display whose current top task is [pkg], if it is safe to reuse.
      * Every candidate fact comes from the Shizuku host task list; the pure
      * [VdReusePolicy] decides. Returns null whenever anything is uncertain
-     * (no frame, black/unanalysed frame, different owner/user, group 0).
+     * (no frame, black/unanalysed frame, different owner/user, non-private
+     * group). `displayGroupId` is the value the shell host read, not the app's
+     * reflection, so it is >0 exactly when the display really owns a group.
      */
     private fun findReusableDisplay(
         pkg: String,
@@ -1021,9 +1069,7 @@ Common flags: --compact / -q / --quiet.
         // Only our managed virtual displays: a wrong id (e.g. 0) must not route
         // input to the user's main screen.
         MinisAgentDisplayManager.get(id)
-            ?: return errEnvelope("VD_NOT_FOUND",
-                "no active virtual display $id; `create` it first " +
-                    "(main-screen input is `android-shizuku-cli input tap`, not this tool)", args)
+            ?: return vdNotFound(id, args)
 
         // [vd-repair-spec 4e] auto-repin before the tap: if the last-launched
         // app escaped to the main screen, pull it back first so this tap
@@ -1070,9 +1116,7 @@ Common flags: --compact / -q / --quiet.
         // ownDisplay check would refuse the rest anyway, but naming the
         // real blocker up front is cheaper.
         MinisAgentDisplayManager.get(id)
-            ?: return errEnvelope("VD_NOT_FOUND",
-                "no active virtual display $id; `create` it first " +
-                    "(the shell host can only type on a display it owns)", args)
+            ?: return vdNotFound(id, args)
         // Same stable hook as `tap`: typing into a task that escaped to the
         // main screen would type into the user's real window.
         if (MinisShellClient.launchedApp(id) != null) MinisShellClient.repinLaunched(id)
@@ -1253,17 +1297,18 @@ Common flags: --compact / -q / --quiet.
      * `selfcheck <displayId>` — the fastest honest answer to "is the
      * virtual screen actually usable?". It separates the three failures
      * that look identical in a screenshot: the display is not private
-     * (group 0), it is asleep (state OFF), or the app spilled/never
+     * (displayGroupId<=0), it is asleep (state OFF), or the app spilled/never
      * produced a frame. `trusted=false` and `a11yVisible=false` are
      * warnings, not hard failures: a group-owning untrusted display can
      * still render in the background, and a11y can be restricted while
-     * screenshots work.
+     * screenshots work. Group unreadable (ROM hides the field) is reported
+     * as its own issue instead of being mistaken for a shared group.
      */
     private fun selfcheck(args: OffloadArgs): NativeOffloadResult {
         val id = args.positional.getOrNull(0)?.toIntOrNull()
             ?: return errEnvelope("INVALID_ARGS", "usage: $TOOL selfcheck <displayId>", args)
         val d = MinisAgentDisplayManager.get(id)
-            ?: return errEnvelope("VD_NOT_FOUND", "no managed virtual display $id; `list` shows the active ones", args)
+            ?: return vdNotFound(id, args)
 
         val pkg = MinisShellClient.launchedApp(id)
         val pinned: Boolean? = if (d is MinisShellAgentDisplay && pkg != null) {
@@ -1275,10 +1320,11 @@ Common flags: --compact / -q / --quiet.
         }.getOrDefault(false)
 
         val issues = JSONArray()
-        if (VdFlags.supportsOwnDisplayGroup(android.os.Build.VERSION.SDK_INT) &&
-            d.displayGroupId <= 0
-        ) {
-            issues.put("DISPLAY_GROUP_UNSHARED")
+        if (VdFlags.supportsOwnDisplayGroup(android.os.Build.VERSION.SDK_INT)) {
+            when {
+                d.displayGroupId == DISPLAY_GROUP_UNREADABLE -> issues.put("DISPLAY_GROUP_UNREADABLE")
+                d.displayGroupId <= 0 -> issues.put("DISPLAY_GROUP_UNSHARED")
+            }
         }
         if (d.displayState != Display.STATE_ON) issues.put("DISPLAY_ASLEEP")
         if (!d.hasFrameNow) issues.put("NO_FRAME")

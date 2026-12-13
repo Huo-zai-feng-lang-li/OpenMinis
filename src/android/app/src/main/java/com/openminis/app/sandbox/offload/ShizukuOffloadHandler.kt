@@ -1,6 +1,7 @@
 package com.openminis.app.sandbox.offload
 
 import android.content.Context
+import com.openminis.app.display.MinisAgentDisplayManager
 import com.openminis.app.logging.AppLogger
 import com.openminis.app.offload.ShizukuManager
 import com.openminis.app.sandbox.NativeOffloadHandler
@@ -43,14 +44,51 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
     override fun handle(request: NativeOffloadRequest): NativeOffloadResult {
         val argv = request.argv.drop(1)
         // Top-level help / version short-circuits — no Shizuku dependency.
-        if (argv.isEmpty() || argv[0] == "--help" || argv[0] == "-h" || argv[0] == "help") {
+        // A bare invocation is a usage error (M4: 2 = bad arguments); only an
+        // explicit `--help` / `help` is a successful help request.
+        if (argv.isEmpty()) return NativeOffloadResult(EXIT_INVALID_ARGS, HELP)
+        if (argv[0] == "--help" || argv[0] == "-h" || argv[0] == "help") {
             return ok(HELP)
         }
         if (argv[0] == "--version") return ok("android-shizuku-cli 1.0 (T322)")
 
         val group = argv[0]
         val rest = argv.drop(1)
-        val args = OffloadArgs(rest)
+        val args = OffloadArgs(rest, shortValueFlags = SHORT_VALUE_FLAGS)
+
+        // M11: `--help` is pure help at any position. `display set --help`
+        // used to run `wm` (with no size it silently did nothing), and
+        // `device usage --help` ran a full dumpsys. `exec` is a raw
+        // passthrough and must keep `ls --help` meaning the real ls.
+        if (group != "exec" && args.hasFlag("help", "h")) {
+            return ok(groupHelp(group, rest))
+        }
+
+        if (group != "exec") {
+            // M3: reject flags this CLI never documents instead of silently
+            // ignoring them (`display list --bogus` used to succeed).
+            val unknown = args.flagNames - KNOWN_FLAGS
+            if (unknown.isNotEmpty()) {
+                return errEnvelope(
+                    "INVALID_ARGS",
+                    "unknown flag${if (unknown.size > 1) "s" else ""}: " +
+                        unknown.sorted().joinToString(", ") { "--$it" } +
+                        ". Run `android-shizuku-cli $group --help`.",
+                    args,
+                )
+            }
+            // M3: `--user` / `--display` must name something that exists.
+            args.get("user")?.let { raw ->
+                val id = raw.toIntOrNull()
+                    ?: return errEnvelope("INVALID_ARGS", "--user expects a numeric user id (got '$raw')", args)
+                if (!userExists(id)) return errEnvelope("USER_NOT_FOUND", "no Android user with id $id", args)
+            }
+            args.get("display")?.let { raw ->
+                val id = raw.toIntOrNull()
+                    ?: return errEnvelope("INVALID_ARGS", "--display expects a numeric display id (got '$raw')", args)
+                if (!displayExists(id)) return errEnvelope("DISPLAY_NOT_FOUND", "no display $id", args)
+            }
+        }
 
         // `service ping/status` reports state without requiring READY.
         if (group == "service") return handleService(rest, args)
@@ -105,6 +143,32 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
             AppLogger.warning(TAG, "group=$group failed: ${t.message}")
             errEnvelope("OPERATION_FAILED", t.message ?: "unknown", args)
         }
+    }
+
+    /** M11: `--help` at any position prints this group's (and subcommand's) help. */
+    private fun groupHelp(group: String, rest: List<String>): String {
+        val base = when (group) {
+            "package" -> PACKAGE_HELP
+            "permission" -> PERMISSION_HELP
+            "activity" -> ACTIVITY_HELP
+            "display" -> DISPLAY_HELP
+            "settings" -> SETTINGS_HELP
+            "user" -> USER_HELP
+            "network" -> NETWORK_HELP
+            "input" -> INPUT_HELP
+            "notification" -> NOTIFICATION_HELP
+            "file" -> FILE_HELP
+            "device" -> DEVICE_HELP
+            "service" -> SERVICE_HELP
+            else -> HELP
+        }
+        val sub = rest.firstOrNull { !it.startsWith("-") }
+        val extra = when ("$group:$sub") {
+            "activity:start" -> ACTIVITY_START_USAGE
+            "display:set", "display:reset" -> DISPLAY_SET_USAGE
+            else -> null
+        }
+        return if (extra == null) base else base.trimEnd() + "\n" + extra
     }
 
     // ─── Group: service ────────────────────────────────────────────────────
@@ -181,7 +245,11 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
         if (pkg.isNullOrBlank()) return errEnvelope("INVALID_ARGS", "package info <packageName>", args)
         val cmd = mutableListOf("dumpsys", "package", pkg)
         val r = ShizukuManager.runProcess(cmd.toTypedArray(), timeoutMs = 10_000)
-        if (r.exitCode != 0) return errEnvelope("PACKAGE_NOT_FOUND", r.combined, args)
+        // `dumpsys package <unknown>` exits 0 with "Unable to find package: …"
+        // — the old code passed that through as packageName-only success.
+        if (r.exitCode != 0 || r.stdout.contains("Unable to find package")) {
+            return errEnvelope("PACKAGE_NOT_FOUND", failMessage(r, "dumpsys package $pkg"), args)
+        }
         val d = parseDumpsysPackage(r.stdout, pkg)
         return okEnvelope(d, args)
     }
@@ -250,11 +318,15 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
     private fun packagePath(pkg: String?, args: OffloadArgs): NativeOffloadResult {
         if (pkg.isNullOrBlank()) return errEnvelope("INVALID_ARGS", "package path <packageName>", args)
         val r = ShizukuManager.runProcess(arrayOf("pm", "path", pkg))
-        if (r.exitCode != 0) return errEnvelope("PACKAGE_NOT_FOUND", r.combined, args)
+        if (r.exitCode != 0) return errEnvelope("PACKAGE_NOT_FOUND", failMessage(r, "pm path $pkg"), args)
         val paths = r.stdout.lineSequence()
             .map { it.removePrefix("package:") }
             .filter { it.isNotBlank() }
             .toList()
+        // `pm path` prints nothing and exits 0 when the package is absent.
+        if (paths.isEmpty()) {
+            return errEnvelope("PACKAGE_NOT_FOUND", "$pkg is not installed for the current user (pm path returned no APK)", args)
+        }
         return if (args.get("format") == "json") okEnvelope(JSONArray(paths), args)
         else ok(paths.joinToString("\n") + "\n")
     }
@@ -341,11 +413,30 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
     }
 
     private fun activityStart(args: OffloadArgs): NativeOffloadResult {
+        // B1: accept both `am` short options (`-a`, `-n`, `-d`, `-c`, `-p`)
+        // and the long spellings. `-c` is a CATEGORY in am; the component is
+        // `-n`. The old code mapped `-c`/`--component` onto `-n`, which made
+        // `-c android.intent.category.LAUNCHER` start a component named after
+        // the category and fail with "No intent supplied".
+        val action = args.get("action", "a")
+        val data = args.get("data", "d")
+        val pkg = args.get("package", "p")
+        val component = args.get("component", "n")
+        val category = args.get("category", "c")
+        if (action == null && data == null && pkg == null && component == null) {
+            return errEnvelope(
+                "INVALID_ARGS",
+                "activity start needs an intent: -a/--action, -n/--component, " +
+                    "-d/--data or -p/--package.\n$ACTIVITY_START_USAGE",
+                args,
+            )
+        }
         val cmd = mutableListOf("am", "start", "-W")
-        args.get("action", "a")?.let { cmd.addAll(listOf("-a", it)) }
-        args.get("data", "d")?.let { cmd.addAll(listOf("-d", it)) }
-        args.get("package", "p")?.let { cmd.addAll(listOf("-p", it)) }
-        args.get("component", "c")?.let { cmd.addAll(listOf("-n", it)) }
+        action?.let { cmd.addAll(listOf("-a", it)) }
+        data?.let { cmd.addAll(listOf("-d", it)) }
+        category?.let { cmd.addAll(listOf("-c", it)) }
+        pkg?.let { cmd.addAll(listOf("-p", it)) }
+        component?.let { cmd.addAll(listOf("-n", it)) }
         args.get("user")?.let { cmd.addAll(listOf("--user", it)) }
         // P0 virtual display: `am start` natively accepts --display <id>
         // (the virtual display id from `android-vd-cli create`).
@@ -361,8 +452,26 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
             cmd.addAll(listOf("--ez", k, v))
         }
         val r = ShizukuManager.runProcess(cmd.toTypedArray(), timeoutMs = 15_000)
-        return if (r.exitCode == 0) okEnvelope(JSONObject().put("status", "started").put("output", r.stdout), args)
-        else errEnvelope("OPERATION_FAILED", failMessage(r), args)
+        return if (r.exitCode == 0) {
+            // `am start -W` prints "Status: ok" / "Error: ..." on stdout and
+            // still exits 0 for some failures — treat an explicit Error as a
+            // failure so callers do not get `ok:true` for a dead start.
+            if (r.stdout.contains("Error:")) {
+                errEnvelope("OPERATION_FAILED", sanitizeShellMessage(r.combined.ifBlank { r.stdout }), args)
+            } else {
+                okEnvelope(
+                    JSONObject()
+                        .put("status", "started")
+                        .put("action", action)
+                        .put("component", component)
+                        .put("displayId", args.getInt("display") ?: 0)
+                        .put("output", r.stdout.trim()),
+                    args,
+                )
+            }
+        } else {
+            errEnvelope("OPERATION_FAILED", failMessage(r, "am start"), args)
+        }
     }
 
     private fun activityForceStop(pkg: String?, args: OffloadArgs): NativeOffloadResult {
@@ -398,14 +507,16 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
     private fun activityTop(args: OffloadArgs): NativeOffloadResult {
         val r = ShizukuManager.runProcess(arrayOf("dumpsys", "activity", "activities"), timeoutMs = 6_000)
         if (r.exitCode != 0) return errEnvelope("OPERATION_FAILED", failMessage(r), args)
-        // Look for "topResumedActivity=ActivityRecord{... pkg/cls ...}"
-        val regex = Regex("""topResumedActivity=ActivityRecord\{[^ ]+ \d+ ([^/]+)/([^ ]+)""")
-        val m = regex.find(r.stdout)
-        val obj = if (m != null) {
-            JSONObject().put("packageName", m.groupValues[1]).put("activityName", m.groupValues[2])
-        } else {
-            JSONObject().put("packageName", "unknown").put("activityName", "unknown")
-        }
+        // M6: the record is `ActivityRecord{<hash> u<userId> pkg/cls t<task>}`.
+        // The old regex required a bare integer where `u0` sits, so it never
+        // matched on Android 12+ and always returned packageName=unknown.
+        val m = TOP_RESUMED_ACTIVITY.find(r.stdout) ?: RESUMED_ACTIVITY.find(r.stdout)
+            ?: return errEnvelope("NOT_FOUND", "no resumed activity (screen off, or no foreground app)", args)
+        val obj = JSONObject()
+            .put("packageName", m.groupValues[2])
+            .put("activityName", m.groupValues[3])
+            .put("userId", m.groupValues[1].toIntOrNull() ?: -1)
+            .put("source", if (m.groups[0]?.value?.startsWith("topResumed") == true) "topResumedActivity" else "mResumedActivity")
         return okEnvelope(obj, args)
     }
 
@@ -445,28 +556,137 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
     }
 
     private fun displaySet(args: OffloadArgs): NativeOffloadResult {
-        var ok = true
-        val results = JSONObject()
-        args.getInt("density")?.let {
-            val r = ShizukuManager.runProcess(arrayOf("wm", "density", it.toString()))
-            results.put("density", r.exitCode == 0)
-            ok = ok && r.exitCode == 0
+        val target = resolveDisplayTarget(args, requireForce = true) ?: return displayTargetError(args)
+        val w = args.getInt("width")
+        val h = args.getInt("height")
+        val density = args.getInt("density")
+        if (density == null && (w == null || h == null)) {
+            return errEnvelope("INVALID_ARGS", "display set needs --density and/or --width+--height.\n$DISPLAY_SET_USAGE", args)
         }
-        val w = args.getInt("width"); val h = args.getInt("height")
+        if ((w == null) != (h == null)) {
+            return errEnvelope("INVALID_ARGS", "display set --width and --height must be given together", args)
+        }
+        if ((w != null && w <= 0) || (h != null && h <= 0)) {
+            return errEnvelope("INVALID_ARGS", "display set: width/height must be positive (got ${w}x${h})", args)
+        }
+        if (density != null && density <= 0) {
+            return errEnvelope("INVALID_ARGS", "display set: density must be positive (got $density)", args)
+        }
+        val before = readDisplayMetrics(target)
+        val changes = JSONArray()
+        var failure: String? = null
+        if (density != null) {
+            val r = ShizukuManager.runProcess(arrayOf("wm", "density", "-d", target.toString(), density.toString()))
+            if (r.exitCode == 0) {
+                changes.put(JSONObject().put("field", "density").put("from", before.opt("density")).put("to", density))
+            } else {
+                failure = "density: ${sanitizeShellMessage(failMessage(r))}"
+            }
+        }
         if (w != null && h != null) {
-            val r = ShizukuManager.runProcess(arrayOf("wm", "size", "${w}x${h}"))
-            results.put("size", r.exitCode == 0)
-            ok = ok && r.exitCode == 0
+            val r = ShizukuManager.runProcess(arrayOf("wm", "size", "-d", target.toString(), "${w}x$h"))
+            if (r.exitCode == 0) {
+                changes.put(JSONObject().put("field", "size").put("from", before.opt("size")).put("to", "${w}x$h"))
+            } else {
+                failure = listOfNotNull(failure, "size: ${sanitizeShellMessage(failMessage(r))}").joinToString("; ")
+            }
         }
-        return if (ok) okEnvelope(results, args)
-        else errEnvelope("OPERATION_FAILED", "one or more `wm` calls failed: $results", args)
+        if (failure != null) return errEnvelope("OPERATION_FAILED", failure, args)
+        return okEnvelope(
+            JSONObject()
+                .put("displayId", target)
+                .put("changes", changes)
+                .put("before", before)
+                .put("after", readDisplayMetrics(target)),
+            args,
+        )
     }
 
     private fun displayReset(args: OffloadArgs): NativeOffloadResult {
-        val r1 = ShizukuManager.runProcess(arrayOf("wm", "size", "reset"))
-        val r2 = ShizukuManager.runProcess(arrayOf("wm", "density", "reset"))
-        return if (r1.exitCode == 0 && r2.exitCode == 0) okEnvelope(JSONObject().put("reset", true), args)
-        else errEnvelope("OPERATION_FAILED", "size:${r1.combined} density:${r2.combined}", args)
+        val target = resolveDisplayTarget(args) ?: return displayTargetError(args)
+        val before = readDisplayMetrics(target)
+        val r1 = ShizukuManager.runProcess(arrayOf("wm", "size", "-d", target.toString(), "reset"))
+        val r2 = ShizukuManager.runProcess(arrayOf("wm", "density", "-d", target.toString(), "reset"))
+        return if (r1.exitCode == 0 && r2.exitCode == 0) {
+            okEnvelope(
+                JSONObject()
+                    .put("displayId", target)
+                    .put("reset", true)
+                    .put("before", before)
+                    .put("after", readDisplayMetrics(target)),
+                args,
+            )
+        } else {
+            errEnvelope("OPERATION_FAILED", "size:${sanitizeShellMessage(failMessage(r1))} density:${sanitizeShellMessage(failMessage(r2))}", args)
+        }
+    }
+
+    /**
+     * M2: `wm size` / `wm density` without `-d` always rewrite display 0 —
+     * the phone's own panel. Resizing the main screen from an agent command
+     * can leave the UI unusable, so display 0 now needs an explicit --force.
+     */
+    private fun resolveDisplayTarget(args: OffloadArgs, requireForce: Boolean = false): Int? {
+        val target = args.getInt("display") ?: DEFAULT_DISPLAY_ID
+        if (target < 0) return null
+        if (!displayExists(target)) return null
+        // Only `set` needs the confirmation: `reset` is the recovery path for
+        // a bad override and must stay usable without --force.
+        if (requireForce && target == DEFAULT_DISPLAY_ID && !args.hasFlag("force")) return null
+        return target
+    }
+
+    private fun displayTargetError(args: OffloadArgs): NativeOffloadResult {
+        val target = args.getInt("display") ?: DEFAULT_DISPLAY_ID
+        if (target >= 0 && !displayExists(target)) {
+            return errEnvelope("DISPLAY_NOT_FOUND", "no display $target", args)
+        }
+        return errEnvelope(
+            "CONFIRMATION_REQUIRED",
+            "refusing to change display 0 (the phone's own screen) without --force. " +
+                "Pass --display <vd-id> to target a virtual display, or --force to accept the risk.",
+            args,
+        )
+    }
+
+    private fun displayExists(id: Int): Boolean {
+        if (id == DEFAULT_DISPLAY_ID) return true
+        if (MinisAgentDisplayManager.get(id) != null) return true
+        val dump = ShizukuManager.runProcess(arrayOf("dumpsys", "display"), timeoutMs = 6_000)
+        if (dump.exitCode == 0 && Regex("""(?:mDisplayId=|displayId=)\s*$id\b""").containsMatchIn(dump.stdout)) {
+            return true
+        }
+        // `wm size -d <id>` is read-only and exits non-zero for an unknown id.
+        val probe = ShizukuManager.runProcess(arrayOf("wm", "size", "-d", id.toString()), timeoutMs = 5_000)
+        return probe.exitCode == 0
+    }
+
+    /** `pm list users` is the authority here (names are not accepted by pm). */
+    private fun userExists(id: Int): Boolean {
+        val r = ShizukuManager.runProcess(arrayOf("pm", "list", "users"), timeoutMs = 6_000)
+        if (r.exitCode != 0) {
+            AppLogger.warning(TAG, "pm list users failed; skipping user check")
+            return true
+        }
+        return Regex("""UserInfo\{(\d+):""").findAll(r.stdout)
+            .any { it.groupValues[1].toIntOrNull() == id }
+    }
+
+    private fun readDisplayMetrics(id: Int): JSONObject {
+        val out = JSONObject()
+        val size = ShizukuManager.runProcess(arrayOf("wm", "size", "-d", id.toString()), timeoutMs = 5_000)
+        if (size.exitCode == 0) {
+            val override = Regex("""Override size:\s*(\d+x\d+)""").find(size.stdout)?.groupValues?.get(1)
+            val physical = Regex("""Physical size:\s*(\d+x\d+)""").find(size.stdout)?.groupValues?.get(1)
+            out.put("size", override ?: physical ?: JSONObject.NULL)
+        }
+        val density = ShizukuManager.runProcess(arrayOf("wm", "density", "-d", id.toString()), timeoutMs = 5_000)
+        if (density.exitCode == 0) {
+            val override = Regex("""Override density:\s*(\d+)""").find(density.stdout)?.groupValues?.get(1)
+            val physical = Regex("""Physical density:\s*(\d+)""").find(density.stdout)?.groupValues?.get(1)
+            out.put("density", (override ?: physical)?.toIntOrNull() ?: JSONObject.NULL)
+        }
+        return out
     }
 
     // ─── Group: settings ──────────────────────────────────────────────────
@@ -491,7 +711,16 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
         // T339: `settings get` returns exitCode=1 with empty stdout/stderr when the key
         // is missing from the namespace database. Don't pass an empty message through —
         // synthesize a useful one so callers see what went wrong.
-        if (r.exitCode == 0) return okEnvelope(JSONObject().put("key", key).put("value", r.stdout.trim()), args)
+        if (r.exitCode == 0) {
+            val raw = r.stdout.trim()
+            // `settings get` prints the literal string "null" for a missing
+            // key and still exits 0. Surface it as a real JSON null so
+            // `jq .value` sees null instead of the string "null".
+            if (raw == "null") {
+                return okEnvelope(JSONObject().put("key", key).put("value", JSONObject.NULL).put("exists", false), args)
+            }
+            return okEnvelope(JSONObject().put("key", key).put("value", raw).put("exists", true), args)
+        }
         // T343: branch the synthesized hint by exitCode — `settings` returns 1
         // for missing keys, 124 for our local timeout, 143 when something
         // SIGTERM'd the child, anything else is a generic privileged-shell
@@ -646,19 +875,57 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
 
     private fun networkStats(pkg: String?, args: OffloadArgs): NativeOffloadResult {
         if (pkg.isNullOrBlank()) return errEnvelope("INVALID_ARGS", "network stats <pkg>", args)
+        // M5: resolve the uid BEFORE the 10 s netstats dump. The old order
+        // called `dumpsys package` afterwards, and on HyperOS that second
+        // privileged call regularly came back empty → uid 0 → every byte
+        // counter read as zero.
+        val uid = pkgUid(pkg)
+        if (uid <= 0) {
+            return errEnvelope("PACKAGE_NOT_FOUND", "cannot resolve uid for $pkg (pm list packages / dumpsys package returned no userId)", args)
+        }
         // dumpsys netstats detail; surface the per-uid block.
         val r = ShizukuManager.runProcess(arrayOf("dumpsys", "netstats", "detail"), timeoutMs = 10_000)
         if (r.exitCode != 0) return errEnvelope("OPERATION_FAILED", failMessage(r), args)
-        val uid = pkgUid(pkg).toIntOrNull() ?: -1
         val (rx, tx) = parseNetstats(r.stdout, uid)
         val obj = JSONObject().put("package", pkg).put("uid", uid).put("rx_bytes", rx).put("tx_bytes", tx)
         return okEnvelope(obj, args)
     }
 
-    private fun pkgUid(pkg: String): String {
-        val r = ShizukuManager.runProcess(arrayOf("dumpsys", "package", pkg), timeoutMs = 6_000)
-        val m = Regex("""userId=(\d+)""").find(r.stdout)
-        return m?.groupValues?.get(1) ?: "0"
+    private fun pkgUid(pkg: String): Int {
+        // `pm list packages -U` is cheap and prints `package:<pkg> uid:<n>`.
+        val list = ShizukuManager.runProcess(arrayOf("pm", "list", "packages", "-U", pkg), timeoutMs = 6_000)
+        if (list.exitCode == 0) {
+            for (line in list.stdout.lineSequence()) {
+                val m = Regex("""package:(\S+)\s+uid:(\d+)""").find(line.trim())
+                if (m != null && m.groupValues[1] == pkg) return m.groupValues[2].toIntOrNull() ?: 0
+            }
+        }
+        val dump = ShizukuManager.runProcess(arrayOf("dumpsys", "package", pkg), timeoutMs = 8_000)
+        return Regex("""userId=(\d+)""").find(dump.stdout)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+    }
+
+    private fun packageExists(pkg: String): Boolean {
+        val r = ShizukuManager.runProcess(arrayOf("pm", "list", "packages", pkg), timeoutMs = 6_000)
+        if (r.exitCode != 0) {
+            // Fail open: a transient Shizuku hiccup must not turn a real
+            // package into PACKAGE_NOT_FOUND.
+            AppLogger.warning(TAG, "pm list packages $pkg failed; skipping existence check")
+            return true
+        }
+        return r.stdout.lineSequence().any { it.trim().removePrefix("package:") == pkg }
+    }
+
+    /**
+     * Best-effort slice of `dumpsys notification` for one app: from the
+     * `  <pkg> ...` header to the next header-shaped line. Returns null when
+     * the dump has no per-app headers, so callers can keep the old behaviour.
+     */
+    private fun sectionForPackage(dump: String, pkg: String): String? {
+        val header = Regex("""(?m)^\s{2,}${Regex.escape(pkg)}(?:\s|\(|:|$)""").find(dump) ?: return null
+        val rest = dump.substring(header.range.first)
+        val next = Regex("""(?m)^\s{2}[\w.]+(?:\s*\(uid=\d+\))?:\s*$""").find(rest.substringAfter('\n'))
+            ?: return rest
+        return rest.substring(0, next.range.first + 1)
     }
 
     // ─── Group: input ─────────────────────────────────────────────────────
@@ -799,15 +1066,24 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
         return when (sub) {
             "list" -> {
                 val pkg = rest.getOrNull(1) ?: return errEnvelope("INVALID_ARGS", "notification channel list <pkg>", args)
+                if (!packageExists(pkg)) {
+                    return errEnvelope("PACKAGE_NOT_FOUND", "$pkg is not installed for the current user", args)
+                }
                 val r = ShizukuManager.runProcess(arrayOf("dumpsys", "notification"), timeoutMs = 8_000)
                 if (r.exitCode != 0) return errEnvelope("OPERATION_FAILED", failMessage(r), args)
                 val arr = JSONArray()
                 val regex = Regex("""NotificationChannel\{.*?id=([^,]+).*?name=([^,]+).*?importance=(\d+)""")
-                for (m in regex.findAll(r.stdout)) {
+                // dumpsys groups channels under a per-app header. When such a
+                // header exists, only read that app's block; otherwise fall
+                // back to the whole dump (older layouts) instead of returning
+                // an empty list for a package that does have channels.
+                val scoped = sectionForPackage(r.stdout, pkg)
+                for (m in regex.findAll(scoped ?: r.stdout)) {
                     arr.put(JSONObject()
                         .put("id", m.groupValues[1])
                         .put("name", m.groupValues[2])
-                        .put("importance", m.groupValues[3].toIntOrNull() ?: -1))
+                        .put("importance", m.groupValues[3].toIntOrNull() ?: -1)
+                        .put("package", pkg))
                 }
                 okEnvelope(arr, args)
             }
@@ -898,7 +1174,33 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
             .put("androidVersion", android.os.Build.VERSION.RELEASE)
             .put("sdkInt", android.os.Build.VERSION.SDK_INT)
             .put("buildId", android.os.Build.ID)
+        val mem = readMemInfo()
+        if (mem != null) {
+            obj.put("total_memory_mb", mem.first)
+            obj.put("available_memory_mb", mem.second)
+            obj.put("memory_source", "proc/meminfo")
+        }
         return okEnvelope(obj, args)
+    }
+
+    /** Device-wide RAM from /proc/meminfo (world-readable from the app uid). */
+    private fun readMemInfo(): Pair<Long, Long>? {
+        val file = java.io.File("/proc/meminfo")
+        if (!file.canRead()) return null
+        var totalKb = 0L
+        var availKb = 0L
+        return try {
+            file.forEachLine { line ->
+                when {
+                    line.startsWith("MemTotal:") -> totalKb = line.filter { it.isDigit() }.toLongOrNull() ?: 0L
+                    line.startsWith("MemAvailable:") -> availKb = line.filter { it.isDigit() }.toLongOrNull() ?: 0L
+                }
+            }
+            if (totalKb <= 0) null else (totalKb / 1024) to (availKb / 1024)
+        } catch (t: Throwable) {
+            AppLogger.warning(TAG, "read /proc/meminfo failed: ${t.message}")
+            null
+        }
     }
 
     private fun deviceBattery(args: OffloadArgs): NativeOffloadResult {
@@ -1018,13 +1320,20 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
     }
 
     private fun parseNetstats(dump: String, uid: Int): Pair<Long, Long> {
-        if (uid < 0) return 0L to 0L
+        if (uid <= 0) return 0L to 0L
         var rx = 0L; var tx = 0L
-        // dumpsys netstats detail prints per-uid blocks: "uid=10042 ... rb=12345 tb=6789"
-        val regex = Regex("""uid=$uid\D[^\n]*rb=(\d+)[^\n]*tb=(\d+)""")
-        for (m in regex.findAll(dump)) {
-            rx += m.groupValues[1].toLongOrNull() ?: 0L
-            tx += m.groupValues[2].toLongOrNull() ?: 0L
+        // `dumpsys netstats detail` prints one stats line per uid/iface/set:
+        //   uid=10299 ... rb=12345 tb=6789      (older)
+        //   uid=10299 ... rxBytes=12345 txBytes=6789
+        // Sum every line that belongs to this uid instead of requiring both
+        // counters on one line.
+        val uidLine = Regex("""\buid=$uid\b""")
+        val rxRe = Regex("""\b(?:rb|rxBytes|rx_bytes)=(\d+)""")
+        val txRe = Regex("""\b(?:tb|txBytes|tx_bytes)=(\d+)""")
+        for (line in dump.lineSequence()) {
+            if (!uidLine.containsMatchIn(line)) continue
+            rxRe.find(line)?.groupValues?.get(1)?.toLongOrNull()?.let { rx += it }
+            txRe.find(line)?.groupValues?.get(1)?.toLongOrNull()?.let { tx += it }
         }
         return rx to tx
     }
@@ -1055,7 +1364,7 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
      * — the synthesized fallback keeps the original command context in view.
      */
     private fun failMessage(r: ShizukuManager.ProcessResult, context: String): String =
-        r.combined.ifBlank { "$context failed (exitCode=${r.exitCode})" }
+        sanitizeShellMessage(r.combined.ifBlank { "$context failed (exitCode=${r.exitCode})" })
 
     /**
      * T343 overload: when no specific command context is available, still
@@ -1064,13 +1373,26 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
      * combo was the surface symptom of the runProcess reflection bug).
      */
     private fun failMessage(r: ShizukuManager.ProcessResult): String =
-        r.combined.ifBlank {
+        sanitizeShellMessage(r.combined.ifBlank {
             when (r.exitCode) {
                 124 -> "command timed out (exitCode=124); raise --timeout-ms or check Shizuku service health."
                 143 -> "command was killed (SIGTERM/exitCode=143); privileged process destroyed mid-flight."
                 else -> "command failed (exitCode=${r.exitCode})"
             }
-        }
+        })
+
+    /**
+     * B1: `am` failures print a Java stack trace to stderr. The agent only
+     * needs the exception line; frame lines (`\tat com.android…`) are noise
+     * and used to leak into `error.message`.
+     */
+    private fun sanitizeShellMessage(text: String): String {
+        val kept = text.lineSequence()
+            .filterNot { FRAME_LINE.matches(it) }
+            .joinToString("\n")
+            .trim()
+        return kept.ifBlank { text.trim() }
+    }
 
     private fun errEnvelope(code: String, message: String, args: OffloadArgs): NativeOffloadResult {
         val obj = JSONObject().put("ok", false).put(
@@ -1079,11 +1401,72 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
         )
         val body = OffloadOutput.formatBody(obj.toString(2), args)
         AppLogger.warning(TAG, "$code: $message")
-        return NativeOffloadResult(1, body + "\n")
+        // M4: bad arguments exit 2, runtime failures exit 1.
+        val exit = if (code in ARG_ERROR_CODES) EXIT_INVALID_ARGS else 1
+        return NativeOffloadResult(exit, body + "\n")
     }
 
     companion object {
         private const val TAG = "ShizukuOffload"
+
+        /** M4: 0 success, 2 bad arguments, 1 runtime failure. */
+        private const val EXIT_INVALID_ARGS = 2
+        private const val DEFAULT_DISPLAY_ID = 0
+
+        private val ARG_ERROR_CODES = setOf(
+            "INVALID_ARGS", "DISPLAY_NOT_FOUND", "USER_NOT_FOUND",
+            "PACKAGE_NOT_FOUND", "CONFIRMATION_REQUIRED",
+        )
+
+        /** Options that take a value when written with a single dash (`am` style). */
+        private val SHORT_VALUE_FLAGS = setOf("a", "d", "p", "n", "c", "u")
+
+        private val FRAME_LINE = Regex("""^\s*at [\w.$]+\([^)]*\)\s*$""")
+
+        /**
+         * M3: union allowlist of every flag this CLI documents anywhere.
+         * Deliberately a union, not per-subcommand: it catches typos and
+         * invented flags without rejecting a valid flag used one level up.
+         */
+        private val KNOWN_FLAGS = setOf(
+            "help", "h", "compact", "q", "quiet",
+            // package / permission
+            "system", "third-party", "3", "disabled", "filter", "format",
+            "replace", "r", "downgrade", "grant-permissions", "keep-data", "k",
+            "granted", "denied", "dangerous", "cache-only",
+            // activity / input
+            "action", "a", "data", "d", "package", "p", "component", "n",
+            "category", "c", "user", "display", "extra-string", "extra-int",
+            "extra-bool", "W", "duration", "long-press",
+            // display
+            "width", "height", "density", "force",
+            // settings / network
+            "prefix", "background", "wifi", "all",
+            // notification
+            "id", "block", "unblock", "importance",
+            // file / device / exec
+            "long", "l", "recursive", "top", "timeout-ms",
+            // user
+            "managed-profile", "guest",
+        )
+        private val TOP_RESUMED_ACTIVITY =
+            Regex("""topResumedActivity=ActivityRecord\{\S+ u(\d+) ([^/\s]+)/([^\s}]+)""")
+        private val RESUMED_ACTIVITY =
+            Regex("""mResumedActivity=ActivityRecord\{\S+ u(\d+) ([^/\s]+)/([^\s}]+)""")
+
+        private const val ACTIVITY_START_USAGE = """
+  activity start -n <pkg>/<cls> [--display N]
+  activity start -a <action> [-d <uri>] [-c <category>] [-p <pkg>] [--display N]
+  Flags: -a/--action, -n/--component (NOT -c), -c/--category, -d/--data,
+         -p/--package, --user N, --display N, --extra-string/--extra-int/--extra-bool k=v
+"""
+
+        private const val DISPLAY_SET_USAGE = """
+  display set --display <id> [--width W --height H] [--density D] [--force]
+    --display defaults to 0 (the phone's own screen) and requires --force.
+    `wm size`/`wm density` without -d always rewrite display 0.
+  display reset --display <id> [--force]
+"""
 
         private const val HELP = """android-shizuku-cli — privileged Android system control via Shizuku.
 

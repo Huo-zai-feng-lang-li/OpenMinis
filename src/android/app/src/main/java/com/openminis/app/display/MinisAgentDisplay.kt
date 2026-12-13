@@ -70,6 +70,16 @@ private const val PREVIEW_SHORT_SIDE = 360
 private const val SETTLED_MAX_MEAN_DIFF = 4
 
 /**
+ * AOSP `Display.DEFAULT_DISPLAY_GROUP`. Displays in the phone's own group
+ * sleep and lock with the main screen, so an agent display must never be in
+ * it.
+ */
+internal const val DEFAULT_DISPLAY_GROUP = -1
+
+/** Sentinel: the ROM would not tell us the group (hidden-API reflection). */
+internal const val DISPLAY_GROUP_UNREADABLE = Int.MIN_VALUE
+
+/**
  * What the app sees from an agent virtual display, no matter who owns it:
  * the P0 in-process owner ([MinisAgentDisplay], uid = app) or the M1 Shizuku
  * shell host ([MinisShellAgentDisplay], uid 2000). `android-vd-cli` talks
@@ -91,7 +101,11 @@ interface AgentDisplayApi : AutoCloseable {
      * as the fact would hide that.
      */
     val trusted: Boolean
-    /** DisplayInfo.displayGroupId; 0 = shared with the main screen (would sleep/lock with it). */
+    /**
+     * DisplayInfo.displayGroupId. A private group is > 0; [DEFAULT_DISPLAY_GROUP]
+     * (-1) means it is shared with the main screen (would sleep/lock with it).
+     * [DISPLAY_GROUP_UNREADABLE] when the ROM hides the field.
+     */
     val displayGroupId: Int
     /** Display.STATE_* (ON/OFF/DOZE/…). */
     val displayState: Int
@@ -466,6 +480,8 @@ class MinisShellAgentDisplay internal constructor(
     override val bufferWidth: Int,
     override val bufferHeight: Int,
     override val dpi: Int,
+    /** Group the shell host read for this display; see [DISPLAY_GROUP_UNREADABLE]. */
+    private val authoritativeGroup: Int = DISPLAY_GROUP_UNREADABLE,
 ) : AgentDisplayApi {
 
     override val flags: Int = VdFlags.displayFlags(Build.VERSION.SDK_INT, trusted = true)
@@ -476,7 +492,12 @@ class MinisShellAgentDisplay internal constructor(
      */
     override val trusted: Boolean
         get() = VdDisplayInfo.isTrusted(displayManager, displayId) ?: false
-    override val displayGroupId: Int get() = VdDisplayInfo.groupOf(displayId)
+    // Read by the shell host (shell uid), where the hidden field is visible.
+    // Falling back to our own reflection would resurrect the B3 sentinel
+    // collision: -1 (default group) vs "unreadable".
+    override val displayGroupId: Int
+        get() = authoritativeGroup.takeUnless { it == DISPLAY_GROUP_UNREADABLE }
+            ?: VdDisplayInfo.groupOf(displayId)
     override val displayState: Int get() = VdDisplayInfo.stateOf(displayManager, displayId)
     override val createdWallMs: Long = System.currentTimeMillis()
 
@@ -761,14 +782,21 @@ internal object VdDisplayInfo {
         return (d.flags and VdFlags.DISPLAY_FLAG_TRUSTED) != 0
     }
 
-    /** DisplayInfo.displayGroupId (hidden field); -1 when unreadable. */
-    fun groupOf(displayId: Int): Int = runCatching {
+    /**
+     * DisplayInfo.displayGroupId (hidden field). Null when the field cannot
+     * be read. -1 is NOT "unreadable" — AOSP's DEFAULT_DISPLAY_GROUP is -1,
+     * so collapsing both into -1 made every private display look shared.
+     */
+    fun groupOfOrNull(displayId: Int): Int? = runCatching {
         val global = Class.forName("android.hardware.display.DisplayManagerGlobal")
             .getMethod("getInstance").invoke(null)!!
         val info = global.javaClass.getMethod("getDisplayInfo", Int::class.javaPrimitiveType!!)
             .invoke(global, displayId)!!
         info.javaClass.getField("displayGroupId").getInt(info)
-    }.getOrDefault(-1)
+    }.getOrNull()
+
+    /** Legacy callers that only need "shared vs not"; see [groupOfOrNull]. */
+    fun groupOf(displayId: Int): Int = groupOfOrNull(displayId) ?: DISPLAY_GROUP_UNREADABLE
 
     fun stateOf(dm: DisplayManager?, displayId: Int): Int =
         runCatching { dm?.getDisplay(displayId)?.state }.getOrNull() ?: Display.STATE_UNKNOWN
@@ -783,6 +811,13 @@ object MinisAgentDisplayManager {
 
     private const val TAG = "VdDisplay"
     private const val NAME_PREFIX = "minis-vd"
+
+    // MINOR ⑨: surface bounds, enforced before any framebuffer allocation.
+    private const val MIN_SIDE_PX = 320
+    private const val MAX_SIDE_PX = 4096
+    private const val MAX_PIXELS = 8_294_400L // 3840x2160
+    private const val MIN_DPI = 120
+    private const val MAX_DPI = 640
 
     /**
      * AOSP guards OWN_DISPLAY_GROUP with this permission (see
@@ -827,13 +862,13 @@ object MinisAgentDisplayManager {
      * that pass it get "same-screen, only one live" semantics via
      * [releaseOtherSessions] / [releaseSession] on session switch/teardown.
      *
-     * Creation never accepts a display in displayGroupId 0. A plain app
+     * Creation never accepts a display in the default group. A plain app
      * uid cannot hold ADD_TRUSTED_DISPLAY (which gates OWN_DISPLAY_GROUP),
      * so the in-process branch is skipped unless the build is privileged;
      * otherwise the display is owned by the Shizuku shell host (uid 2000).
      * The shell host tries TRUSTED + OWN_DISPLAY_GROUP + ALWAYS_UNLOCKED and
      * may downgrade only the TRUSTED/OWN_FOCUS bits — never the group. A
-     * group-0 result is released and reported as DISPLAY_GROUP_UNSHARED
+     * non-private result is released and reported as SHELL_CREATION_FAILED
      * instead of being registered (it would sleep with the main screen).
      */
     fun create(
@@ -851,8 +886,28 @@ object MinisAgentDisplayManager {
         val w = width ?: metrics.widthPixels.takeIf { it > 0 } ?: 1080
         val h = height ?: metrics.heightPixels.takeIf { it > 0 } ?: 2340
         val d = dpi ?: metrics.densityDpi.takeIf { it > 0 } ?: 420
-        if (w < 320 || h < 320) {
-            return VdCreateResult.Failed("INVALID_ARGS", "width/height must be at least 320px (got ${w}x$h)")
+        // MINOR ⑨: an upper bound is as necessary as the lower one — a
+        // 40000x10000 request used to allocate a 1.6 GB framebuffer pair and
+        // fail somewhere deep in the graphics stack. Keep both messages
+        // explicit; `create 100x100` must keep failing with INVALID_ARGS.
+        if (w < MIN_SIDE_PX || h < MIN_SIDE_PX) {
+            return VdCreateResult.Failed(
+                "INVALID_ARGS",
+                "width/height must be at least ${MIN_SIDE_PX}px (got ${w}x$h)",
+            )
+        }
+        if (w > MAX_SIDE_PX || h > MAX_SIDE_PX || w.toLong() * h.toLong() > MAX_PIXELS) {
+            return VdCreateResult.Failed(
+                "INVALID_ARGS",
+                "width/height too large: ${w}x$h (max ${MAX_SIDE_PX}px per side, " +
+                    "${MAX_PIXELS / 1_000_000} MP total; got ${w.toLong() * h / 1_000_000} MP)",
+            )
+        }
+        if (d < MIN_DPI || d > MAX_DPI) {
+            return VdCreateResult.Failed(
+                "INVALID_ARGS",
+                "dpi must be between $MIN_DPI and $MAX_DPI (got $d)",
+            )
         }
 
         val name = "$NAME_PREFIX-${System.currentTimeMillis()}"
@@ -860,15 +915,16 @@ object MinisAgentDisplayManager {
 
         // A plain app uid cannot hold ADD_TRUSTED_DISPLAY, and
         // OWN_DISPLAY_GROUP is gated by that same permission. Creating an
-        // untrusted display here would "succeed" into displayGroupId 0 and
+        // untrusted display here would land in the default display group and
         // then silently inherit the main screen's power/lock state — the
         // observed B8 failure. Do not create that display at all: go
         // straight to the shell host, which can own a real group.
         //
         // API < 33 is the one exception: OWN_DISPLAY_GROUP does not exist
-        // there, so group 0 is the only thing the framework can produce.
-        // Keep the legacy in-process display (foreground-only; the envelope
-        // reports backgroundSafe=false) instead of breaking those devices.
+        // there, so the default group is the only thing the framework can
+        // produce. Keep the legacy in-process display (foreground-only; the
+        // envelope reports backgroundSafe=false) instead of breaking those
+        // devices.
         val sdk = Build.VERSION.SDK_INT
         val canOwnGroup = VdFlags.supportsOwnDisplayGroup(sdk)
         val canTrust = context.checkSelfPermission(PERM_ADD_TRUSTED_DISPLAY) ==
@@ -877,7 +933,7 @@ object MinisAgentDisplayManager {
             return shellFallback(
                 context, name, reader, w, h, d, ownerSession,
                 "app uid ${android.os.Process.myUid()} lacks $PERM_ADD_TRUSTED_DISPLAY; " +
-                    "an in-process display would land in displayGroupId 0 and sleep with the main screen",
+                    "an in-process display would land in the default display group and sleep with the main screen",
             )
         }
 
@@ -893,19 +949,20 @@ object MinisAgentDisplayManager {
         }
 
         val createdGroup = VdDisplayInfo.groupOf(virtualDisplay.display.displayId)
-        if (canOwnGroup && createdGroup == 0) {
+        // A readable non-positive group means the framework put us in the
+        // default (phone) group, so the display would sleep/lock with the
+        // main screen. UNREADABLE is not evidence either way: keep it and
+        // let the envelope report the sentinel.
+        if (canOwnGroup && createdGroup != DISPLAY_GROUP_UNREADABLE && createdGroup <= 0) {
             virtualDisplay.release()
             drainReader(reader)
             return shellFallback(
                 context, name, reader, w, h, d, ownerSession,
-                "in-process display landed in displayGroupId=0 " +
-                    "(must be >0; 0 shares the main screen's power/lock state)",
+                "in-process display landed in displayGroupId=$createdGroup " +
+                    "(must be >0; the default group shares the main screen's power/lock state)",
             )
         }
-        // -1 means the hidden field is unreadable on this ROM; the
-        // ADD_TRUSTED_DISPLAY check above still guarantees own-group flags
-        // were accepted, so do not reject a possibly-good display here.
-        if (canOwnGroup && createdGroup < 0) {
+        if (canOwnGroup && createdGroup == DISPLAY_GROUP_UNREADABLE) {
             AppLogger.warning(TAG, "displayGroupId unreadable; keeping the display")
         } else if (!canOwnGroup) {
             AppLogger.info(TAG, "API $sdk has no OWN_DISPLAY_GROUP; display is foreground-only")
@@ -970,29 +1027,33 @@ object MinisAgentDisplayManager {
                     "+ Minis authorized in Shizuku — see docs/virtual-display-M1.md.",
             )
         }
-        // The host verifies this too; double-check on the app side because a
-        // group-0 display is worse than no display (it looks alive, then goes
-        // black the moment the user locks the phone). Never register it.
-        // API < 33 has no OWN_DISPLAY_GROUP at all, so group 0 is expected
-        // there (foreground-only) and is not grounds for refusing.
-        // -1 means the hidden field is unreadable here: the host already
-        // validated the group before returning the id, so only a definite 0
-        // is grounds for refusing.
-        val group = VdDisplayInfo.groupOf(shellId)
-        if (VdFlags.supportsOwnDisplayGroup(Build.VERSION.SDK_INT) && group == 0) {
+        // B3: judge the group by what the HOST read, not by our reflection.
+        // DisplayInfo.displayGroupId is a hidden field; the app process gets
+        // "unreadable" on many ROMs and that sentinel used to collide with
+        // AOSP DEFAULT_DISPLAY_GROUP (-1), so every private display looked
+        // shared. The host runs as shell uid, where the field is readable.
+        // API < 33 has no OWN_DISPLAY_GROUP at all, so a shared group is
+        // expected there (foreground-only) and is not grounds for refusing.
+        val group = MinisShellClient.displayGroupId(shellId)
+        if (VdFlags.supportsOwnDisplayGroup(Build.VERSION.SDK_INT) && (group == null || group <= 0)) {
             MinisShellClient.releaseDisplay(shellId)
             reader.close()
+            val observed = group?.let { "displayGroupId=$it" } ?: "displayGroupId unreadable"
             return VdCreateResult.Failed(
-                "DISPLAY_GROUP_UNSHARED",
-                "The shell host created display $shellId in displayGroupId=0; a group-0 display " +
-                    "shares the main screen's power/lock state and cannot render in the background. " +
-                    "Refused to register it. Check that Shizuku runs as shell uid 2000 and holds " +
-                    "ADD_TRUSTED_DISPLAY (ADD_ALWAYS_UNLOCKED_DISPLAY is optional: it only removes " +
-                    "the keyguard from the virtual display).",
+                "SHELL_CREATION_FAILED",
+                "The shell host created display $shellId but its display group is not private " +
+                    "($observed). Displays in the default group share the main screen's power/lock " +
+                    "state and cannot render in the background, so it was released instead of " +
+                    "registered. The host refuses primary-group displays before returning an id; " +
+                    "if this persists the ROM is downgrading the request — check that Shizuku runs " +
+                    "as shell uid 2000 and holds ADD_TRUSTED_DISPLAY.",
             )
         }
-        if (group < 0) AppLogger.warning(TAG, "shell displayGroupId unreadable; host already checked it")
-        val display = MinisShellAgentDisplay(context, reader, shellId, name, w, h, d)
+        if (group == null) AppLogger.warning(TAG, "shell displayGroupId unreadable; host already checked it")
+        val display = MinisShellAgentDisplay(
+            context, reader, shellId, name, w, h, d,
+            authoritativeGroup = group ?: DISPLAY_GROUP_UNREADABLE,
+        )
         // Keep-awake for a shell-owned OWN_DISPLAY_GROUP display lives INSIDE
         // the host process (its own DisplayAwake port); the local one would
         // report user activity for a display it does not own.
@@ -1338,8 +1399,8 @@ private class VdAwake(private val poke: (Int) -> Boolean) {
         const val PERIOD_MS = 4_000L
         // PowerManager.USER_ACTIVITY_EVENT_TOUCH
         const val EVENT_TOUCH = 2
-        // Display.DEFAULT_DISPLAY_GROUP (hidden constant)
-        const val DEFAULT_DISPLAY_GROUP = 0
+        // Display.DEFAULT_DISPLAY_GROUP (hidden constant) is -1, not 0.
+        const val DEFAULT_DISPLAY_GROUP = -1
 
         /**
          * The per-display `userActivity(int displayId, long time, int event, int flags)`

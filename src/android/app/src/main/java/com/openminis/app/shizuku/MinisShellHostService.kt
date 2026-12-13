@@ -145,6 +145,11 @@ class MinisShellHostService : IMinisShell.Stub {
         delegate.noteLaunched(displayId, packageName, userId)
     }
 
+    override fun displayGroupId(displayId: Int): Int {
+        requireCaller()
+        return delegate.displayGroupId(displayId)
+    }
+
     override fun lastCreateError(): String? {
         requireCaller()
         return delegate.lastCreateError()
@@ -402,6 +407,16 @@ internal class MinisShellDisplay(
     fun lastCreateError(): String? = createError
 
     fun launchedUser(displayId: Int): Int = lastLaunched[displayId]?.second ?: -1
+
+    /**
+     * B3: the group id the APP asked for, read here where hidden-API
+     * reflection is allowed. [GROUP_UNREADABLE] when the display is not ours
+     * or the ROM hides DisplayInfo.displayGroupId even from shell uid.
+     */
+    fun displayGroupId(displayId: Int): Int {
+        if (!ownDisplay(displayId)) return GROUP_UNREADABLE
+        return displayGroup(displayId) ?: GROUP_UNREADABLE
+    }
 
     /**
      * `run`/`launch` use `am start` rather than [startAppInUser], so the host
@@ -1122,6 +1137,9 @@ internal class MinisShellDisplay(
 
     companion object {
         private const val TAG = "MinisShell"
+
+        /** "The group id could not be read" — distinct from -1 (default group). */
+        const val GROUP_UNREADABLE = Int.MIN_VALUE
 
         /** Required for TRUSTED and (independently) for OWN_DISPLAY_GROUP. */
         private const val PERM_ADD_TRUSTED_DISPLAY = "android.permission.ADD_TRUSTED_DISPLAY"

@@ -56,7 +56,7 @@ class DeviceOffloadHandler(private val context: Context) : NativeOffloadHandler 
         val runtime = Runtime.getRuntime()
         val manufacturer = Build.MANUFACTURER.orFallback(Build.BRAND.orFallback("unknown"))
         val model = Build.MODEL.orFallback(Build.DEVICE.orFallback(Build.PRODUCT.orFallback("unknown")))
-        return JSONObject()
+        val json = JSONObject()
             .put("manufacturer", manufacturer)
             .put("model", model)
             .put("brand", Build.BRAND.orFallback("unknown"))
@@ -69,9 +69,36 @@ class DeviceOffloadHandler(private val context: Context) : NativeOffloadHandler 
             .put("hardware", Build.HARDWARE.orFallback("unknown"))
             .put("supported_abis", runCatching { Build.SUPPORTED_ABIS.joinToString(", ") }.getOrDefault(""))
             .put("available_processors", runtime.availableProcessors())
-            .put("total_memory_mb", runtime.totalMemory() / (1024 * 1024))
-            .put("free_memory_mb", runtime.freeMemory() / (1024 * 1024))
-            .put("max_memory_mb", runtime.maxMemory() / (1024 * 1024))
+        // MINOR ⑬: Runtime.totalMemory() is the JVM heap (80 MB), not the
+        // phone's RAM (11.4 GB on the Fold 4). Report device-wide figures from
+        // /proc/meminfo and keep the heap numbers under explicit process names.
+        val mem = readDeviceMemory()
+        if (mem != null) {
+            json.put("total_memory_mb", mem.first)
+                .put("available_memory_mb", mem.second)
+                .put("memory_source", "proc/meminfo")
+        }
+        return json
+            .put("process_heap_total_mb", runtime.totalMemory() / (1024 * 1024))
+            .put("process_heap_free_mb", runtime.freeMemory() / (1024 * 1024))
+            .put("process_heap_max_mb", runtime.maxMemory() / (1024 * 1024))
+    }
+
+    /** (MemTotal MB, MemAvailable MB) from /proc/meminfo; null when unreadable. */
+    private fun readDeviceMemory(): Pair<Long, Long>? {
+        return try {
+            var totalKb = 0L
+            var availKb = 0L
+            File("/proc/meminfo").forEachLine { line ->
+                when {
+                    line.startsWith("MemTotal:") -> totalKb = line.filter { it.isDigit() }.toLongOrNull() ?: 0L
+                    line.startsWith("MemAvailable:") -> availKb = line.filter { it.isDigit() }.toLongOrNull() ?: 0L
+                }
+            }
+            if (totalKb <= 0) null else (totalKb / 1024) to (availKb / 1024)
+        } catch (t: Throwable) {
+            null
+        }
     }
 
     private fun batteryInfo(): JSONObject {
@@ -124,17 +151,22 @@ class DeviceOffloadHandler(private val context: Context) : NativeOffloadHandler 
             val s = StatFs(Environment.getDataDirectory().path)
             val total = s.totalBytes
             val free = s.availableBytes
-            json.put("internal_total_gb", String.format("%.1f", total / 1e9))
-                .put("internal_free_gb", String.format("%.1f", free / 1e9))
-                .put("internal_used_gb", String.format("%.1f", (total - free) / 1e9))
+            // MINOR ⑬: battery numbers were numeric while storage numbers were
+            // pre-formatted strings, so a caller had to branch on type. Emit
+            // doubles rounded to 0.1 GB.
+            json.put("internal_total_gb", round1(total / 1e9))
+                .put("internal_free_gb", round1(free / 1e9))
+                .put("internal_used_gb", round1((total - free) / 1e9))
                 .put("note", "Active partition only; Huawei PrivateSpace / Xiaomi Second Space figures reflect the currently unlocked container.")
         } catch (e: Throwable) {
             json.put("error", e.message ?: "StatFs unavailable")
         }
-        json.put("app_data_mb", String.format("%.1f", dirSize(context.filesDir) / 1e6))
-            .put("app_cache_mb", String.format("%.1f", dirSize(context.cacheDir) / 1e6))
+        json.put("app_data_mb", round1(dirSize(context.filesDir) / 1e6))
+            .put("app_cache_mb", round1(dirSize(context.cacheDir) / 1e6))
         return json
     }
+
+    private fun round1(v: Double): Double = Math.round(v * 10.0) / 10.0
 
     /**
      * [T-android-storage-symlink-inflation] Fourth copy of the sizing walk,

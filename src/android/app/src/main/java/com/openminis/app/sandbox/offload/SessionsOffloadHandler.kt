@@ -83,9 +83,12 @@ class SessionsOffloadHandler(
                         "Unknown command '$sub'. Valid: list, search, messages, status, update, groups. " +
                             "Use --help for details.",
                     )
+                    // M4: the payload must be a single JSON document. The help
+                    // text used to be concatenated after the envelope, which
+                    // made the reply unparseable for every JSON consumer.
                     NativeOffloadResult(
                         EXIT_INVALID_ARGS,
-                        OffloadOutput.formatBody(err.toString(2), args) + "\n" + HELP_TEXT,
+                        OffloadOutput.formatBody(err.toString(2), args) + "\n",
                     )
                 }
             }
@@ -158,7 +161,7 @@ class SessionsOffloadHandler(
             )
             return NativeOffloadResult(
                 EXIT_INVALID_ARGS,
-                OffloadOutput.formatBody(err.toString(2), args) + "\n" + HELP_TEXT,
+                OffloadOutput.formatBody(err.toString(2), args) + "\n",
             )
         }
         val ids = parseIds(args)
@@ -195,7 +198,7 @@ class SessionsOffloadHandler(
                 )
                 return NativeOffloadResult(
                     EXIT_INVALID_ARGS,
-                    OffloadOutput.formatBody(err.toString(2), args) + "\n" + HELP_TEXT,
+                    OffloadOutput.formatBody(err.toString(2), args) + "\n",
                 )
             }
         val limit = parseLimit(args)
@@ -277,13 +280,13 @@ class SessionsOffloadHandler(
                 val err = errorEnvelope("status", "INVALID_ARGS", "--id <session_id> is required for status.")
                 return NativeOffloadResult(
                     EXIT_INVALID_ARGS,
-                    OffloadOutput.formatBody(err.toString(2), args) + "\n" + HELP_TEXT,
+                    OffloadOutput.formatBody(err.toString(2), args) + "\n",
                 )
             }
         val (session, rows) = runBlocking { repo.getSession(sessionId) to repo.loadMessages(sessionId) }
         if (session == null) {
             val err = errorEnvelope("status", "session_not_found", "No session with id $sessionId.")
-            err.getJSONObject("data").put("session_id", sessionId)
+            err.getJSONObject("error").put("session_id", sessionId)
             return NativeOffloadResult(1, OffloadOutput.formatBody(err.toString(2), args) + "\n")
         }
         val running = isRunning(sessionId)
@@ -517,12 +520,20 @@ class SessionsOffloadHandler(
         )
     }
 
+    /**
+     * M4: errors live at the top level (`error.code` / `error.message`) like
+     * every other CLI. They used to hide under `data.error`, so a generic
+     * `jq '.error'` saw null and the envelope looked like a success body.
+     */
     private fun errorEnvelope(action: String, code: String, msg: String): JSONObject {
         return JSONObject()
             .put("ok", false)
             .put("tool", TOOL_NAME)
             .put("action", action)
-            .put("data", JSONObject().put("error", code).put("message", msg))
+            .put(
+                "error",
+                JSONObject().put("code", code).put("message", msg),
+            )
     }
 
     companion object {

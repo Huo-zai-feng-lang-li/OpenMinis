@@ -189,6 +189,23 @@ object ConfigBridge {
                 )
             } else if (terms.isNotEmpty()) {
                 out.put("value", ConfigValue.Arr(postFilter).jsonString())
+                // MINOR ⑯: a filtered response that fits one page used to
+                // omit pagination/agent_hint, so callers could not tell
+                // "everything matched" from "a page was cut". Report the
+                // single implicit page explicitly.
+                out.put("pagination", JSONObject().apply {
+                    put("page", 1)
+                    put("page_size", maxOf(1, postFilterCount))
+                    put("total", postFilterCount)
+                    put("total_pages", 1)
+                    put("has_next", false)
+                    put("has_prev", false)
+                })
+                out.put(
+                    "agent_hint",
+                    "All $postFilterCount match(es) returned in one page; " +
+                        "use --page-size/--page to page a larger result set.",
+                )
             }
         } else if (terms.isNotEmpty()) {
             // Scalar value with filter — pass-or-null.

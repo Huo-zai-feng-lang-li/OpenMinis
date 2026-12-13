@@ -12,7 +12,9 @@ import com.openminis.app.accessibility.AccessibilityRecoveryManager
 import com.openminis.app.accessibility.MinisAccessibilityService
 import com.openminis.app.accessibility.NodeRegistry
 import com.openminis.app.accessibility.RestrictedSettingsManager
+import com.openminis.app.display.MinisAgentDisplayManager
 import com.openminis.app.logging.AppLogger
+import com.openminis.app.offload.ShizukuManager
 import com.openminis.app.sandbox.NativeOffloadHandler
 import com.openminis.app.sandbox.NativeOffloadRequest
 import com.openminis.app.sandbox.NativeOffloadResult
@@ -80,43 +82,114 @@ Use --compact to emit on a single line; --quiet to strip the envelope.
 First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
 """
         private const val SERVICE_HELP = "service status | ping\n"
-        private const val UI_HELP = """ui dump | find | info | node | screenshot | displays
+        private const val UI_HELP = """ui — inspect the accessibility tree.
 
-  Common:
-    --display <int>            Display id to scope the command to (default 0
-                               = default display). Accepts dump, find, info,
-                               and screenshot. With a non-zero value the roots
-                               come from `svc.rootsForDisplay(id)` (P0 virtual
-                               display), i.e. only windows the a11y service
-                               can see on that display.
+  ui dump [--display N] [--depth N] [--visible-only true|false] [--compact]
+      Whole tree of one display. Output: {displayId, count, nodes[]}.
+      node.nodeId is stable across dump/find for an unchanged node, so ids
+      from a dump can be passed straight to `tap node` / `ui node`.
 
-  ui displays                  List every display (system + virtual) with how
-                               many a11y-visible windows sit on each.
-    outputs [{displayId, name, width, height, a11yWindows, focused}]
+  ui find <text> [--display N] [--contains] [--limit N] [--index N]
+      Nodes whose text OR contentDescription contains <text> (case-insensitive),
+      scoped to --display. Also accepts --text/--text-contains/--desc/--id/
+      --class/--package and the clickable/editable/scrollable/checked/enabled
+      filters. Requires a query; `ui dump` is the whole-tree command.
+      Output: {displayId, query, count, data[]}.
 
-  ui screenshot                Capture a system-wide screenshot via
-                               AccessibilityService.takeScreenshot (API 30+).
-    --scale <float>            Scale factor applied to the captured bitmap
-                               (default 0.5; e.g. 1.0 = native, 0.25 = quarter).
-    --display <int>            Display id to capture (default 0 = default).
-    --inline | -b              Return base64 PNG inline instead of writing
-                               to a file. Otherwise the PNG is written to
-                               /var/minis/attachments/screenshots/a11y_<ts>.png
-                               and the reply carries `path` (that Linux path,
-                               ready for read_image), `minis_url`
-                               (minis://attachments/screenshots/<file>) and
-                               `host_path` (the Android-side path, for
-                               debugging only — tools cannot read it).
+  ui info [--display N]   Foreground package/activity + window list.
+  ui node <nodeId> [--children] [--ancestors]
+      One node by id, optionally with its direct children / ancestors.
+  ui screenshot [--display N] [--scale F] [--inline|-b]
+      API 30+ screenshot; writes to /var/minis/attachments/screenshots/.
+  ui displays
+      Every display (system + virtual) and how many a11y windows it has.
+      outputs [{displayId, name, width, height, a11yWindows, focused}]
+
+  Common flags: --display <int> (default 0), --compact, --quiet.
 """
-        private const val TAP_HELP = "tap node <id> | tap xy <x> <y> | tap text <s> | tap id <res>\n"
-        private const val INPUT_HELP = "input text <s> [--node id] [--clear|--append] | input clear | input key BACK|HOME|RECENTS|NOTIFICATIONS\n"
-        private const val SCROLL_HELP = "scroll node <id> [--direction up|down|left|right] [--times n] | scroll xy <x> <y> | scroll to-text <s>\n"
-        private const val GESTURE_HELP = "gesture swipe <x1> <y1> <x2> <y2> | gesture pinch <cx> <cy> [--scale f] | gesture path \"x,y:x,y\"\n"
-        private const val WAIT_HELP = "wait appear | disappear | stable | activity\n"
-        private const val EVENT_HELP = "event watch [--type T] [--package P] [--duration ms] | event once [--type T] [--timeout ms]\n"
+        private const val TAP_HELP = """tap — click by node / coordinate / text / resource id.
+
+  tap node <nodeId> [--long] [--double]
+  tap xy <x> <y> [--display N] [--long] [--double] [--duration ms]
+      Rejected as INVALID_ARGS when (x,y) is outside the display.
+  tap text <text> [--display N] [--contains] [--index N]
+      Searches the given display's tree (default 0), text or contentDescription.
+  tap id <resourceId> [--display N]
+
+  --display <int> scopes node lookup to that display (default 0).
+"""
+        private const val INPUT_HELP = """input — text entry and global keys.
+
+  input text <s> [--node id] [--clear|--append]
+  input clear [--node id]
+  input key BACK|HOME|RECENTS|NOTIFICATIONS
+
+  Accessibility can only perform the four GLOBAL_ACTIONs above. ENTER / DPAD /
+  TAB / DEL need real key injection: use
+  `android-shizuku-cli input key <KEYCODE>` instead.
+  BACK/HOME/RECENTS act on the focused display (normally the phone's own
+  screen) and will disturb whatever the user is doing.
+"""
+        private const val SCROLL_HELP = """scroll — scroll a node / coordinate / until text.
+
+  scroll node <nodeId> [--direction up|down|left|right] [--times n]
+  scroll xy <x> <y> [--direction ...] [--distance px] [--duration ms]
+  scroll to-text <text> [--direction ...] [--max-scrolls n] [--container id]
+      Returns error TEXT_NOT_FOUND (exit 1) when the text is never found;
+      it used to return ok:true with found:false.
+"""
+        private const val GESTURE_HELP = "gesture swipe <x1> <y1> <x2> <y2> [--duration ms] | gesture pinch <cx> <cy> [--scale f] | gesture path \"x,y:x,y\"\n"
+        private const val WAIT_HELP = """wait — block until a UI condition holds.
+
+  wait appear --text S | --text-contains S | --id R | --class C [--timeout ms]
+  wait disappear (same flags)
+  wait stable [--display N] [--interval ms] [--duration ms] [--timeout ms]
+      Scoped to --display (default 0); an unknown display is DISPLAY_NOT_FOUND
+      instead of an instant "stable".
+  wait activity [--package P] [--activity A] [--timeout ms]
+"""
+        private const val EVENT_HELP = """event — observe accessibility events for a bounded window.
+
+  event watch [--type T1,T2] [--package P] [--text-contains S]
+              [--duration ms | --timeout-ms ms]   (default 30000, max 120000)
+  event once  [--type ...] [--package ...] [--text-contains ...] [--timeout ms]
+      Exits when the window ends (or the first event for `once`) and returns
+      {count, events[], durationMs, timedOut} in the normal envelope.
+"""
         private const val NOTIFY_HELP = "notify watch [--package P] [--text-contains S] [--duration ms] | notify once [--timeout ms]\n"
-        private const val DIALOG_HELP = "dialog detect | dialog dismiss [--confirm|--deny|--button TEXT]\n"
-        private const val EXTRACT_HELP = "extract text | list [--auto-scroll] | form\n"
+        private const val DIALOG_HELP = "dialog detect [--display N] | dialog dismiss [--confirm|--deny|--button TEXT]\n"
+
+        /** M4: codes that mean "the caller named something wrong" → exit 2. */
+        private val ARG_ERROR_CODES = setOf(
+            "INVALID_ARGS", "DISPLAY_NOT_FOUND", "USER_NOT_FOUND",
+        )
+
+        /**
+         * MINOR ⑦: keys an accessibility service cannot send, mapped to
+         * Android KeyEvent codes for `input keyevent`.
+         */
+        private val INJECTABLE_KEYCODES = mapOf(
+            "ENTER" to 66,
+            "DEL" to 67,
+            "FORWARD_DEL" to 112,
+            "TAB" to 61,
+            "SPACE" to 62,
+            "ESCAPE" to 111,
+            "DPAD_UP" to 19,
+            "DPAD_DOWN" to 20,
+            "DPAD_LEFT" to 21,
+            "DPAD_RIGHT" to 22,
+            "MOVE_HOME" to 122,
+            "MOVE_END" to 123,
+            "PAGE_UP" to 92,
+            "PAGE_DOWN" to 93,
+        )
+        private const val EXTRACT_HELP = """extract — pull text out of the screen.
+
+  extract text [--display N] [--node id] [--separator S] [--format json]
+  extract list [--node id] [--auto-scroll] [--max-items N]
+  extract form [--node id]
+"""
     }
 
     override fun handle(request: NativeOffloadRequest): NativeOffloadResult {
@@ -130,8 +203,15 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
                 "confirm", "deny", "children", "ancestors",
             ),
         )
-        if (args.hasFlag("h", "help") || args.positional.isEmpty()) {
-            return NativeOffloadResult(if (args.positional.isEmpty()) 2 else 0, TOP_HELP)
+        if (args.positional.isEmpty()) {
+            // M4/M11: bare invocation = usage error (2); explicit --help = 0.
+            return if (args.hasFlag("h", "help")) help(TOP_HELP) else NativeOffloadResult(2, TOP_HELP)
+        }
+        // M10: `ui --help` used to print the top-level help because the old
+        // check returned TOP_HELP for any group. Dispatch to the group's own
+        // help so the flags below it are discoverable.
+        if (args.hasFlag("h", "help")) {
+            return help(groupHelp(args.positional[0]))
         }
         val sub = args.positional[0]
         // T330: tri-state agent gate via OffloadPermissionManager. `service`
@@ -248,6 +328,21 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
 
     // ── service ──────────────────────────────────────────────────────────
 
+    private fun groupHelp(group: String): String = when (group) {
+        "ui" -> UI_HELP
+        "tap" -> TAP_HELP
+        "input" -> INPUT_HELP
+        "scroll" -> SCROLL_HELP
+        "gesture" -> GESTURE_HELP
+        "wait" -> WAIT_HELP
+        "event" -> EVENT_HELP
+        "notify" -> NOTIFY_HELP
+        "dialog" -> DIALOG_HELP
+        "extract" -> EXTRACT_HELP
+        "service" -> SERVICE_HELP
+        else -> TOP_HELP
+    }
+
     private fun serviceSub(args: OffloadArgs): NativeOffloadResult {
         return when (args.positional.getOrNull(1)) {
             null -> NativeOffloadResult(2, SERVICE_HELP)
@@ -269,17 +364,27 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
                 ok(args, data)
             }
             "ping" -> {
-                if (MinisAccessibilityService.getInstance() != null)
-                    NativeOffloadResult(0, "✓ Accessibility service is running\n")
-                else if (RestrictedSettingsManager.isRestricted(context))
-                    NativeOffloadResult(
-                        77,
-                        "✗ Accessibility service is not running — Android has flagged this " +
-                            "install as \"Restricted setting\" and the toggle is greyed out. " +
-                            "Allow it via App info → ⋮ → Allow restricted settings first.\n",
+                // MINOR: ping was the only human-text reply left in this CLI.
+                // Keep exit 77 (documented: 77 = service not enabled) but make
+                // the payload a normal envelope.
+                val running = MinisAccessibilityService.getInstance() != null
+                val restricted = RestrictedSettingsManager.isRestricted(context)
+                if (running) {
+                    ok(args, JSONObject().put("running", true).put("restrictedSettings", restricted))
+                } else {
+                    err(
+                        args,
+                        "SERVICE_NOT_RUNNING",
+                        if (restricted) {
+                            "Accessibility service is not running — Android flagged this install as " +
+                                "\"Restricted setting\" and the toggle is greyed out. Allow it via " +
+                                "App info → ⋮ → Allow restricted settings first."
+                        } else {
+                            "Accessibility service is not running — enable Minis under Settings → Accessibility."
+                        },
+                        exit = 77,
                     )
-                else
-                    NativeOffloadResult(77, "✗ Accessibility service is not running — go to Settings → Accessibility → Minis to enable\n")
+                }
             }
             else -> NativeOffloadResult(2, "$TOOL service: unknown action\n$SERVICE_HELP")
         }
@@ -355,11 +460,35 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
         val visibleOnly = args.getBool("visible-only") ?: true
         // P0 virtual display: restrict the dump to one display when --display is given.
         val displayId = args.getInt("display") ?: Display.DEFAULT_DISPLAY
+        // M7: an unknown/released display used to return ok:true with count:0,
+        // indistinguishable from a real but empty screen.
+        if (!a11yDisplayExists(svc, displayId)) {
+            return err(args, "DISPLAY_NOT_FOUND", "no display $displayId (run `ui displays`)")
+        }
         val arr = JSONArray()
-        for (root in svc.rootsForDisplay(displayId)) {
+        for (root in rootsOf(svc, displayId)) {
             walkNode(svc.nodeRegistry, root, 0, maxDepth, visibleOnly, compact, arr)
         }
         return ok(args, JSONObject().put("displayId", displayId).put("count", arr.length()).put("nodes", arr))
+    }
+
+    /** One bounded retry: a just-created VD may not have published its window yet. */
+    private fun rootsOf(svc: MinisAccessibilityService, displayId: Int): List<AccessibilityNodeInfo> {
+        var roots = svc.rootsForDisplay(displayId)
+        if (roots.isEmpty() && displayId != Display.DEFAULT_DISPLAY) {
+            repeat(3) {
+                Thread.sleep(120)
+                roots = svc.rootsForDisplay(displayId)
+                if (roots.isNotEmpty()) return roots
+            }
+        }
+        return roots
+    }
+
+    private fun a11yDisplayExists(svc: MinisAccessibilityService, displayId: Int): Boolean {
+        if (displayId == Display.DEFAULT_DISPLAY) return true
+        if (svc.visibleDisplayIds().contains(displayId)) return true
+        return MinisAgentDisplayManager.get(displayId) != null
     }
 
     private fun walkNode(
@@ -374,7 +503,9 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
     }
 
     private fun nodeToJson(registry: NodeRegistry, n: AccessibilityNodeInfo, depth: Int, compact: Boolean): JSONObject {
-        val id = registry.put(n)
+        // Reuse the id of an identical node so find's nodeIds are a subset of
+        // dump's and `tap node <id>` works across the two calls.
+        val id = registry.putReusable(n)
         val rect = Rect(); n.getBoundsInScreen(rect)
         val text = n.text?.toString()
         val desc = n.contentDescription?.toString()
@@ -417,9 +548,30 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
         val depth = args.getInt("depth") ?: 30
         // P0 virtual display: restrict the search to one display when --display is given.
         val displayId = args.getInt("display") ?: Display.DEFAULT_DISPLAY
+        // B2: `ui find "首页"` puts the query in positional[2]. The old code
+        // only read --text/--desc flags, so it returned the first 50 nodes
+        // regardless of the query (or 0 when the window list was momentarily
+        // empty). Both are fixed here.
+        val query = args.get("query")
+            ?: args.get("text")
+            ?: args.positional.getOrNull(2)
+        val hasFilter = query != null || args.get("text-contains") != null ||
+            args.get("desc") != null || args.get("desc-contains") != null ||
+            args.get("id") != null || args.get("class") != null ||
+            args.get("package") != null || args.hasFlag("clickable") ||
+            args.hasFlag("editable") || args.hasFlag("scrollable") ||
+            args.hasFlag("checked") || args.hasFlag("enabled") ||
+            args.getInt("index") != null
+        if (!hasFilter) {
+            return err(args, "INVALID_ARGS",
+                "ui find needs a query: `ui find <text>` or --text/--text-contains/--id/--class (use `ui dump` for the whole tree)")
+        }
+        if (!a11yDisplayExists(svc, displayId)) {
+            return err(args, "DISPLAY_NOT_FOUND", "no display $displayId (run `ui displays`)")
+        }
         val matches = ArrayList<AccessibilityNodeInfo>()
-        for (root in svc.rootsForDisplay(displayId)) {
-            findMatching(root, args, depth, 0, matches, limit)
+        for (root in rootsOf(svc, displayId)) {
+            findMatching(root, args, query, depth, 0, matches, limit)
             if (matches.size >= limit) break
         }
         val index = args.getInt("index")
@@ -429,26 +581,39 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
         } else {
             for (m in matches) arr.put(nodeToJson(svc.nodeRegistry, m, 0, compact = false))
         }
-        return ok(args, JSONObject().put("displayId", displayId).put("count", arr.length()).put("data", arr))
+        return ok(args, JSONObject()
+            .put("displayId", displayId)
+            .put("query", query ?: JSONObject.NULL)
+            .put("count", arr.length())
+            .put("data", arr))
     }
 
     private fun findMatching(
-        node: AccessibilityNodeInfo?, args: OffloadArgs,
+        node: AccessibilityNodeInfo?, args: OffloadArgs, query: String?,
         maxDepth: Int, depth: Int,
         out: MutableList<AccessibilityNodeInfo>, limit: Int,
     ) {
         if (node == null || depth > maxDepth || out.size >= limit) return
-        if (matchesPredicate(node, args)) out.add(node)
+        if (matchesPredicate(node, args, query)) out.add(node)
         for (i in 0 until node.childCount) {
-            findMatching(node.getChild(i), args, maxDepth, depth + 1, out, limit)
+            findMatching(node.getChild(i), args, query, maxDepth, depth + 1, out, limit)
         }
     }
 
-    private fun matchesPredicate(n: AccessibilityNodeInfo, args: OffloadArgs): Boolean {
+    private fun matchesPredicate(n: AccessibilityNodeInfo, args: OffloadArgs, query: String?): Boolean {
         args.get("text")?.let { if (n.text?.toString() != it) return false }
         args.get("text-contains")?.let { if (n.text?.toString()?.contains(it) != true) return false }
         args.get("desc")?.let { if (n.contentDescription?.toString() != it) return false }
         args.get("desc-contains")?.let { if (n.contentDescription?.toString()?.contains(it) != true) return false }
+        // A bare positional query matches text OR contentDescription,
+        // case-insensitively, as a substring (PDD's 首页 label is exact, but
+        // list rows are not). `--text` keeps its exact-match semantics.
+        if (query != null) {
+            val t = n.text?.toString()?.lowercase()
+            val d = n.contentDescription?.toString()?.lowercase()
+            val q = query.lowercase()
+            if (!(t?.contains(q) == true || d?.contains(q) == true)) return false
+        }
         args.get("id")?.let { if (n.viewIdResourceName != it) return false }
         args.get("class")?.let { if (n.className?.toString() != it) return false }
         args.get("package")?.let { if (n.packageName?.toString() != it) return false }
@@ -465,6 +630,9 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
         val (pkg, cls) = svc.foregroundPackage()
         // P0 virtual display: filter the window list to one display when --display is given.
         val displayId = args.getInt("display")
+        if (displayId != null && !a11yDisplayExists(svc, displayId)) {
+            return err(args, "DISPLAY_NOT_FOUND", "no display $displayId (run `ui displays`)")
+        }
         val allWindows = svc.windowInfos()
         val windows = if (displayId != null) allWindows.filter { it["displayId"] == displayId } else allWindows
         val winArr = JSONArray()
@@ -483,7 +651,7 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
     private fun uiNode(args: OffloadArgs): NativeOffloadResult {
         val svc = svcOrThrow()
         val nodeId = args.positional.getOrNull(2)
-            ?: return NativeOffloadResult(2, "$TOOL ui node: missing <nodeId>\n")
+            ?: return err(args, "INVALID_ARGS", "ui node: missing <nodeId> (ids come from `ui dump` / `ui find`)")
         val n = svc.nodeRegistry.get(nodeId)
             ?: return err(args, "NODE_NOT_FOUND", "no live node with id=$nodeId; re-run `ui dump`")
         val data = nodeToJson(svc.nodeRegistry, n, 0, compact = false)
@@ -511,6 +679,12 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
         val svc = svcOrThrow()
         val scale = (args.getDouble("scale") ?: 0.5).toFloat().coerceIn(0.05f, 1.0f)
         val displayId = args.getInt("display") ?: Display.DEFAULT_DISPLAY
+        // M3: name the real problem instead of forwarding to takeScreenshot
+        // and returning a graphics-stack error for an id that does not exist.
+        if (!a11yDisplayExists(svc, displayId)) {
+            return err(args, "DISPLAY_NOT_FOUND",
+                "display $displayId is not visible to accessibility (${svc.visibleDisplayIds().sorted()})")
+        }
         val inline = args.hasFlag("inline", "b")
 
         val shot = svc.captureScreenshot(displayId)
@@ -634,10 +808,27 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
     private fun tapXY(args: OffloadArgs): NativeOffloadResult {
         val svc = svcOrThrow()
         val x = args.positional.getOrNull(2)?.toIntOrNull()
-            ?: return NativeOffloadResult(2, "$TOOL tap xy: missing <x>\n")
+            ?: return err(args, "INVALID_ARGS", "tap xy: missing or non-numeric <x>")
         val y = args.positional.getOrNull(3)?.toIntOrNull()
-            ?: return NativeOffloadResult(2, "$TOOL tap xy: missing <y>\n")
+            ?: return err(args, "INVALID_ARGS", "tap xy: missing or non-numeric <y>")
+        val displayId = args.getInt("display") ?: Display.DEFAULT_DISPLAY
+        // M9: a tap outside the screen is a caller mistake, not a gesture.
+        // It used to be dispatched and silently produce nothing.
+        val (w, h) = displaySize(displayId)
+        if (x < 0 || y < 0 || (w > 0 && x >= w) || (h > 0 && y >= h)) {
+            return err(args, "INVALID_ARGS",
+                "tap xy ($x,$y) is outside display $displayId (${w}x$h)")
+        }
         return tapXYRaw(svc, x, y, args)
+    }
+
+    private fun displaySize(displayId: Int): Pair<Int, Int> {
+        val dm = context.getSystemService(android.hardware.display.DisplayManager::class.java)
+        val d = dm?.getDisplay(displayId) ?: return 0 to 0
+        val m = android.util.DisplayMetrics()
+        @Suppress("DEPRECATION")
+        d.getRealMetrics(m)
+        return m.widthPixels to m.heightPixels
     }
 
     private fun tapXYRaw(svc: MinisAccessibilityService, x: Int, y: Int, args: OffloadArgs): NativeOffloadResult {
@@ -658,20 +849,29 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
     private fun tapText(args: OffloadArgs): NativeOffloadResult {
         val svc = svcOrThrow()
         val text = args.positional.getOrNull(2)
-            ?: return NativeOffloadResult(2, "$TOOL tap text: missing <text>\n")
+            ?: return err(args, "INVALID_ARGS", "tap text: missing <text>")
         val contains = args.hasFlag("contains")
         val index = args.getInt("index") ?: 0
+        // B2: this used to search `svc.rootNodes()` (always the default
+        // display), so `tap text 首页 --display <vd>` could never find the
+        // node the matching `ui dump --display <vd>` had just shown.
+        val displayId = args.getInt("display") ?: Display.DEFAULT_DISPLAY
+        if (!a11yDisplayExists(svc, displayId)) {
+            return err(args, "DISPLAY_NOT_FOUND", "no display $displayId (run `ui displays`)")
+        }
         val matches = ArrayList<AccessibilityNodeInfo>()
-        for (root in svc.rootNodes()) findByTextOrDesc(root, text, contains, 30, 0, matches)
+        for (root in rootsOf(svc, displayId)) {
+            findByTextOrDesc(root, text, contains, 30, 0, matches)
+        }
         val n = matches.getOrNull(index)
             ?: return err(args, "NODE_NOT_FOUND",
-                "no node with text${if (contains) " containing " else "="}\"$text\" (matches: ${matches.size})")
+                "no node with text${if (contains) " containing " else "="}\"$text\" on display $displayId (matches: ${matches.size})")
         if (n.isClickable) n.performAction(AccessibilityNodeInfo.ACTION_CLICK)
         else {
             val r = Rect(); n.getBoundsInScreen(r)
             tapXYRaw(svc, r.centerX(), r.centerY(), args)
         }
-        return ok(args, JSONObject().put("text", text).put("action", "click"))
+        return ok(args, JSONObject().put("text", text).put("displayId", displayId).put("action", "click"))
     }
 
     private fun findByTextOrDesc(
@@ -692,13 +892,17 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
     private fun tapId(args: OffloadArgs): NativeOffloadResult {
         val svc = svcOrThrow()
         val rid = args.positional.getOrNull(2)
-            ?: return NativeOffloadResult(2, "$TOOL tap id: missing <resourceId>\n")
+            ?: return err(args, "INVALID_ARGS", "tap id: missing <resourceId>")
+        val displayId = args.getInt("display") ?: Display.DEFAULT_DISPLAY
+        if (!a11yDisplayExists(svc, displayId)) {
+            return err(args, "DISPLAY_NOT_FOUND", "no display $displayId (run `ui displays`)")
+        }
         val matches = ArrayList<AccessibilityNodeInfo>()
-        for (root in svc.rootNodes()) findByResourceId(root, rid, 30, 0, matches)
+        for (root in rootsOf(svc, displayId)) findByResourceId(root, rid, 30, 0, matches)
         val n = matches.firstOrNull()
-            ?: return err(args, "NODE_NOT_FOUND", "no node with resource-id=$rid")
+            ?: return err(args, "NODE_NOT_FOUND", "no node with resource-id=$rid on display $displayId")
         return if (n.performAction(AccessibilityNodeInfo.ACTION_CLICK))
-            ok(args, JSONObject().put("resourceId", rid).put("action", "click"))
+            ok(args, JSONObject().put("resourceId", rid).put("displayId", displayId).put("action", "click"))
         else err(args, "ACTION_FAILED", "performAction(CLICK) returned false")
     }
 
@@ -751,14 +955,37 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
     private fun inputKey(args: OffloadArgs): NativeOffloadResult {
         val svc = svcOrThrow()
         val keyName = args.positional.getOrNull(2)
-            ?: return NativeOffloadResult(2, "$TOOL input key: missing <keycode>\n")
+            ?: return err(args, "INVALID_ARGS", "input key: missing <keycode>")
         return when (keyName.uppercase()) {
             "BACK" -> { svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK); ok(args, JSONObject().put("key", "BACK")) }
             "HOME" -> { svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME); ok(args, JSONObject().put("key", "HOME")) }
             "RECENTS" -> { svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_RECENTS); ok(args, JSONObject().put("key", "RECENTS")) }
             "NOTIFICATIONS" -> { svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS); ok(args, JSONObject().put("key", "NOTIFICATIONS")) }
-            else -> err(args, "INVALID_ARGS",
-                "key '$keyName' not supported via accessibility (try BACK/HOME/RECENTS/NOTIFICATIONS; for ENTER/DPAD use shizuku-cli `input keyevent`)")
+            else -> {
+                // MINOR ⑦: ENTER/DEL/TAB/DPAD are real key events, which an
+                // accessibility service cannot inject. Route them through
+                // Shizuku's `input keyevent` instead of refusing, and say
+                // which display/focus they hit.
+                val code = INJECTABLE_KEYCODES[keyName.uppercase()]
+                    ?: return err(args, "INVALID_ARGS",
+                        "key '$keyName' not supported. Global actions: BACK/HOME/RECENTS/NOTIFICATIONS; " +
+                            "injectable keys: ${INJECTABLE_KEYCODES.keys.joinToString("/")}")
+                val r = ShizukuManager.runProcess(
+                    arrayOf("input", "keyevent", code.toString()),
+                    timeoutMs = 5_000,
+                )
+                if (r.exitCode == 0) {
+                    ok(args, JSONObject()
+                        .put("key", keyName.uppercase())
+                        .put("keycode", code)
+                        .put("method", "input_keyevent")
+                        .put("warning", "key events go to the focused display (normally the phone's own screen)"))
+                } else {
+                    err(args, "ACTION_FAILED",
+                        "input keyevent $code failed (exit ${r.exitCode}): ${r.combined.trim()}. " +
+                            "Needs Shizuku READY; global actions BACK/HOME still work without it.")
+                }
+            }
         }
     }
 
@@ -851,10 +1078,16 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
                 }
                 any
             }
-            if (!scrolled) return ok(args, JSONObject().put("found", false).put("reason", "scroll_action_rejected"))
+            if (!scrolled) {
+                // M9: a rejected scroll is a failure, not "found: false" with
+                // exit 0 — callers used to treat that as a successful search.
+                return err(args, "TEXT_NOT_FOUND",
+                    "text \"$text\" not found after $maxScrolls scroll(s): the scroll action was rejected")
+            }
             Thread.sleep(400)
         }
-        return ok(args, JSONObject().put("found", false))
+        // M9: not found is an error (exit 1), not ok:true found:false.
+        return err(args, "TEXT_NOT_FOUND", "text \"$text\" not found after $maxScrolls scroll(s)")
     }
 
     private fun firstScrollable(node: AccessibilityNodeInfo?, maxDepth: Int, depth: Int): AccessibilityNodeInfo? {
@@ -969,31 +1202,42 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
         val interval = args.getLong("interval") ?: 200L
         val stableDuration = args.getLong("duration") ?: 500L
         val timeout = args.getLong("timeout") ?: 8000L
+        val displayId = args.getInt("display") ?: Display.DEFAULT_DISPLAY
+        // M9: an unknown display used to look "stable" instantly (the empty
+        // tree never changes), which is the worst possible answer.
+        if (!a11yDisplayExists(svc, displayId)) {
+            return err(args, "DISPLAY_NOT_FOUND", "no display $displayId (run `ui displays`)")
+        }
         val start = System.currentTimeMillis()
         val deadline = start + timeout
-        var lastSig = treeSignature(svc)
+        var lastSig = treeSignature(svc, displayId)
         var stableSince = System.currentTimeMillis()
         while (System.currentTimeMillis() < deadline) {
             Thread.sleep(interval)
-            val sig = treeSignature(svc)
+            val sig = treeSignature(svc, displayId)
             if (sig != lastSig) { lastSig = sig; stableSince = System.currentTimeMillis() }
             else if (System.currentTimeMillis() - stableSince >= stableDuration) {
-                return ok(args, JSONObject().put("stable", true).put("waitedMs", System.currentTimeMillis() - start))
+                return ok(args, JSONObject()
+                    .put("stable", true)
+                    .put("displayId", displayId)
+                    .put("waitedMs", System.currentTimeMillis() - start))
             }
         }
-        return ok(args, JSONObject().put("stable", false).put("timedOut", true))
+        return ok(args, JSONObject().put("stable", false).put("displayId", displayId).put("timedOut", true))
     }
 
-    private fun treeSignature(svc: MinisAccessibilityService): Int {
+    private fun treeSignature(svc: MinisAccessibilityService, displayId: Int = Display.DEFAULT_DISPLAY): Int {
         var h = 0
-        for (root in svc.rootNodes()) {
+        for (root in svc.rootsForDisplay(displayId)) {
             h = h * 31 + (root.text?.hashCode() ?: 0)
             h = h * 31 + root.childCount
             h = h * 31 + root.windowId
         }
-        val (pkg, cls) = svc.foregroundPackage()
-        h = h * 31 + (pkg?.hashCode() ?: 0)
-        h = h * 31 + (cls?.hashCode() ?: 0)
+        if (displayId == Display.DEFAULT_DISPLAY) {
+            val (pkg, cls) = svc.foregroundPackage()
+            h = h * 31 + (pkg?.hashCode() ?: 0)
+            h = h * 31 + (cls?.hashCode() ?: 0)
+        }
         return h
     }
 
@@ -1026,16 +1270,25 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
 
     private fun eventWatch(args: OffloadArgs, once: Boolean): NativeOffloadResult {
         val svc = svcOrThrow()
-        val duration = if (once) (args.getLong("timeout") ?: 30_000L)
-                       else (args.getLong("duration") ?: 30_000L)
+        // M12: the window is already finite (30 s default) and both
+        // --duration and --timeout are honoured; --timeout-ms is accepted as
+        // the alias the FIXLIST names. What was missing is a single JSON
+        // envelope with the collected events instead of NDJSON fragments.
+        val duration = if (once) {
+            args.getLong("timeout") ?: args.getLong("timeout-ms") ?: 30_000L
+        } else {
+            args.getLong("duration") ?: args.getLong("timeout-ms") ?: 30_000L
+        }
         val typeFilter = args.get("type")?.split(",")?.map(String::trim)?.toSet()
         val pkgFilter = args.get("package")
         val textContains = args.get("text-contains")
-        val sb = StringBuilder()
-        val deadline = System.currentTimeMillis() + duration.coerceAtMost(120_000L)
+        val events = JSONArray()
+        val start = System.currentTimeMillis()
+        val deadline = start + duration.coerceAtMost(120_000L)
         val collected = java.util.concurrent.ConcurrentLinkedQueue<MinisAccessibilityService.RecordedEvent>()
         val listener: (MinisAccessibilityService.RecordedEvent) -> Unit = { collected.offer(it) }
         svc.addEventListener(listener)
+        var timedOut = false
         try {
             while (System.currentTimeMillis() < deadline) {
                 while (true) {
@@ -1044,21 +1297,31 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
                     if (typeFilter != null && typeFilter.none { typeName.contains(it.lowercase()) }) continue
                     if (pkgFilter != null && ev.packageName != pkgFilter) continue
                     if (textContains != null && (ev.text?.contains(textContains) != true)) continue
-                    val obj = JSONObject()
+                    events.put(JSONObject()
                         .put("type", typeName)
                         .put("packageName", ev.packageName ?: "")
                         .put("className", ev.className ?: "")
                         .put("text", ev.text ?: "")
-                        .put("timestamp", ev.timestamp)
-                    sb.append(obj.toString()).append('\n')
-                    if (once) return NativeOffloadResult(0, sb.toString())
+                        .put("timestamp", ev.timestamp))
+                    if (once) {
+                        return ok(args, JSONObject()
+                            .put("count", events.length())
+                            .put("events", events)
+                            .put("durationMs", System.currentTimeMillis() - start)
+                            .put("timedOut", false))
+                    }
                 }
                 Thread.sleep(50)
             }
+            timedOut = true
         } finally {
             svc.removeEventListener(listener)
         }
-        return NativeOffloadResult(0, sb.toString())
+        return ok(args, JSONObject()
+            .put("count", events.length())
+            .put("events", events)
+            .put("durationMs", System.currentTimeMillis() - start)
+            .put("timedOut", timedOut))
     }
 
     private fun notifySub(args: OffloadArgs): NativeOffloadResult {
@@ -1089,12 +1352,18 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
 
     private fun dialogDetect(args: OffloadArgs): NativeOffloadResult {
         val svc = svcOrThrow()
+        val displayId = args.getInt("display") ?: Display.DEFAULT_DISPLAY
+        // M9: "no dialog" on a display that does not exist is a false
+        // negative; the caller has no way to tell it apart from a real screen.
+        if (!a11yDisplayExists(svc, displayId)) {
+            return err(args, "DISPLAY_NOT_FOUND", "no display $displayId (run `ui displays`)")
+        }
         var dialog: AccessibilityNodeInfo? = null
-        for (root in svc.rootNodes()) {
+        for (root in rootsOf(svc, displayId)) {
             dialog = findFirstByClassNameContains(root, "Dialog", 30, 0)
             if (dialog != null) break
         }
-        if (dialog == null) return ok(args, JSONObject().put("hasDialog", false))
+        if (dialog == null) return ok(args, JSONObject().put("hasDialog", false).put("displayId", displayId))
         val buttons = JSONArray()
         collectClickableTexts(dialog, 10, 0, buttons, svc.nodeRegistry)
         val msg = StringBuilder()
@@ -1175,13 +1444,19 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
         val svc = svcOrThrow()
         val nodeId = args.get("node")
         val sep = args.get("separator") ?: "\n"
-        val roots = if (nodeId != null) listOfNotNull(svc.nodeRegistry.get(nodeId)) else svc.rootNodes()
+        // M8: `--display` was documented and parsed but ignored here, so a
+        // VD extraction silently returned the phone's own screen.
+        val displayId = args.getInt("display") ?: Display.DEFAULT_DISPLAY
+        if (nodeId == null && !a11yDisplayExists(svc, displayId)) {
+            return err(args, "DISPLAY_NOT_FOUND", "no display $displayId (run `ui displays`)")
+        }
+        val roots = if (nodeId != null) listOfNotNull(svc.nodeRegistry.get(nodeId)) else rootsOf(svc, displayId)
         if (roots.isEmpty()) return err(args, "NODE_NOT_FOUND", "no roots / node=$nodeId")
         val arr = JSONArray()
         val sb = StringBuilder()
         for (root in roots) collectVisibleText(root, 50, 0, arr, sb, sep)
         return if (args.get("format") == "json")
-            ok(args, JSONObject().put("count", arr.length()).put("data", arr))
+            ok(args, JSONObject().put("displayId", displayId).put("count", arr.length()).put("data", arr))
         else NativeOffloadResult(0, sb.toString())
     }
 
@@ -1263,15 +1538,24 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
         MinisAccessibilityService.getInstance()
             ?: throw NotRunning("Accessibility service is not running. Enable Minis under Settings → Accessibility.")
 
+    /** Help is prose, not an envelope — print it verbatim (M10/M11). */
+    private fun help(text: String): NativeOffloadResult = NativeOffloadResult(0, text)
+
     private fun ok(args: OffloadArgs, data: Any): NativeOffloadResult {
         val body = JSONObject().put("ok", true).put("data", data).toString()
         return NativeOffloadResult(0, OffloadOutput.formatBody(body, args) + "\n")
     }
 
-    private fun err(args: OffloadArgs, code: String, message: String, exit: Int = 1): NativeOffloadResult {
+    /**
+     * M4: bad arguments (and anything that names a target that does not
+     * exist) exit 2; runtime failures exit 1. `exit` stays overridable for
+     * the documented 77 = accessibility service not enabled.
+     */
+    private fun err(args: OffloadArgs, code: String, message: String, exit: Int = -1): NativeOffloadResult {
         val body = JSONObject().put("ok", false).put("error",
             JSONObject().put("code", code).put("message", message)).toString()
-        return NativeOffloadResult(exit, OffloadOutput.formatBody(body, args) + "\n")
+        val resolved = if (exit >= 0) exit else if (code in ARG_ERROR_CODES) 2 else 1
+        return NativeOffloadResult(resolved, OffloadOutput.formatBody(body, args) + "\n")
     }
 
     /**

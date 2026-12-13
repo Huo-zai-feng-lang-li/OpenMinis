@@ -107,8 +107,16 @@ class ModelUseOffloadHandler(
             put("query", query)
             put("models", JSONArray().apply { matches.forEach { put(entryDict(it)) } })
             put("count", matches.size)
-            if (matches.isEmpty()) put("hint", NO_MODELS_HINT)
-            else put("usage", USAGE_HINT)
+            // MINOR ⑮: an empty SEARCH is "nothing matched this query", not
+            // "the device has no models" — the old hint sent agents to
+            // Settings even when four models were configured.
+            if (matches.isEmpty()) {
+                put("hint", "No model matches \"$query\"" +
+                    (modalityFilter?.let { " with modality $it" } ?: "") +
+                    ". Run `minis-model-use list` to see every configured model.")
+            } else {
+                put("usage", USAGE_HINT)
+            }
         }
         return NativeOffloadResult(0, body.toString(2) + "\n")
     }

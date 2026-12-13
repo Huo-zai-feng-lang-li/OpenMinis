@@ -43,6 +43,7 @@ import com.openminis.app.sandbox.offload.CalendarOffloadHandler
 import com.openminis.app.sandbox.offload.ClipboardOffloadHandler
 import com.openminis.app.sandbox.offload.ContactsOffloadHandler
 import com.openminis.app.sandbox.offload.DeviceOffloadHandler
+import com.openminis.app.sandbox.offload.EnvelopeAdapter
 import com.openminis.app.sandbox.offload.LocationOffloadHandler
 import com.openminis.app.sandbox.offload.ModelUseOffloadHandler
 import com.openminis.app.sandbox.offload.SessionsOffloadHandler
@@ -770,27 +771,41 @@ class MinisApp : Application(), ImageLoaderFactory {
         // materialized lazily. Starting here means the abstract socket is
         // reachable even before any shell session is launched.
         NativeOffloadServer.register("android-alarm", AlarmOffloadHandler(this))
-        NativeOffloadServer.register("android-calendar", CalendarOffloadHandler(this))
+        // M4: these nine legacy CLIs predate the {ok,data}/{ok,error} envelope.
+        // EnvelopeAdapter wraps their output at the edge (exit 0/2/1, one error
+        // shape) instead of eight handlers growing a private copy of the rules.
+        // android-shizuku-cli / android-a11y-cli / android-vd-cli already speak
+        // the envelope and are registered raw.
+        NativeOffloadServer.register("android-calendar",
+            EnvelopeAdapter("android-calendar", CalendarOffloadHandler(this)))
         NativeOffloadServer.register("android-clipboard", ClipboardOffloadHandler(this))
-        NativeOffloadServer.register("android-contacts", ContactsOffloadHandler(this))
-        NativeOffloadServer.register("android-device", DeviceOffloadHandler(this))
+        NativeOffloadServer.register("android-contacts",
+            EnvelopeAdapter("android-contacts", ContactsOffloadHandler(this)))
+        NativeOffloadServer.register("android-device",
+            EnvelopeAdapter("android-device", DeviceOffloadHandler(this)))
         NativeOffloadServer.register("android-location", LocationOffloadHandler(this))
         NativeOffloadServer.register("android-notification", NotificationOffloadHandler(this))
         NativeOffloadServer.register("android-open", OpenOffloadHandler(this))
-        NativeOffloadServer.register("android-photos", PhotosOffloadHandler(this))
+        NativeOffloadServer.register("android-photos",
+            EnvelopeAdapter("android-photos", PhotosOffloadHandler(this)))
         NativeOffloadServer.register("android-player", PlayerOffloadHandler())
         NativeOffloadServer.register("android-speak", SpeakOffloadHandler(this))
         NativeOffloadServer.register("android-speech", SpeechOffloadHandler(this))
-        NativeOffloadServer.register("android-weather", WeatherOffloadHandler(this))
+        NativeOffloadServer.register("android-weather",
+            EnvelopeAdapter("android-weather", WeatherOffloadHandler(this)))
         // T323: UI-layer automation backed by MinisAccessibilityService.
         NativeOffloadServer.register("android-a11y-cli", AccessibilityOffloadHandler(this))
-        NativeOffloadServer.register("minis-model-use", ModelUseOffloadHandler(this, providerRepository))
+        NativeOffloadServer.register("minis-model-use",
+            EnvelopeAdapter("minis-model-use", ModelUseOffloadHandler(this, providerRepository)))
         // T-config: minis-config — agent-facing settings management
         // (read/write registered ConfigFields with audit + revert).
         // Mirrors iOS `config_offload_register()` in ISHKernel.m.
         NativeOffloadServer.register(
             "minis-config",
-            com.openminis.app.sandbox.offload.ConfigOffloadHandler(),
+            EnvelopeAdapter(
+                "minis-config",
+                com.openminis.app.sandbox.offload.ConfigOffloadHandler(),
+            ),
         )
         NativeOffloadServer.register("minis-browser-use", BrowserUseOffloadHandler(this))
         // T188: minis-sessions-cli — agent-side query of chat history.
@@ -801,13 +816,16 @@ class MinisApp : Application(), ImageLoaderFactory {
         // the stub runs and routes to this handler).
         NativeOffloadServer.register(
             "minis-sessions-cli",
-            SessionsOffloadHandler(
-                chatRepository,
-                // [T-sessions-cli-update] `update --title-auto` = the list's Regenerate Title.
-                titleRegenerator = { id ->
-                    com.openminis.app.ui.sessions.SessionTitleRegenerator(chatRepository, providerRepository, this)
-                        .regenerate(id, origin = "cli")
-                },
+            EnvelopeAdapter(
+                "minis-sessions-cli",
+                SessionsOffloadHandler(
+                    chatRepository,
+                    // [T-sessions-cli-update] `update --title-auto` = the list's Regenerate Title.
+                    titleRegenerator = { id ->
+                        com.openminis.app.ui.sessions.SessionTitleRegenerator(chatRepository, providerRepository, this)
+                            .regenerate(id, origin = "cli")
+                    },
+                ),
             ),
         )
         // [T-android-scheduled-tasks-full] minis-scheduled — create/list/run
@@ -815,7 +833,10 @@ class MinisApp : Application(), ImageLoaderFactory {
         // Scheduled Tasks editor and the iOS Shortcuts intent set.
         NativeOffloadServer.register(
             "minis-scheduled",
-            com.openminis.app.sandbox.offload.ScheduledTaskOffloadHandler(this),
+            EnvelopeAdapter(
+                "minis-scheduled",
+                com.openminis.app.sandbox.offload.ScheduledTaskOffloadHandler(this),
+            ),
         )
         // T322: android-shizuku-cli — privileged Android control via Shizuku.
         // The handler short-circuits with a typed error envelope when the

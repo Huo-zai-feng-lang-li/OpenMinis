@@ -173,4 +173,18 @@ interface IMinisShell {
      * Ignored unless [displayId] is one this service created.
      */
     void noteLaunched(int displayId, String packageName, int userId) = 21;
+
+    /**
+     * The authoritative DisplayInfo.displayGroupId of a display this service
+     * created, read as shell uid (hidden-API access, unlike the app process).
+     *
+     * <p>Added for B3: the app's own reflection returns the "unreadable"
+     * sentinel -1 on many ROMs, which is indistinguishable from AOSP's
+     * DEFAULT_DISPLAY_GROUP (-1) and made every private display look shared.
+     *
+     * @return the group id (>0 for a private group, -1 for the default group),
+     *         or {@code Integer.MIN_VALUE} when the display is not ours or the
+     *         field cannot be read.
+     */
+    int displayGroupId(int displayId) = 22;
 }

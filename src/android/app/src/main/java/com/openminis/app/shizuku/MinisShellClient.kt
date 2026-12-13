@@ -62,7 +62,7 @@ object MinisShellClient {
      * Shizuku recreates user services whose version differs from the
      * running one (ShizukuUserServiceManager's apk-changed handling).
      */
-    private const val HOST_VERSION = 4
+    private const val HOST_VERSION = 5
 
     @Volatile
     private var shell: IMinisShell? = null
@@ -324,6 +324,19 @@ object MinisShellClient {
         return runCatching { s.launchedUser(displayId) }
             .onFailure { AppLogger.warning(TAG, "launchedUser($displayId) binder call failed: ${it.message}") }
             .getOrDefault(-1)
+    }
+
+    /**
+     * B3: authoritative displayGroupId for a display the host created.
+     * Null when the helper is unreachable, the AIDL method is missing
+     * (HOST_VERSION < 5) or the ROM hides the field from shell uid too.
+     */
+    fun displayGroupId(displayId: Int): Int? {
+        val s = shell ?: return null
+        return runCatching { s.displayGroupId(displayId) }
+            .onFailure { AppLogger.warning(TAG, "displayGroupId($displayId) binder call failed: ${it.message}") }
+            .getOrNull()
+            ?.takeUnless { it == Int.MIN_VALUE }
     }
 
     /**
