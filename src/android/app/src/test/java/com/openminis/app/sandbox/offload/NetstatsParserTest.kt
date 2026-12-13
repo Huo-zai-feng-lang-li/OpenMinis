@@ -42,6 +42,22 @@ class NetstatsParserTest {
     }
 
     @Test
+    fun devXtMinusOneBlockIsNotAttributedToPreviousUid() {
+        val dump = """
+              uid=10477 set=DEFAULT
+                rxBytes=100
+                txBytes=200
+              uid=-1 set=Dev
+                rb=999
+                tb=999
+              uid=10478 set=DEFAULT
+                rxBytes=7
+                txBytes=8
+        """.trimIndent()
+        assertEquals(100L to 200L, NetstatsParser.parse(dump, 10477))
+    }
+
+    @Test
     fun unknownOrInvalidUidIsZero() {
         assertEquals(0L to 0L, NetstatsParser.parse("uid=10477 rxBytes=1 txBytes=2", 99999))
         assertEquals(0L to 0L, NetstatsParser.parse("uid=10477 rxBytes=1 txBytes=2", 0))

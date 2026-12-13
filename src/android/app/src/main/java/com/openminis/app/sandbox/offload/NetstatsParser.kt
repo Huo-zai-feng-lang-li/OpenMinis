@@ -10,7 +10,10 @@ package com.openminis.app.sandbox.offload
  */
 internal object NetstatsParser {
 
-    private val UID = Regex("""\buid=(\d+)\b""")
+    // Include the negative `uid=-1` Dev/Xt header. It must switch the current
+    // UID too; otherwise its `rb`/`tb` counters are attributed to the previous
+    // real UID and inflate that package's traffic.
+    private val UID = Regex("""\buid=(-?\d+)\b""")
     private val RX = Regex("""\b(?:rb|rxBytes|rx_bytes|rx)=(\d+)""", RegexOption.IGNORE_CASE)
     private val TX = Regex("""\b(?:tb|txBytes|tx_bytes|tx)=(\d+)""", RegexOption.IGNORE_CASE)
 
