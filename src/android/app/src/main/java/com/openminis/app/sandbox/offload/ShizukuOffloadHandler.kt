@@ -1,6 +1,8 @@
 package com.openminis.app.sandbox.offload
 
 import android.content.Context
+import android.hardware.display.DisplayManager
+import android.util.DisplayMetrics
 import com.openminis.app.display.MinisAgentDisplayManager
 import com.openminis.app.logging.AppLogger
 import com.openminis.app.offload.ShizukuManager
@@ -134,11 +136,12 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
                 "file" -> handleFile(rest, args)
                 "device" -> handleDevice(rest, args)
                 "exec" -> handleExec(rest, args)
-                else -> NativeOffloadResult(
-                    2,
+                else -> errEnvelope(
+                    "INVALID_ARGS",
                     "android-shizuku-cli: unknown subcommand '$group'.\n" +
-                        "  - Try `android-shizuku-cli exec $group ${rest.joinToString(" ")}`".trimEnd() + " to run as a raw shell command.\n" +
-                        "  - Run `android-shizuku-cli` with no args to see available subcommands.\n",
+                        "  - Try `android-shizuku-cli exec $group ${rest.joinToString(" ")}` to run as a raw shell command.\n" +
+                        "  - Run `android-shizuku-cli --help` to see available subcommands.",
+                    args,
                 )
             }
         } catch (t: Throwable) {
@@ -197,7 +200,7 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
                 }
             }
             "help", "--help", "-h" -> ok(SERVICE_HELP)
-            else -> NativeOffloadResult(2, "service: unknown subcommand '$sub'\n$SERVICE_HELP")
+            else -> unknownSubcommand("service", sub, args)
         }
     }
 
@@ -214,7 +217,7 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
             "clear" -> packageClear(args.positional.getOrNull(1), args)
             "path" -> packagePath(args.positional.getOrNull(1), args)
             "help", "--help", "-h" -> ok(PACKAGE_HELP)
-            else -> NativeOffloadResult(2, "package: unknown subcommand '$sub'\n$PACKAGE_HELP")
+            else -> unknownSubcommand("package", sub, args)
         }
     }
 
@@ -342,7 +345,7 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
             "revoke" -> permissionGrantRevoke(args.positional.getOrNull(1), args.positional.getOrNull(2), args, grant = false)
             "appops" -> permissionAppops(args.positional.drop(1), args)
             "help", "--help", "-h" -> ok(PERMISSION_HELP)
-            else -> NativeOffloadResult(2, "permission: unknown subcommand '$sub'\n$PERMISSION_HELP")
+            else -> unknownSubcommand("permission", sub, args)
         }
     }
 
@@ -410,7 +413,7 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
             "broadcast" -> activityBroadcast(args.positional.getOrNull(1), args)
             "top" -> activityTop(args)
             "help", "--help", "-h" -> ok(ACTIVITY_HELP)
-            else -> NativeOffloadResult(2, "activity: unknown subcommand '$sub'\n$ACTIVITY_HELP")
+            else -> unknownSubcommand("activity", sub, args)
         }
     }
 
@@ -529,7 +532,7 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
             "set" -> displaySet(args)
             "reset" -> displayReset(args)
             "help", "--help", "-h" -> ok(DISPLAY_HELP)
-            else -> NativeOffloadResult(2, "display: unknown subcommand '$sub'\n$DISPLAY_HELP")
+            else -> unknownSubcommand("display", sub, args)
         }
     }
 
@@ -593,12 +596,41 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
             }
         }
         if (failure != null) return errEnvelope("OPERATION_FAILED", failure, args)
+
+        // R2: `wm size -d` returns 0 even when the ROM ignores the override
+        // for a virtual display. Reporting the REQUESTED values as `after`
+        // made this a fake success (before == after in the same payload).
+        // Verify against the live DisplayInfo and refuse to claim a change we
+        // cannot observe. A display that really resized passes immediately;
+        // the short retry covers the async wm/display-config round trip.
+        val afterWm = readDisplayMetrics(target)
+        var actual = actualDisplayMetrics(target)
+        var tries = 0
+        while (tries < 4 && !metricsMatch(actual, afterWm, w, h, density)) {
+            Thread.sleep(100)
+            actual = actualDisplayMetrics(target)
+            tries++
+        }
+        if (!metricsMatch(actual, afterWm, w, h, density)) {
+            val observed = actual?.let { "${it.first} @ ${it.second}dpi" }
+                ?: afterWm.optString("size", "unknown")
+            return errEnvelope(
+                "NOT_SUPPORTED",
+                "display $target did not change (still $observed). This ROM accepts " +
+                    "`wm size/density -d` but ignores it for this display; recreate the " +
+                    "virtual display with the requested size (`android-vd-cli create --w ... --h ...`) " +
+                    "instead of reporting a change that did not happen.",
+                args,
+            )
+        }
+        val after = JSONObject(afterWm.toString())
+        actual?.let { after.put("size", it.first).put("density", it.second) }
         return okEnvelope(
             JSONObject()
                 .put("displayId", target)
                 .put("changes", changes)
                 .put("before", before)
-                .put("after", readDisplayMetrics(target)),
+                .put("after", after),
             args,
         )
     }
@@ -660,9 +692,11 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
         if (dump.exitCode == 0 && Regex("""(?:mDisplayId=|displayId=)\s*$id\b""").containsMatchIn(dump.stdout)) {
             return true
         }
-        // `wm size -d <id>` is read-only and exits non-zero for an unknown id.
+        // `wm size -d <id>` is read-only and prints a size for a real display.
+        // Some builds still exit 0 with empty output for an unknown id, so
+        // require the size line instead of trusting the exit code alone.
         val probe = ShizukuManager.runProcess(arrayOf("wm", "size", "-d", id.toString()), timeoutMs = 5_000)
-        return probe.exitCode == 0
+        return probe.exitCode == 0 && probe.stdout.contains("size:")
     }
 
     /** `pm list users` is the authority here (names are not accepted by pm). */
@@ -693,6 +727,34 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
         return out
     }
 
+    /**
+     * The size/density the display is ACTUALLY running at, read from the
+     * in-process DisplayManager (not `wm`, which can echo an override the
+     * compositor ignored). Null when the display is not visible to this app.
+     */
+    private fun actualDisplayMetrics(id: Int): Pair<String, Int>? {
+        val dm = context.getSystemService(DisplayManager::class.java) ?: return null
+        val display = dm.getDisplay(id) ?: return null
+        val metrics = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        display.getRealMetrics(metrics)
+        if (metrics.widthPixels <= 0 || metrics.heightPixels <= 0) return null
+        return "${metrics.widthPixels}x${metrics.heightPixels}" to metrics.densityDpi
+    }
+
+    /** R2 verification: requested size may be swapped by rotation. */
+    private fun metricsMatch(
+        actual: Pair<String, Int>?,
+        fallback: JSONObject,
+        wantW: Int?,
+        wantH: Int?,
+        wantDensity: Int?,
+    ): Boolean {
+        val size = actual?.first ?: fallback.optString("size")
+        val density = actual?.second ?: fallback.optInt("density", -1)
+        return DisplayMetricsMatch.matches(size, density, wantW, wantH, wantDensity)
+    }
+
     // ─── Group: settings ──────────────────────────────────────────────────
     private fun handleSettings(rest: List<String>, args: OffloadArgs): NativeOffloadResult {
         val sub = rest.firstOrNull() ?: return ok(SETTINGS_HELP)
@@ -703,7 +765,7 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
             "delete" -> settingsDelete(ns, args.positional.getOrNull(2), args)
             "list" -> settingsList(ns, args)
             "help", "--help", "-h" -> ok(SETTINGS_HELP)
-            else -> NativeOffloadResult(2, "settings: unknown subcommand '$sub'\n$SETTINGS_HELP")
+            else -> unknownSubcommand("settings", sub, args)
         }
     }
 
@@ -789,7 +851,7 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
             "start" -> userStartStop(args.positional.getOrNull(1), args, start = true)
             "stop" -> userStartStop(args.positional.getOrNull(1), args, start = false)
             "help", "--help", "-h" -> ok(USER_HELP)
-            else -> NativeOffloadResult(2, "user: unknown subcommand '$sub'\n$USER_HELP")
+            else -> unknownSubcommand("user", sub, args)
         }
     }
 
@@ -849,7 +911,7 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
             "allow" -> networkRestrict(args.positional.getOrNull(1), args, restrict = false)
             "stats" -> networkStats(args.positional.getOrNull(1), args)
             "help", "--help", "-h" -> ok(NETWORK_HELP)
-            else -> NativeOffloadResult(2, "network: unknown subcommand '$sub'\n$NETWORK_HELP")
+            else -> unknownSubcommand("network", sub, args)
         }
     }
 
@@ -894,7 +956,7 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
         // dumpsys netstats detail; surface the per-uid block.
         val r = ShizukuManager.runProcess(arrayOf("dumpsys", "netstats", "detail"), timeoutMs = 10_000)
         if (r.exitCode != 0) return errEnvelope("OPERATION_FAILED", failMessage(r), args)
-        val (rx, tx) = parseNetstats(r.stdout, uid)
+        val (rx, tx) = NetstatsParser.parse(r.stdout, uid)
         val obj = JSONObject().put("package", pkg).put("uid", uid).put("rx_bytes", rx).put("tx_bytes", tx)
         return okEnvelope(obj, args)
     }
@@ -948,7 +1010,7 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
             "key" -> inputKey(args.positional.getOrNull(1), rest, args)
             "text" -> inputText(args.positional.drop(1).joinToString(" "), rest, args)
             "help", "--help", "-h" -> ok(INPUT_HELP)
-            else -> NativeOffloadResult(2, "input: unknown subcommand '$sub'\n$INPUT_HELP")
+            else -> unknownSubcommand("input", sub, args)
         }
     }
 
@@ -971,8 +1033,30 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
         return null
     }
 
+    /**
+     * R3: `input tap 1 2 --display 9999` used to pass `-d 9999` to `input`,
+     * which happily exits 0 without injecting anywhere. Validate the display
+     * first, so a typo is DISPLAY_NOT_FOUND instead of a silent no-op. A
+     * valid virtual display still goes through `input -d <id>`.
+     */
+    private fun validateInputDisplay(rest: List<String>, args: OffloadArgs): NativeOffloadResult? {
+        val raw = inputDisplayId(rest) ?: return null
+        val id = raw.toIntOrNull()
+            ?: return errEnvelope("INVALID_ARGS", "--display must be a numeric display id (got '$raw')", args)
+        if (id < 0) return errEnvelope("INVALID_ARGS", "--display must be >= 0 (got $id)", args)
+        if (!displayExists(id)) {
+            return errEnvelope(
+                "DISPLAY_NOT_FOUND",
+                "no display $id; run `android-shizuku-cli display list` or `android-vd-cli list`",
+                args,
+            )
+        }
+        return null
+    }
+
     private fun inputTap(x: String?, y: String?, rest: List<String>, args: OffloadArgs): NativeOffloadResult {
         if (x.isNullOrBlank() || y.isNullOrBlank()) return errEnvelope("INVALID_ARGS", "input tap <x> <y> [-d|--display N]", args)
+        validateInputDisplay(rest, args)?.let { return it }
         val cmd = mutableListOf("input")
         inputDisplayId(rest)?.let { cmd.addAll(listOf("-d", it)) }
         cmd.addAll(listOf("tap", x, y))
@@ -983,6 +1067,7 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
 
     private fun inputSwipe(coords: List<String>, rest: List<String>, args: OffloadArgs): NativeOffloadResult {
         if (coords.size < 4) return errEnvelope("INVALID_ARGS", "input swipe <x1> <y1> <x2> <y2> [-d|--display N]", args)
+        validateInputDisplay(rest, args)?.let { return it }
         val cmd = mutableListOf("input")
         inputDisplayId(rest)?.let { cmd.addAll(listOf("-d", it)) }
         cmd.addAll(listOf("swipe", coords[0], coords[1], coords[2], coords[3]))
@@ -994,6 +1079,7 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
 
     private fun inputKey(key: String?, rest: List<String>, args: OffloadArgs): NativeOffloadResult {
         if (key.isNullOrBlank()) return errEnvelope("INVALID_ARGS", "input key <keycode> [-d|--display N]", args)
+        validateInputDisplay(rest, args)?.let { return it }
         val cmd = mutableListOf("input")
         inputDisplayId(rest)?.let { cmd.addAll(listOf("-d", it)) }
         cmd.add("keyevent")
@@ -1006,13 +1092,13 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
 
     private fun inputText(text: String, rest: List<String>, args: OffloadArgs): NativeOffloadResult {
         if (text.isBlank()) return errEnvelope("INVALID_ARGS", "input text <text> [--display N]", args)
+        validateInputDisplay(rest, args)?.let { return it }
         // `input text` doesn't accept spaces directly — replace with %s
         val safe = text.replace(' ', '%').replace("'", "")
         val cmd = mutableListOf("input")
-        // text joins the positional args, so only the long `--display` form
-        // (a value flag, not positional) is safe here; `-d N` would leak N
-        // into the text itself.
-        args.get("display")?.let { cmd.addAll(listOf("-d", it)) }
+        // text joins the positional args; the parser consumes `-d N` as a
+        // short value flag, so both spellings are safe to forward here.
+        (args.get("display") ?: args.get("d"))?.let { cmd.addAll(listOf("-d", it)) }
         cmd.addAll(listOf("text", safe))
         val r = ShizukuManager.runProcess(cmd.toTypedArray())
         return if (r.exitCode == 0) okEnvelope(JSONObject().put("text", text), args)
@@ -1027,7 +1113,7 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
             "dismiss" -> notificationDismiss(args)
             "channel" -> notificationChannel(rest.drop(1), args)
             "help", "--help", "-h" -> ok(NOTIFICATION_HELP)
-            else -> NativeOffloadResult(2, "notification: unknown subcommand '$sub'\n$NOTIFICATION_HELP")
+            else -> unknownSubcommand("notification", sub, args)
         }
     }
 
@@ -1128,7 +1214,7 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
             "push" -> filePullPush(args.positional.getOrNull(1), args.positional.getOrNull(2), args, pull = false)
             "rm" -> fileRm(args.positional.getOrNull(1), args)
             "help", "--help", "-h" -> ok(FILE_HELP)
-            else -> NativeOffloadResult(2, "file: unknown subcommand '$sub'\n$FILE_HELP")
+            else -> unknownSubcommand("file", sub, args)
         }
     }
 
@@ -1173,7 +1259,7 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
             "battery" -> deviceBattery(args)
             "usage" -> deviceUsage(args)
             "help", "--help", "-h" -> ok(DEVICE_HELP)
-            else -> NativeOffloadResult(2, "device: unknown subcommand '$sub'\n$DEVICE_HELP")
+            else -> unknownSubcommand("device", sub, args)
         }
     }
 
@@ -1330,25 +1416,6 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
         return obj
     }
 
-    private fun parseNetstats(dump: String, uid: Int): Pair<Long, Long> {
-        if (uid <= 0) return 0L to 0L
-        var rx = 0L; var tx = 0L
-        // `dumpsys netstats detail` prints one stats line per uid/iface/set:
-        //   uid=10299 ... rb=12345 tb=6789      (older)
-        //   uid=10299 ... rxBytes=12345 txBytes=6789
-        // Sum every line that belongs to this uid instead of requiring both
-        // counters on one line.
-        val uidLine = Regex("""\buid=$uid\b""")
-        val rxRe = Regex("""\b(?:rb|rxBytes|rx_bytes)=(\d+)""")
-        val txRe = Regex("""\b(?:tb|txBytes|tx_bytes)=(\d+)""")
-        for (line in dump.lineSequence()) {
-            if (!uidLine.containsMatchIn(line)) continue
-            rxRe.find(line)?.groupValues?.get(1)?.toLongOrNull()?.let { rx += it }
-            txRe.find(line)?.groupValues?.get(1)?.toLongOrNull()?.let { tx += it }
-        }
-        return rx to tx
-    }
-
     /** Pull all `--<flag-prefix> key=value` repeated args. */
     private fun extras(@Suppress("UNUSED_PARAMETER") args: OffloadArgs, prefix: String): List<Pair<String, String>> {
         // OffloadArgs collapses repeated --key value into a single map entry.
@@ -1416,6 +1483,14 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
         val exit = if (code in ARG_ERROR_CODES) EXIT_INVALID_ARGS else 1
         return NativeOffloadResult(exit, body + "\n")
     }
+
+    /** R4: every group's unknown subcommand uses the same JSON error shape. */
+    private fun unknownSubcommand(group: String, sub: String, args: OffloadArgs): NativeOffloadResult =
+        errEnvelope(
+            "INVALID_ARGS",
+            "$group: unknown subcommand '$sub'. Run `android-shizuku-cli $group --help` for usage.",
+            args,
+        )
 
     companion object {
         private const val TAG = "ShizukuOffload"

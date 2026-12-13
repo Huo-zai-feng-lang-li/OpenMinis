@@ -60,6 +60,15 @@ class VdOffloadHandler(private val context: Context) : NativeOffloadHandler {
      */
     private val recentlyReleased = LinkedHashMap<Int, Long>()
 
+    /**
+     * R5/A: reuse is intentionally limited to displays a `run` created. A
+     * display made by `create`/`launch` is owned by the app but has no run
+     * target yet; this set makes the documented "run-owned" rule explicit and
+     * keeps help text and behavior in sync.
+     */
+    private val runOwnedDisplays: MutableSet<Int> =
+        java.util.Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap<Int, Boolean>())
+
     companion object {
         private const val TAG = "VdOffload"
         private const val TOOL = "android-vd-cli"
@@ -157,11 +166,15 @@ Subcommands:
                    SHIZUKU_NOT_READY means the task list could not be read.
                    Envelope: pinned (bool), taskId (int).
   run <component> [--user <u>] [--w N --h N --dpi N] [--wait <ms>] [--fresh]
-                   Fast path: if <component> is already the top task on an
-                   owned private display (same session, same user, fresh
-                   non-black frame), reuse it — no create, no force-stop,
-                   no cold start — repin, settle briefly, shot. Otherwise
-                   cold path: create the display (leak-sweep included),
+                   Fast path: if <component> is already the top task on a
+                   private display that an earlier `run` created in this
+                   process (same session, same user, fresh non-black frame),
+                   reuse it — no create, no force-stop, no cold start — repin,
+                   settle briefly, shot. A display created only by
+                   `create`/`launch` is NOT run-owned: the first `run` after
+                   it takes the cold path once; the next `run` reuses the
+                   display that `run` then created. Otherwise cold path:
+                   create the display (leak-sweep included),
                    move <component> onto it, wait up to 45s (field-measured
                    Alipay cold start 41s) for the first non-black frame,
                    then give it up to 2s to settle (two consecutive similar
@@ -372,7 +385,10 @@ Common flags: --compact / -q / --quiet.
                 )
             }
             .forEach { d ->
-                if (MinisAgentDisplayManager.release(d.displayId)) released += d.displayId
+                if (MinisAgentDisplayManager.release(d.displayId)) {
+                    released += d.displayId
+                    runOwnedDisplays.remove(d.displayId)
+                }
             }
         return released
     }
@@ -406,6 +422,7 @@ Common flags: --compact / -q / --quiet.
         if (!MinisAgentDisplayManager.release(id)) {
             val releasedAt = recentlyReleased[id]
             if (releasedAt != null && System.currentTimeMillis() - releasedAt <= RELEASE_IDEMPOTENT_MS) {
+                runOwnedDisplays.remove(id)
                 return okEnvelope(
                     JSONObject()
                         .put("displayId", id)
@@ -418,6 +435,7 @@ Common flags: --compact / -q / --quiet.
             return vdNotFound(id, args, removedTasks)
         }
         recentlyReleased[id] = System.currentTimeMillis()
+        runOwnedDisplays.remove(id)
         if (recentlyReleased.size > 32) recentlyReleased.remove(recentlyReleased.keys.first())
         return okEnvelope(
             JSONObject()
@@ -752,6 +770,7 @@ Common flags: --compact / -q / --quiet.
         val created = createDisplay(args, sessionId)
         if (created is VdCreateResult.Failed) return errEnvelope(created.code, created.message, args)
         val d = (created as VdCreateResult.Ok).display
+        runOwnedDisplays.add(d.displayId)
         val t0 = SystemClock.elapsedRealtime()
 
         // 2. launch — reuse the force-stop + am-start move so `run` and
@@ -763,6 +782,7 @@ Common flags: --compact / -q / --quiet.
             // `run` is the only caller that owns the display lifetime, so
             // cleanup lives here.
             val released = MinisAgentDisplayManager.release(d.displayId)
+            runOwnedDisplays.remove(d.displayId)
             return errEnvelope(
                 launchOutcome.code,
                 launchOutcome.message + " (display ${d.displayId} released" +
@@ -796,6 +816,7 @@ Common flags: --compact / -q / --quiet.
             }
             if (!rePinned) {
                 MinisAgentDisplayManager.release(d.displayId)
+                runOwnedDisplays.remove(d.displayId)
                 return errEnvelope(
                     "APP_ESCAPED",
                     "$pkg is not on display ${d.displayId} after launch + repin" +
@@ -973,6 +994,7 @@ Common flags: --compact / -q / --quiet.
     ): AgentDisplayApi? {
         val candidates = MinisAgentDisplayManager.list()
             .filterIsInstance<MinisShellAgentDisplay>()
+            .filter { it.displayId in runOwnedDisplays }
             .map { d ->
                 val topId = MinisShellClient.topTaskId(d.displayId)
                 VdReuseCandidate(

@@ -114,6 +114,16 @@ jobs:
           ls -la src/android/app/src/main/jniLibs/arm64-v8a/
           ls -la src/android/app/src/main/assets/proot-aarch64
 
+      - name: Unit tests (CLI R2)
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.1.12297006
+        run: |
+          echo "sdk.dir=$ANDROID_HOME" > src/android/local.properties
+          cd src/android
+          ./gradlew --no-daemon --build-cache :app:testGithubDebugUnitTest \
+            --tests 'com.openminis.app.sandbox.offload.NetstatsParserTest' \
+            --tests 'com.openminis.app.sandbox.offload.DisplayMetricsMatchTest'
+
       - name: Gradle build
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.1.12297006

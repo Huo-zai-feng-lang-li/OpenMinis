@@ -53,7 +53,9 @@ internal object OffloadEnvelope {
             else -> EXIT_RUNTIME
         }
 
-        if (parsed is JSONObject && parsed.has("ok")) return result
+        if (parsed is JSONObject && parsed.has("ok")) {
+            return canonicalizeExisting(result, parsed, exit)
+        }
 
         val body = if (exit == EXIT_OK) {
             JSONObject()
@@ -84,6 +86,45 @@ internal object OffloadEnvelope {
                 )
         }
         return NativeOffloadResult(if (exit == EXIT_OK) 0 else exit, body.toString() + "\n")
+    }
+
+    /**
+     * R4b: older handlers (notably minis-config) wrote
+     * `{"ok":false,"error":"unknown_path","reason":"…"}`. Rewrite that into
+     * the M4 nested shape without touching a handler that already complies.
+     */
+    private fun canonicalizeExisting(
+        result: NativeOffloadResult,
+        parsed: JSONObject,
+        exit: Int,
+    ): NativeOffloadResult {
+        if (parsed.optBoolean("ok", false)) return result
+        val error = parsed.opt("error")
+        if (error is JSONObject &&
+            error.optString("code").isNotBlank() &&
+            error.optString("message").isNotBlank()
+        ) {
+            return result
+        }
+        val rawCode = when (error) {
+            is String -> error
+            is JSONObject -> error.optString("code")
+            else -> parsed.optString("code")
+        }.ifBlank { "OPERATION_FAILED" }
+        val message = parsed.optString("message")
+            .ifBlank { parsed.optString("reason") }
+            .ifBlank { rawCode }
+        val fixed = JSONObject(parsed.toString())
+        fixed.put(
+            "error",
+            JSONObject()
+                .put("code", rawCode.uppercase(java.util.Locale.US))
+                .put("message", message),
+        )
+        fixed.remove("reason")
+        fixed.remove("message")
+        val fixedExit = if (exit == EXIT_OK) EXIT_RUNTIME else exit
+        return NativeOffloadResult(fixedExit, fixed.toString() + "\n")
     }
 
     private fun parseJson(raw: String): Any? {

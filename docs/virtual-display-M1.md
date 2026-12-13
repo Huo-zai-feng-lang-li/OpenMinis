@@ -134,6 +134,16 @@ OWN_FOCUS+STEAL_TOP_FOCUS_DISABLED（API34+；降级后无此保护，见 P0 文
 `released[]` 字段保留，列出本次 create 真正回收的 display id。需要腾位时显式
 `android-vd-cli release <id>`（60s 内重复 release 幂等返回 `released:false`）。
 
+**resize（R2，2.06 起）**：`display set --display <vd>` 不再相信 `wm size -d` 的
+退出码。命令执行后用进程内 `DisplayManager.getRealMetrics` 复核；ROM 接受命令但
+实际尺寸/密度未变时返回 `NOT_SUPPORTED`（exit 1），不写 `changes`、不伪造
+`after`。需要改 VD 尺寸请 `release` 后按新 `--w/--h` 重建。
+
+**run 复用（R5/A，2.06 起）**：复用候选只包含**本进程内 `run` 自己创建的屏**。
+`create`/`launch` 建的屏不算 run-owned：`create 230 → launch 230 → run` 第一次
+仍会冷启并新建（如 231），第二次 `run` 才复用 231。帮助文本已按此写明；需要强制
+新建用 `--fresh`。
+
 
 
 | 风险 | 说明 / 对策 |

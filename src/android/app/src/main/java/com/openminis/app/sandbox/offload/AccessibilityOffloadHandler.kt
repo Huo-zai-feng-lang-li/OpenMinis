@@ -86,8 +86,10 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
 
   ui dump [--display N] [--depth N] [--visible-only true|false] [--compact]
       Whole tree of one display. Output: {displayId, count, nodes[]}.
-      node.nodeId is stable across dump/find for an unchanged node, so ids
-      from a dump can be passed straight to `tap node` / `ui node`.
+      node.nodeId is best-effort stable across dump/find while the node is
+      unchanged: same window, viewId, class, text, description and bounds.
+      A changed label/bounds/window gets a new id; ids are valid for 60s,
+      so re-dump before tapping after a long pause.
 
   ui find <text> [--display N] [--contains] [--limit N] [--index N]
       Nodes whose text OR contentDescription contains <text> (case-insensitive),

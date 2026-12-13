@@ -379,13 +379,15 @@ class ConfigOffloadHandler : NativeOffloadHandler {
         reason: String,
         appendHelp: Boolean = false,
     ): NativeOffloadResult {
+        // M4/R4b: errors use the same nested envelope as every other CLI.
+        // Usage, when requested, belongs in message; appending prose after
+        // the JSON made the output unparseable.
+        val message = if (appendHelp) "$reason\n\n$HELP_TEXT" else reason
         val obj = JSONObject().apply {
             put("ok", false)
-            put("error", code.lowercase())
-            put("reason", reason)
+            put("error", JSONObject().put("code", code).put("message", message))
         }
-        val body = OffloadOutput.formatBody(obj.toString(2), args) + "\n" +
-            (if (appendHelp) HELP_TEXT else "")
+        val body = OffloadOutput.formatBody(obj.toString(2), args) + "\n"
         return NativeOffloadResult(exitCode, body)
     }
 
