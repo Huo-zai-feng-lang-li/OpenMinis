@@ -606,14 +606,14 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
         val afterWm = readDisplayMetrics(target)
         var actual = actualDisplayMetrics(target)
         var tries = 0
-        while (tries < 4 && !metricsMatch(actual, afterWm, w, h, density)) {
+        while (tries < 4 && !metricsMatch(actual, w, h, density)) {
             Thread.sleep(100)
             actual = actualDisplayMetrics(target)
             tries++
         }
-        if (!metricsMatch(actual, afterWm, w, h, density)) {
+        if (!metricsMatch(actual, w, h, density)) {
             val observed = actual?.let { "${it.first} @ ${it.second}dpi" }
-                ?: afterWm.optString("size", "unknown")
+                ?: "unreadable"
             return errEnvelope(
                 "NOT_SUPPORTED",
                 "display $target did not change (still $observed). This ROM accepts " +
@@ -624,7 +624,10 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
             )
         }
         val after = JSONObject(afterWm.toString())
-        actual?.let { after.put("size", it.first).put("density", it.second) }
+        actual?.let {
+            after.put("size", it.first)
+            if (it.second > 0) after.put("density", it.second)
+        }
         return okEnvelope(
             JSONObject()
                 .put("displayId", target)
@@ -728,17 +731,41 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
     }
 
     /**
-     * The size/density the display is ACTUALLY running at, read from the
-     * in-process DisplayManager (not `wm`, which can echo an override the
-     * compositor ignored). Null when the display is not visible to this app.
+     * The size/density the display is ACTUALLY running at.
+     *
+     * For `android-vd-cli` displays the authoritative size is the ImageReader
+     * buffer owned by [MinisAgentDisplayManager]: `wm size -d` can update
+     * DisplayInfo (and even `dumpsys display`) while the compositor keeps the
+     * original buffer, which is exactly the field-reported fake success. The
+     * buffer only changes when the display is recreated, so a resize that
+     * claims success without a new buffer is rejected.
+     *
+     * The main display / non-managed ids fall back to the logical display
+     * metrics; `getRealMetrics()` would report the physical panel and ignore
+     * a legitimate `wm size --force` override on display 0.
      */
     private fun actualDisplayMetrics(id: Int): Pair<String, Int>? {
+        val managed = MinisAgentDisplayManager.get(id)
+        val liveDensity = try {
+            val dm = context.getSystemService(DisplayManager::class.java)
+            val display = dm?.getDisplay(id)
+            if (display == null) -1 else {
+                val metrics = DisplayMetrics()
+                display.getMetrics(metrics)
+                metrics.densityDpi
+            }
+        } catch (t: Throwable) {
+            AppLogger.warning(TAG, "display $id density unavailable: ${t.message}")
+            -1
+        }
+        if (managed != null) {
+            return "${managed.bufferWidth}x${managed.bufferHeight}" to liveDensity
+        }
         return try {
             val dm = context.getSystemService(DisplayManager::class.java) ?: return null
             val display = dm.getDisplay(id) ?: return null
             val metrics = DisplayMetrics()
-            @Suppress("DEPRECATION")
-            display.getRealMetrics(metrics)
+            display.getMetrics(metrics)
             if (metrics.widthPixels <= 0 || metrics.heightPixels <= 0) return null
             "${metrics.widthPixels}x${metrics.heightPixels}" to metrics.densityDpi
         } catch (t: Throwable) {
@@ -750,14 +777,12 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
     /** R2 verification: requested size may be swapped by rotation. */
     private fun metricsMatch(
         actual: Pair<String, Int>?,
-        fallback: JSONObject,
         wantW: Int?,
         wantH: Int?,
         wantDensity: Int?,
     ): Boolean {
-        val size = actual?.first ?: fallback.optString("size")
-        val density = actual?.second ?: fallback.optInt("density", -1)
-        return DisplayMetricsMatch.matches(size, density, wantW, wantH, wantDensity)
+        if (actual == null) return false
+        return DisplayMetricsMatch.matches(actual.first, actual.second, wantW, wantH, wantDensity)
     }
 
     // ─── Group: settings ──────────────────────────────────────────────────
