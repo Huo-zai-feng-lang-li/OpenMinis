@@ -201,6 +201,10 @@ class MinisAccessibilityService : AccessibilityService() {
         val builder = GestureDescription.Builder().addStroke(stroke)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             builder.setDisplayId(displayId)
+        } else if (displayId != android.view.Display.DEFAULT_DISPLAY) {
+            // Pre-R has no per-display gesture: dispatching would silently
+            // land the tap on the phone's screen. Refuse instead.
+            return false
         }
         val gesture = builder.build()
         val done = CountDownLatch(1)

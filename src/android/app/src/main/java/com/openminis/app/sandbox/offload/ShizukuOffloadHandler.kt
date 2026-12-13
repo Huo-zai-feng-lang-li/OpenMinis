@@ -455,10 +455,9 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
         }
         val r = ShizukuManager.runProcess(cmd.toTypedArray(), timeoutMs = 15_000)
         return if (r.exitCode == 0) {
-            // `am start -W` prints "Status: ok" / "Error: ..." on stdout and
-            // still exits 0 for some failures — treat an explicit Error as a
-            // failure so callers do not get `ok:true` for a dead start.
-            if (r.stdout.contains("Error:")) {
+            // `am start -W` prints "Status: ok" / "Error: ..." and some
+            // failures land on stderr while exit stays 0 — check both streams.
+            if (r.combined.contains("Error:")) {
                 errEnvelope("OPERATION_FAILED", sanitizeShellMessage(r.combined.ifBlank { r.stdout }), args)
             } else {
                 okEnvelope(

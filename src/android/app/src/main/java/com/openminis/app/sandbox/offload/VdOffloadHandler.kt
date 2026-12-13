@@ -398,9 +398,11 @@ Common flags: --compact / -q / --quiet.
             ?: return errEnvelope("INVALID_ARGS", "usage: $TOOL release <displayId>", args)
         // Remove the task/window rows first: DESTROY_CONTENT_ON_REMOVAL is
         // not honoured by every ROM, and a dead display id still showing in
-        // `dumpsys` is exactly the residue the field report saw. The host
-        // does this again on shell-owned displays (idempotent).
-        val removedTasks = MinisShellClient.removeTasksOn(id)
+        // `dumpsys` is exactly the residue the field report saw. Only do this
+        // for a display WE track: `release 1` must not sweep a physical HDMI
+        // display's tasks just because its id is not ours.
+        val owned = MinisAgentDisplayManager.get(id) != null
+        val removedTasks = if (owned) MinisShellClient.removeTasksOn(id) else 0
         if (!MinisAgentDisplayManager.release(id)) {
             val releasedAt = recentlyReleased[id]
             if (releasedAt != null && System.currentTimeMillis() - releasedAt <= RELEASE_IDEMPOTENT_MS) {
