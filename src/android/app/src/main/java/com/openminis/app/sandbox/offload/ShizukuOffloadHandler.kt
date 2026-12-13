@@ -1070,11 +1070,20 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
      * valid virtual display still goes through `input -d <id>`.
      */
     private fun validateInputDisplay(rest: List<String>, args: OffloadArgs): NativeOffloadResult? {
-        val raw = inputDisplayId(rest) ?: return null
+        val hasDisplayOption = rest.any {
+            it == "-d" || it == "--display" || it.startsWith("--display=")
+        }
+        val raw = inputDisplayId(rest)
+        if (raw == null) {
+            if (hasDisplayOption) {
+                return errEnvelope("INVALID_ARGS", "--display requires a numeric display id", args)
+            }
+            return null
+        }
         val id = raw.toIntOrNull()
             ?: return errEnvelope("INVALID_ARGS", "--display must be a numeric display id (got '$raw')", args)
         if (id < 0) return errEnvelope("INVALID_ARGS", "--display must be >= 0 (got $id)", args)
-        if (!displayExists(id)) {
+        if (!inputDisplayExists(id)) {
             return errEnvelope(
                 "DISPLAY_NOT_FOUND",
                 "no display $id; run `android-shizuku-cli display list` or `android-vd-cli list`",
@@ -1082,6 +1091,28 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
             )
         }
         return null
+    }
+
+    /**
+     * R3: `input` must reject a display id that only `wm size -d` echoes.
+     * Some ROMs print the main display's size for an unknown id and exit 0,
+     * so the shared [displayExists] fallback can be a false positive. For
+     * input, the authoritative sources are the app-managed display registry
+     * and `dumpsys display`; a real `android-vd-cli` display is always in the
+     * former, and system displays are in the latter.
+     */
+    private fun inputDisplayExists(id: Int): Boolean {
+        if (id == DEFAULT_DISPLAY_ID) return true
+        if (MinisAgentDisplayManager.get(id) != null) return true
+        try {
+            val dm = context.getSystemService(DisplayManager::class.java)
+            if (dm?.getDisplay(id) != null) return true
+        } catch (t: Throwable) {
+            AppLogger.warning(TAG, "input display $id probe failed: ${t.message}")
+        }
+        val dump = ShizukuManager.runProcess(arrayOf("dumpsys", "display"), timeoutMs = 6_000)
+        return dump.exitCode == 0 &&
+            Regex("""(?:mDisplayId=|displayId=)\s*$id\b""").containsMatchIn(dump.stdout)
     }
 
     private fun inputTap(x: String?, y: String?, rest: List<String>, args: OffloadArgs): NativeOffloadResult {
