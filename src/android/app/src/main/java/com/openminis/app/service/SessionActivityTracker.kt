@@ -1521,7 +1521,7 @@ object SessionActivityTracker {
             // released, and any task-driven dispatch in between re-updates it.
             if (AgentForegroundService.vdDisplayResident()) {
                 Log.d(TAG, "virtual display resident — keeping the foreground service alive")
-                return
+                return@locked
             }
             when (serviceGate.stop()) {
                 FgsStartGate.Outcome.STOPPED -> Log.d(TAG, "All sessions complete, service stopped")

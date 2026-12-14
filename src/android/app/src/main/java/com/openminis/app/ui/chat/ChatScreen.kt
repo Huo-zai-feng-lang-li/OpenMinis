@@ -3473,7 +3473,7 @@ fun ChatScreen(
                                     }
                                 },
                                 leadingIcon = {
-                                    MenuItemIcon(Icons.Outlined.Edit)
+                                    MenuItemIcon(Icons.Filled.Edit)
                                 },
                             )
                             // [T-multi-select-share] Share Chat… beside New Chat (iOS
