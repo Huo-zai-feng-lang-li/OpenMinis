@@ -16505,7 +16505,10 @@ class ChatViewModel(
                     registry.setRoundCount(jobId, turns)
                 }
             }
+        }
+    }
 
+    /**
      * [FEAT-261028-04] Tick a running child's budget clock until it stops:
      * the warning, the wrap-up request, the tool stop, then the cancel. Shared
      * by the background path and resume. True when it cancelled the child for

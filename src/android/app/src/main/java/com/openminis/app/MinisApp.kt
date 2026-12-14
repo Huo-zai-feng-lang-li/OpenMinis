@@ -966,7 +966,6 @@ class MinisApp : Application(), ImageLoaderFactory {
                     sendPort = com.openminis.app.sandbox.offload.SessionsSendPort.forApp(this),
                 ),
             ),
-            ),
         )
         // [T-android-scheduled-tasks-full] minis-scheduled — create/list/run
         // timed AI tasks (new chat / follow-up / re-run), mirroring the in-app

@@ -132,6 +132,7 @@ internal fun ChatViewModel.addAttachment(attachment: InputAttachment) {
 internal fun ChatViewModel.addAttachments(items: List<InputAttachment>) {
     if (items.isEmpty()) return
     _attachments.value = _attachments.value + items
+}
 
 /** [FEAT-261112-07] Ask the chat page to focus the composer (see [AddToChatInput]). */
 internal fun ChatViewModel.requestComposerFocus() {
