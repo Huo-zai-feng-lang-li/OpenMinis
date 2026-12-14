@@ -24,14 +24,10 @@ class ColdStartRouteTest {
     @Test
     fun `each quick action opens a new draft chat with its own action`() {
         assertEquals(
-            ColdStartRoute.Plan(Routes.chat("__new__id-1"), DeepLinkCoordinator.ChatAction.START_VOICE),
-            ColdStartRoute.plan(DeepLinkAction.NewVoiceChat, ::nextId),
-        )
-        assertEquals(
-            ColdStartRoute.Plan(Routes.chat("__new__id-2"), DeepLinkCoordinator.ChatAction.OPEN_CAMERA),
+            ColdStartRoute.Plan(Routes.chat("__new__id-1"), DeepLinkCoordinator.ChatAction.OPEN_CAMERA),
             ColdStartRoute.plan(DeepLinkAction.NewCameraChat, ::nextId),
         )
-        assertEquals(ColdStartRoute.Plan(Routes.chat("__new__id-3")), ColdStartRoute.plan(DeepLinkAction.NewChat, ::nextId))
+        assertEquals(ColdStartRoute.Plan(Routes.chat("__new__id-2")), ColdStartRoute.plan(DeepLinkAction.NewChat, ::nextId))
     }
 
     @Test

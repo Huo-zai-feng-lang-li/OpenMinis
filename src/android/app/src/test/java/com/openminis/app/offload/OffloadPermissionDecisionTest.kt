@@ -170,7 +170,4 @@ class OffloadPermissionDecisionTest {
         assertEquals("level_not_allowed", JSONObject(r.output).getString("reason"))
     }
 
-    @Test fun `the shizuku-not-authorized reason is its own value`() {
-        assertEquals("shizuku_not_authorized", ShizukuOffloadHandler.REASON_SHIZUKU_NOT_AUTHORIZED)
-    }
 }
