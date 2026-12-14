@@ -109,5 +109,9 @@ class HelperRunnerArgsTest {
         assertEquals("C2", HelperRunner.childSessionIdFrom(HelperRunner.resultJson("completed", "", "m", HelperModelTier.PRIMARY, "primary", 1, 0, "C2", "J")))
         assertNull(HelperRunner.childSessionIdFrom("not json"))
         assertNull(HelperRunner.childSessionIdFrom(HelperRunner.rejectionJson("empty_task", "x")))
+        // Completed blocks can arrive inside a dispatch envelope, or with the
+        // result payload stringified one level down; both must resolve.
+        assertEquals("C3", HelperRunner.childSessionIdFrom("""{"ok":true,"data":{"child_session_id":"C3"}}"""))
+        assertEquals("C4", HelperRunner.childSessionIdFrom("""{"ok":true,"data":"{\"child_session_id\":\"C4\"}"}"""))
     }
 }

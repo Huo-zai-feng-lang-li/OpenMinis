@@ -174,7 +174,7 @@ internal object SubAgentPillModel {
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-internal fun SubAgentPill(currentSessionId: () -> String) {
+internal fun SubAgentPill(currentSessionId: () -> String, fillWidth: Boolean = true) {
     val context = LocalContext.current
     val jobsAll by AgentJobRegistry.jobs.collectAsState()
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
@@ -214,6 +214,7 @@ internal fun SubAgentPill(currentSessionId: () -> String) {
         val s = state ?: return@AnimatedVisibility
         SubAgentPillCard(
             state = s,
+            fillWidth = fillWidth,
             job = s.job,
             now = now,
             onOpen = { listOpen = true },
@@ -410,6 +411,7 @@ private fun SubAgentPillCard(
     onOpen: () -> Unit,
     onHide: () -> Unit,
     onStop: () -> Unit,
+    fillWidth: Boolean,
 ) {
     val haptics = LocalHapticFeedback.current
     var menuOpen by remember { mutableStateOf(false) }
@@ -428,7 +430,8 @@ private fun SubAgentPillCard(
 
     Box(
         contentAlignment = Alignment.Center,
-        modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 6.dp, bottom = 4.dp),
+        modifier = (if (fillWidth) Modifier.fillMaxWidth() else Modifier)
+            .padding(start = if (fillWidth) 12.dp else 0.dp, end = if (fillWidth) 12.dp else 0.dp, top = 6.dp, bottom = 4.dp),
     ) {
         Box {
             Row(

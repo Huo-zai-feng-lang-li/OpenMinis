@@ -117,7 +117,7 @@ internal object ScheduledPillDismissals {
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-internal fun ScheduledTaskPill(currentSessionId: () -> String) {
+internal fun ScheduledTaskPill(currentSessionId: () -> String, fillWidth: Boolean = true) {
     val context = LocalContext.current
     val manager = remember { ScheduledTaskManager(context.applicationContext) }
     val tasksFlow = remember { manager.store().observe() }
@@ -161,6 +161,7 @@ internal fun ScheduledTaskPill(currentSessionId: () -> String) {
         val s = state ?: return@AnimatedVisibility
         PillCard(
             state = s,
+            fillWidth = fillWidth,
             now = now,
             onOpen = { openTask = tasks.firstOrNull { it.id == s.job.id } },
             onHide = {
@@ -228,6 +229,7 @@ private fun PillCard(
     onCancelAll: () -> Unit,
     runNowOffered: () -> Boolean,
     onRunNow: () -> Unit,
+    fillWidth: Boolean,
 ) {
     val haptics = LocalHapticFeedback.current
     var menuOpen by remember { mutableStateOf(false) }
@@ -253,7 +255,8 @@ private fun PillCard(
 
     Box(
         contentAlignment = Alignment.Center,
-        modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 6.dp, bottom = 4.dp),
+        modifier = (if (fillWidth) Modifier.fillMaxWidth() else Modifier)
+            .padding(start = if (fillWidth) 12.dp else 0.dp, end = if (fillWidth) 12.dp else 0.dp, top = 6.dp, bottom = 4.dp),
     ) {
         Box {
             Row(

@@ -899,9 +899,44 @@ object HelperRunner {
     fun isRunningPayload(content: String): Boolean =
         content.trimStart().startsWith("{") && runCatching { JSONObject(content).optString("status") == "running" }.getOrDefault(false)
 
-    /** `child_session_id` from a progress or result block, or null. */
+    /**
+     * `child_session_id` from a progress or result block, or null.
+     *
+     * [T-subagent-completed-detail-entry] Walks nested JSON. A live progress
+     * block carries the id at the top level, but a COMPLETED delegation may
+     * come back wrapped by the tool-dispatch envelope (`{ok:true,data:{…}}`)
+     * or as a stringified nested payload. The old top-level-only read then
+     * returned null, which left the detail sheet's "Minis Computer" icon
+     * inert exactly after the run finished.
+     */
     fun childSessionIdFrom(blockContent: String): String? =
-        runCatching { JSONObject(blockContent).optString("child_session_id", "").ifEmpty { null } }.getOrNull()
+        runCatching { findChildSessionId(JSONObject(blockContent), 0) }.getOrNull()
+
+    private fun findChildSessionId(value: Any?, depth: Int): String? {
+        if (depth > 6) return null
+        when (value) {
+            is JSONObject -> {
+                val direct = value.optString("child_session_id", "")
+                if (direct.isNotEmpty()) return direct
+                val keys = value.keys()
+                while (keys.hasNext()) {
+                    findChildSessionId(value.opt(keys.next()), depth + 1)?.let { return it }
+                }
+            }
+            is JSONArray -> for (i in 0 until value.length()) {
+                findChildSessionId(value.opt(i), depth + 1)?.let { return it }
+            }
+            is String -> {
+                val trimmed = value.trim()
+                if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+                    val nested = runCatching { JSONObject(trimmed) }.getOrNull()
+                        ?: runCatching { JSONArray(trimmed) }.getOrNull()
+                    return findChildSessionId(nested, depth + 1)
+                }
+            }
+        }
+        return null
+    }
 
     /** Map a terminal job state to the payload / callback status word. */
     fun statusWord(state: AgentJobState): String = when (state) {

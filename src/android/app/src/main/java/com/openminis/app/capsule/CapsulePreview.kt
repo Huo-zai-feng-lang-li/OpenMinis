@@ -7,6 +7,7 @@ import android.os.SystemClock
 import android.view.Gravity
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -29,6 +30,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -47,10 +49,13 @@ import com.openminis.app.accessibility.MinisAccessibilityService
 import com.openminis.app.display.MinisAgentDisplayManager
 import com.openminis.app.logging.AppLogger
 import com.openminis.app.shizuku.MinisShellClient
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /** Max fps the capsule card stream is pushed at (Mika `capsule.PREVIEW_FPS`). */
 const val PREVIEW_FPS = 5
@@ -306,10 +311,29 @@ object MinisCapsule {
 @Composable
 fun CapsuleContent(displayId: Int) {
     val display = remember(displayId) { MinisAgentDisplayManager.get(displayId) }
+    val context = LocalContext.current
     val displayIdLabel = stringResource(R.string.capsule_vd_display, displayId)
     var frame: Bitmap? by remember { mutableStateOf(null) }
     var paused by remember { mutableStateOf(false) }
     var tick by remember { mutableStateOf(0L) }
+    // [T-vd-capsule-app-title] The card names the app the agent actually
+    // launched on this screen. `launchedApp` is a binder lookup with no shell
+    // spawn (see MinisShellClient), so reading it during composition is cheap.
+    // Re-read every 2 s because the agent may launch AFTER the capsule mounts;
+    // a screen that was never launched on keeps the "屏 N" form.
+    val titleBucket = SystemClock.elapsedRealtime() / 2_000L
+    val launchedPackage = remember(displayId, titleBucket) { MinisShellClient.launchedApp(displayId) }
+    val launchedLabel = remember(launchedPackage) {
+        launchedPackage?.let { pkg ->
+            runCatching {
+                val pm = context.packageManager
+                pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString()
+            }.getOrElse { pkg.substringAfterLast('.') }
+        }
+    }
+    val displayTitle = launchedLabel ?: displayIdLabel
+    val scope = rememberCoroutineScope()
+    var backBusy by remember { mutableStateOf(false) }
     // Tapping the frame toggles the expanded (bigger, moved up) state; the
     // window is BOTTOM|END-anchored so it grows up + to the left.
     var expanded by remember { mutableStateOf(false) }
@@ -359,24 +383,29 @@ fun CapsuleContent(displayId: Int) {
     val cardH = ((area?.height ?: 2520) * (if (expanded) 0.6f else 0.4f)) / pxPerDp
 
     if (minimized) {
-        // Collapsed state: a 36dp rounded square showing only the screen
-        // glyph + number, pinned in the bottom-right corner. Tap to restore
+        // Collapsed state: a 40dp rounded square with the app initial and
+        // screen number, pinned in the bottom-right corner. Tap to restore
         // the full card (the overlay window resizes with the content).
         Box(
             modifier = Modifier
-                .size(36.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .background(Color(0xE61B1B1B))
+                .size(40.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(Color(0xF21B1B1B))
+                .border(0.5.dp, Color(0x33FFFFFF), RoundedCornerShape(12.dp))
                 .clickable { minimizedState.value = false },
             contentAlignment = Alignment.Center,
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(text = "🖥", fontSize = 11.sp, color = Color(0xEEEEEEEE))
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(
+                    text = (launchedLabel ?: "屏").take(1),
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color(0xF2FFFFFF),
+                )
                 Text(
                     text = displayId.toString(),
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = Color(0xEEEEEEEE),
+                    fontSize = 8.sp,
+                    color = Color(0x99FFFFFF),
                 )
             }
         }
@@ -391,16 +420,41 @@ fun CapsuleContent(displayId: Int) {
             .padding(8.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                text = displayIdLabel,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = Color(0xEEEEEEEE),
-                modifier = Modifier.weight(1f),
-            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = displayTitle,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color(0xEEEEEEEE),
+                    maxLines = 1,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                )
+                if (launchedLabel != null) {
+                    Text(
+                        text = displayIdLabel,
+                        fontSize = 9.sp,
+                        color = Color(0x88FFFFFF),
+                        maxLines = 1,
+                    )
+                }
+            }
             CapsuleButton(Icons.AutoMirrored.Filled.ArrowBack,
                 stringResource(R.string.capsule_vd_btn_back)) {
-                MinisShellClient.injectKey(displayId, 4) // KEYCODE_BACK
+                // [T-vd-capsule-back-real] A real BACK in the virtual app: the
+                // injector may wait up to 10 s for the shell host, so it runs
+                // off the main thread. When no host/app answers, the card
+                // minimizes instead of silently swallowing the tap (the old
+                // placeholder behaviour).
+                if (!backBusy) {
+                    backBusy = true
+                    scope.launch {
+                        val ok = withContext(Dispatchers.IO) {
+                            MinisShellClient.injectKey(displayId, 4) // KEYCODE_BACK
+                        }
+                        backBusy = false
+                        if (!ok) minimizedState.value = true
+                    }
+                }
             }
             CapsuleButton(
                 if (paused) Icons.Filled.PlayCircle else Icons.Filled.Pause,
@@ -428,7 +482,7 @@ fun CapsuleContent(displayId: Int) {
             if (f != null && !f.isRecycled) {
                 Image(
                     bitmap = f.asImageBitmap(),
-                    contentDescription = displayIdLabel,
+                    contentDescription = displayTitle,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize(),
                 )

@@ -25,8 +25,8 @@ import kotlinx.coroutines.delay
  *
  * - exactly ONE of the two visible -> that pill is centred on the whole
  *   row (it owns the full width and centers itself);
- * - BOTH visible -> each keeps its own 50 % lane and centers in it
- *   (split, not jammed to the edges);
+ * - BOTH visible -> two wrap-content pills in a SpaceEvenly row, so the
+ *   left margin, the gap and the right margin are equal;
  * - neither visible -> an empty row, nothing pinned.
  *
  * The visibility decision mirrors each pill's own show/hide logic
@@ -62,18 +62,24 @@ internal fun PinnedPillRow(currentSessionId: () -> String) {
 
     Row(
         modifier = Modifier.fillMaxWidth().padding(top = 2.dp, bottom = 2.dp),
+        horizontalArrangement = androidx.compose.foundation.layout.Arrangement.SpaceEvenly,
+        verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
     ) {
         when {
             shownSched && shownSub -> {
-                Box(modifier = Modifier.weight(1f)) {
-                    ScheduledTaskPill(currentSessionId = currentSessionId)
-                }
-                Box(modifier = Modifier.weight(1f)) {
-                    SubAgentPill(currentSessionId = currentSessionId)
-                }
+                // SpaceEvenly puts three equal gaps around two wrap-content
+                // pills: left edge, between pills, and right edge. That is
+                // exactly the symmetry the top bar promises (and the previous
+                // two weighted lanes left a wider centre gap than the edges).
+                ScheduledTaskPill(currentSessionId = currentSessionId, fillWidth = false)
+                SubAgentPill(currentSessionId = currentSessionId, fillWidth = false)
             }
-            shownSched -> ScheduledTaskPill(currentSessionId = currentSessionId)
-            shownSub -> SubAgentPill(currentSessionId = currentSessionId)
+            shownSched -> Box(modifier = Modifier.fillMaxWidth(), contentAlignment = androidx.compose.ui.Alignment.Center) {
+                ScheduledTaskPill(currentSessionId = currentSessionId)
+            }
+            shownSub -> Box(modifier = Modifier.fillMaxWidth(), contentAlignment = androidx.compose.ui.Alignment.Center) {
+                SubAgentPill(currentSessionId = currentSessionId)
+            }
             else -> Unit
         }
     }
