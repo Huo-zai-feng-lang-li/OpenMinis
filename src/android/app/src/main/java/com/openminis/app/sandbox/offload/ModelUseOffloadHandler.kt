@@ -44,6 +44,21 @@ class ModelUseOffloadHandler(
             return NativeOffloadResult(if (args.positional.isEmpty()) 2 else 0, HELP)
         }
 
+        // P1: a value flag this CLI does not document (e.g. `list --filter x`)
+        // used to be parsed and then ignored, returning the full list with
+        // exit 0. Reject it before dispatching, like every other CLI.
+        val unknown = (args.flagNames + args.valueNames) - KNOWN_FLAGS
+        if (unknown.isNotEmpty()) {
+            val err = JSONObject()
+                .put("ok", false)
+                .put("error", JSONObject()
+                    .put("code", "INVALID_ARGS")
+                    .put("message", "unknown flag${if (unknown.size > 1) "s" else ""}: " +
+                        unknown.sorted().joinToString(", ") { "--$it" } +
+                        ". Run `minis-model-use list --help`."))
+            return NativeOffloadResult(2, err.toString(2) + "\n")
+        }
+
         return try {
             when (val sub = args.positional[0]) {
                 "list" -> cmdList(args)
@@ -1756,6 +1771,11 @@ class ModelUseOffloadHandler(
 
     companion object {
         private const val TAG = "ModelUseOffload"
+        /** Every option documented by [HELP]; anything else is a typo, not a filter. */
+        private val KNOWN_FLAGS = setOf(
+            "provider", "modality", "model", "input", "output", "system",
+            "system-file", "max-tokens", "temperature", "h", "help",
+        ) + OffloadOutput.OUTPUT_FLAGS
         private const val NO_MODELS_HINT =
             "No models available. Go to Settings > Model Groups to add models that the agent can use."
 

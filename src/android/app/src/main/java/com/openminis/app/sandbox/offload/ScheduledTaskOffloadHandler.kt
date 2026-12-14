@@ -307,7 +307,12 @@ class ScheduledTaskOffloadHandler(private val context: Context) : NativeOffloadH
     private fun taskJson(t: ScheduledTask): JSONObject = JSONObject().apply {
         put("id", t.id)
         put("label", t.label)
-        put("time", "%02d:%02d".format(t.timeOfDayHour, t.timeOfDayMinute))
+        // P1: only a calendar trigger has a time-of-day. `--after` /
+        // `--interval` rows still store the 09:00 default internally, but
+        // reporting it here made delayed tasks look like 9am schedules.
+        if (t.triggerKind == ScheduledTriggerKind.CALENDAR) {
+            put("time", "%02d:%02d".format(t.timeOfDayHour, t.timeOfDayMinute))
+        }
         put("repeat", t.repeatMode.name.lowercase())
         if (t.customDays.isNotEmpty()) put("days", JSONArray(t.customDays.toList()))
         put("prompt", t.prompt)

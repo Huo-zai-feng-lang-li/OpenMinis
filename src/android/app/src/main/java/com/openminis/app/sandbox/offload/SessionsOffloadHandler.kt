@@ -203,6 +203,15 @@ class SessionsOffloadHandler(
             }
         val limit = parseLimit(args)
         val offset = (args.getInt("offset") ?: 0).coerceAtLeast(0)
+        // A missing session used to return ok:true/total:0, indistinguishable
+        // from a real empty chat. Check the row first; a real empty session
+        // still returns the normal empty page.
+        val exists = runBlocking { repo.getSession(sessionId) != null }
+        if (!exists) {
+            val err = errorEnvelope("messages", "SESSION_NOT_FOUND", "No session with id $sessionId.")
+            err.getJSONObject("error").put("session_id", sessionId)
+            return NativeOffloadResult(1, OffloadOutput.formatBody(err.toString(2), args) + "\n")
+        }
         // [T-android-sessions-cli-full] --full lifts the per-message text cap
         // from the default 600 to 50000 chars (iOS parity). Previously the flag
         // was silently ignored — every message stayed truncated at 600 no

@@ -1085,9 +1085,14 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
     }
 
     private fun scrollToText(args: OffloadArgs): NativeOffloadResult {
-        val svc = svcOrThrow()
         val text = args.positional.getOrNull(2)
             ?: return NativeOffloadResult(2, "$TOOL scroll to-text: missing <text>\n")
+        // P1: an empty/blank needle makes `contains` match the first node on
+        // screen (found:true), which is never what the caller meant.
+        if (text.isBlank()) {
+            return err(args, "INVALID_ARGS", "scroll to-text needs a non-blank <text>")
+        }
+        val svc = svcOrThrow()
         val maxScrolls = args.getInt("max-scrolls") ?: 10
         val direction = args.get("direction") ?: "down"
         val displayId = args.getInt("display") ?: Display.DEFAULT_DISPLAY

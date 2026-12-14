@@ -39,10 +39,27 @@ class WeatherOffloadHandler(private val context: Context) : NativeOffloadHandler
         val args = OffloadArgs(request.argv.drop(1))
         if (args.hasFlag("h", "help")) return NativeOffloadResult(0, HELP)
 
+        // P1: legacy positional coordinates and --lat/--lon used to coexist
+        // silently — one form was ignored. Reject the ambiguity instead of
+        // guessing which coordinate the caller meant.
+        val sub = args.positional.firstOrNull()
+        val positionalCoordinates = if (sub in SUBCOMMANDS) {
+            args.positional.size > 1
+        } else {
+            args.positional.isNotEmpty()
+        }
+        if (positionalCoordinates && (args.get("lat") != null || args.get("lon", "lng") != null)) {
+            val err = JSONObject()
+                .put("ok", false)
+                .put("error", JSONObject()
+                    .put("code", "INVALID_ARGS")
+                    .put("message", "use either positional <lat> <lon> or --lat/--lon, not both"))
+            return NativeOffloadResult(2, OffloadOutput.formatBody(err.toString(2), args) + "\n")
+        }
+
         // Subcommand model (T63). When the first positional is one of the
         // five known subcommands, route through the typed JSON path.
         // Otherwise fall back to the legacy `<lat> <lon>` plain-text form.
-        val sub = args.positional.firstOrNull()
         if (sub in SUBCOMMANDS) {
             return handleSubcommand(sub!!, args)
         }

@@ -74,6 +74,23 @@ class SessionsCliUpdateTest {
     private fun changed(d: JSONObject) = d.getJSONArray("changed").let { a -> List(a.length()) { a.getString(it) } }
 
     @Test
+    fun `9 messages for an unknown session is SESSION_NOT_FOUND`() {
+        val (code, out) = run("messages", "--id", "does-not-exist")
+        assertEquals(1, code)
+        assertEquals("SESSION_NOT_FOUND", errCode(out))
+    }
+
+    @Test
+    fun `10 messages for a real empty session stays ok`() {
+        val id = session()
+        val (code, out) = run("messages", "--id", id)
+        assertEquals(0, code)
+        val d = data(out)
+        assertEquals(0, d.getInt("total"))
+        assertEquals(0, d.getInt("count"))
+    }
+
+    @Test
     fun `1 title alone`() {
         val id = session()
         val (code, out) = run("update", "--id", id, "--title", "新标题")
