@@ -944,9 +944,9 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
     }
 
     private fun inputText(args: OffloadArgs): NativeOffloadResult {
-        val svc = svcOrThrow()
         val text = args.positional.getOrNull(2)
-            ?: return NativeOffloadResult(2, "$TOOL input text: missing <text>\n")
+            ?: return err(args, "INVALID_ARGS", "input text: missing <text>")
+        val svc = svcOrThrow()
         val displayId = args.getInt("display") ?: Display.DEFAULT_DISPLAY
         if (!a11yDisplayExists(svc, displayId)) {
             return err(args, "DISPLAY_NOT_FOUND", "no display $displayId (run `ui displays`)")

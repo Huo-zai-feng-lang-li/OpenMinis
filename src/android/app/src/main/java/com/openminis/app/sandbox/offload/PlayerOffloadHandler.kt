@@ -4,6 +4,7 @@ import com.openminis.app.offload.MediaPlayerManager
 import com.openminis.app.sandbox.NativeOffloadHandler
 import com.openminis.app.sandbox.NativeOffloadRequest
 import com.openminis.app.sandbox.NativeOffloadResult
+import org.json.JSONObject
 
 /**
  * android-player — control audio playback.
@@ -34,44 +35,61 @@ class PlayerOffloadHandler : NativeOffloadHandler {
                 "play" -> {
                     val path = args.positional.getOrNull(2)
                     if (id == null || path == null) {
-                        return NativeOffloadResult(2, "android-player play: need <session> <path>\n")
+                        return invalid(args, "play: need <session> <path>")
                     }
                     MediaPlayerManager.play(id, path)
                 }
                 "pause" -> {
-                    if (id == null) return NativeOffloadResult(2, "android-player pause: need <session>\n")
+                    if (id == null) return invalid(args, "pause: need <session>")
                     MediaPlayerManager.pause(id)
                 }
                 "resume" -> {
-                    if (id == null) return NativeOffloadResult(2, "android-player resume: need <session>\n")
+                    if (id == null) return invalid(args, "resume: need <session>")
                     MediaPlayerManager.resume(id)
                 }
                 "seek" -> {
                     val pos = args.positional.getOrNull(2)?.toIntOrNull()
                     if (id == null || pos == null) {
-                        return NativeOffloadResult(2, "android-player seek: need <session> <position_ms>\n")
+                        return invalid(args, "seek: need <session> <position_ms>")
                     }
                     MediaPlayerManager.seek(id, pos)
                 }
                 "stop" -> {
-                    if (id == null) return NativeOffloadResult(2, "android-player stop: need <session>\n")
+                    if (id == null) return invalid(args, "stop: need <session>")
                     MediaPlayerManager.stop(id)
                 }
                 "status" -> {
-                    if (id == null) return NativeOffloadResult(2, "android-player status: need <session>\n")
+                    if (id == null) return invalid(args, "status: need <session>")
                     MediaPlayerManager.status(id)
                 }
                 "list" -> MediaPlayerManager.listSessions()
-                else -> return NativeOffloadResult(2, "android-player: unknown subcommand '$sub'\n$HELP")
+                else -> return invalid(args, "unknown subcommand '$sub'")
             }
         } catch (e: Throwable) {
-            val body = org.json.JSONObject().put("error", "player_failed")
-                .put("message", e.message ?: "unknown").toString()
-            return NativeOffloadResult(1, OffloadOutput.formatBody(body, args) + "\n")
+            return failure(args, e.message ?: "unknown")
         }
         val err = result.startsWith("Error")
-        val formatted = OffloadOutput.formatBody(result.trimEnd('\n'), args)
-        return NativeOffloadResult(if (err) 1 else 0, "$formatted\n")
+        return if (err) {
+            failure(args, result.removePrefix("Error:").trim())
+        } else {
+            // MediaPlayerManager still returns human sentences; keep the
+            // message intact but under the shared {ok,data} envelope.
+            val body = JSONObject().put("ok", true)
+                .put("data", JSONObject().put("message", result.trimEnd('\n')))
+            NativeOffloadResult(0, OffloadOutput.formatBody(body.toString(2), args) + "\n")
+        }
+    }
+
+    private fun invalid(args: OffloadArgs, message: String): NativeOffloadResult {
+        val body = JSONObject().put("ok", false)
+            .put("error", JSONObject().put("code", "INVALID_ARGS").put("message", message))
+        return NativeOffloadResult(2, OffloadOutput.formatBody(body.toString(2), args) + "\n")
+    }
+
+    private fun failure(args: OffloadArgs, message: String): NativeOffloadResult {
+        val body = JSONObject().put("ok", false)
+            .put("error", JSONObject().put("code", "PLAYER_ERROR").put("message", message))
+        return NativeOffloadResult(1, OffloadOutput.formatBody(body.toString(2), args) + "\n")
     }
 
     companion object {

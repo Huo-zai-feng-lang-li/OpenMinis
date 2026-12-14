@@ -52,10 +52,7 @@ class ClipboardOffloadHandler(private val context: Context) : NativeOffloadHandl
             context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
         } catch (_: Throwable) { null }
             ?: run {
-                val body = JSONObject().put("error", "service_unavailable")
-                    .put("message", "ClipboardManager not available on this device.")
-                    .toString()
-                return NativeOffloadResult(1, OffloadOutput.formatBody(body, args) + "\n")
+                return error(args, "SERVICE_UNAVAILABLE", "ClipboardManager not available on this device.")
             }
 
         return try {
@@ -64,19 +61,21 @@ class ClipboardOffloadHandler(private val context: Context) : NativeOffloadHandl
                 "set" -> doSet(cm, args)
                 "clear" -> doClear(cm, args)
                 "status" -> doStatus(cm, args)
-                else -> NativeOffloadResult(2, "android-clipboard: unknown subcommand '$sub'\n$HELP")
+                else -> error(args, "INVALID_ARGS", "unknown subcommand '$sub'", exit = 2)
             }
         } catch (e: SecurityException) {
             Log.w(TAG, "SecurityException: ${e.message}")
-            val body = JSONObject().put("error", "clipboard_denied")
-                .put("message", "Clipboard access was denied by the system. On MIUI/HyperOS the user may have revoked clipboard permission in the privacy panel.")
-                .toString()
-            NativeOffloadResult(1, OffloadOutput.formatBody(body, args) + "\n")
+            error(args, "CLIPBOARD_DENIED", "Clipboard access was denied by the system. On MIUI/HyperOS the user may have revoked clipboard permission in the privacy panel.")
         } catch (e: Throwable) {
             Log.w(TAG, "uncaught: ${e.message}", e)
-            val body = JSONObject().put("error", "internal").put("message", e.message ?: "unknown").toString()
-            NativeOffloadResult(1, OffloadOutput.formatBody(body, args) + "\n")
+            error(args, "INTERNAL", e.message ?: "unknown")
         }
+    }
+
+    private fun error(args: OffloadArgs, code: String, message: String, exit: Int = 1): NativeOffloadResult {
+        val body = JSONObject().put("ok", false)
+            .put("error", JSONObject().put("code", code).put("message", message))
+        return NativeOffloadResult(exit, OffloadOutput.formatBody(body.toString(2), args) + "\n")
     }
 
     // ── Subcommands ──────────────────────────────────────────────────────────
@@ -104,10 +103,7 @@ class ClipboardOffloadHandler(private val context: Context) : NativeOffloadHandl
         // non-blank text wins.
         val text = args.get("text") ?: args.positional.drop(1).joinToString(" ")
         if (text.isBlank()) {
-            return NativeOffloadResult(
-                2,
-                "android-clipboard set: missing <text> (use --text \"...\" or pass positional args)\n",
-            )
+            return error(args, "INVALID_ARGS", "set: missing <text> (use --text \"...\" or pass positional args)", exit = 2)
         }
         if (!isAppForeground() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             return backgroundError(args)
@@ -195,15 +191,12 @@ class ClipboardOffloadHandler(private val context: Context) : NativeOffloadHandl
         }
     }
 
-    private fun backgroundError(args: OffloadArgs) = NativeOffloadResult(
-        1,
-        OffloadOutput.formatBody(
-            JSONObject().put("error", "clipboard_requires_foreground")
-                .put("message", "Android 10+ blocks clipboard access when the app is not in the foreground. Ask the user to bring Minis to the foreground and retry.")
-                .toString(),
+    private fun backgroundError(args: OffloadArgs): NativeOffloadResult =
+        error(
             args,
-        ) + "\n",
-    )
+            "CLIPBOARD_REQUIRES_FOREGROUND",
+            "Android 10+ blocks clipboard access when the app is not in the foreground. Ask the user to bring Minis to the foreground and retry.",
+        )
 
     companion object {
         private const val TAG = "ClipboardOffload"

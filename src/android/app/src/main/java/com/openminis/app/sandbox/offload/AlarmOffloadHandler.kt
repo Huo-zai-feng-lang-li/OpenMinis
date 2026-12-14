@@ -52,7 +52,17 @@ class AlarmOffloadHandler(private val context: Context) : NativeOffloadHandler {
                 "set", "schedule" -> handleSet(args)
                 "timer" -> handleTimer(args)
                 "open", "list", "cancel" -> handleOpen(args)
-                else -> NativeOffloadResult(2, "android-alarm: unknown subcommand '$sub'\n$HELP")
+                else -> {
+                    // P2: match the JSON error envelope used by the rest of
+                    // the CLI instead of a bare text line.
+                    val body = JSONObject()
+                        .put("ok", false)
+                        .put("tool", "android-alarm")
+                        .put("error", JSONObject()
+                            .put("code", "INVALID_ARGS")
+                            .put("message", "unknown subcommand '$sub'"))
+                    NativeOffloadResult(2, OffloadOutput.formatBody(body.toString(2), args) + "\n")
+                }
             }
         } catch (e: SecurityException) {
             AppLogger.warning(TAG, "SecurityException: ${e.message}")

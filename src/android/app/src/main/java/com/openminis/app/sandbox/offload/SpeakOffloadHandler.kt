@@ -205,11 +205,13 @@ class SpeakOffloadHandler(private val context: Context) : NativeOffloadHandler {
         val engines = probeEngineNames()
         val ready = waitForInit(500)
         val body = JSONObject()
-            .put("ready", ready)
-            .put("speaking", tts.isSpeaking.value)
-            .put("rate", tts.speechRate.toDouble())
-            .put("pitch", tts.speechPitch.toDouble())
-            .put("available_engines", JSONArray(engines))
+            .put("ok", true)
+            .put("data", JSONObject()
+                .put("ready", ready)
+                .put("speaking", tts.isSpeaking.value)
+                .put("rate", tts.speechRate.toDouble())
+                .put("pitch", tts.speechPitch.toDouble())
+                .put("available_engines", JSONArray(engines)))
         return NativeOffloadResult(0, OffloadOutput.formatBody(body.toString(2), args) + "\n")
     }
 

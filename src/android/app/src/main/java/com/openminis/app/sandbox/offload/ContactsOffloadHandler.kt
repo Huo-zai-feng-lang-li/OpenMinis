@@ -147,6 +147,9 @@ class ContactsOffloadHandler(private val context: Context) : NativeOffloadHandle
 
     private fun doList(args: List<String>, parsedArgs: OffloadArgs): NativeOffloadResult {
         val max = parseMax(args, default = 50)
+        // P2: 0 means "return no rows" (consistent with photos); negative is
+        // a caller error rather than an empty success.
+        if (max < 0) return NativeOffloadResult(2, "android-contacts list: --max must be >= 0\n")
         val projection = arrayOf(
             ContactsContract.Contacts._ID,
             ContactsContract.Contacts.DISPLAY_NAME_PRIMARY,
@@ -172,6 +175,7 @@ class ContactsOffloadHandler(private val context: Context) : NativeOffloadHandle
         val query = args.firstOrNull { !it.startsWith("-") }
             ?: return NativeOffloadResult(2, "android-contacts search: missing <query>\n")
         val max = parseMax(args, default = 20)
+        if (max < 0) return NativeOffloadResult(2, "android-contacts search: --max must be >= 0\n")
 
         val projection = arrayOf(
             ContactsContract.Contacts._ID,

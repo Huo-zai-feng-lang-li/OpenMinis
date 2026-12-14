@@ -28,6 +28,8 @@ import java.util.Locale
  * Backwards compatibility:
  *   - Legacy positional `android-weather <lat> <lon>` still works and
  *     emits the pre-T63 plain-text report.
+ *   - `--lat/--lon` without a subcommand defaults to `current`, so the
+ *     coordinate flags are symmetric with the positional form.
  *   - `--lng` is accepted as an alias for `--lon` (apple-weather naming).
  *
  * Open-Meteo hosts in the EU — mainland-China users on China Mobile/
@@ -62,6 +64,12 @@ class WeatherOffloadHandler(private val context: Context) : NativeOffloadHandler
         // Otherwise fall back to the legacy `<lat> <lon>` plain-text form.
         if (sub in SUBCOMMANDS) {
             return handleSubcommand(sub!!, args)
+        }
+        // P2: positional `<lat> <lon>` could omit the subcommand but pure
+        // `--lat/--lon` could not. Make flag-only calls default to `current`
+        // so both coordinate forms have one rule: no subcommand is allowed.
+        if (sub == null && (args.get("lat") != null || args.get("lon", "lng") != null)) {
+            return handleSubcommand("current", args)
         }
         return handleLegacy(args)
     }
@@ -308,6 +316,9 @@ Usage:
 
 Legacy form (kept for backwards compatibility):
   android-weather <lat> <lon>           Plain-text combined report
+  android-weather --lat L --lon N       Same as `current` (typed JSON)
+
+Coordinates may be positional or flags; never pass both forms in one call.
 
 Aliases:
   --lng                                 Apple-weather naming alias for --lon

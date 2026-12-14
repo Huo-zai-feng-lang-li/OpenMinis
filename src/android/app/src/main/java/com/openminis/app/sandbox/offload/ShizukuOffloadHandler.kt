@@ -363,18 +363,17 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
                 (!onlyDenied || !p.granted) &&
                 (!onlyDangerous || p.dangerous)
         }
-        if (args.get("format") == "json") {
-            val arr = JSONArray()
-            for (p in filtered) {
-                arr.put(JSONObject()
-                    .put("name", p.name)
-                    .put("granted", p.granted)
-                    .put("dangerous", p.dangerous))
-            }
-            return okEnvelope(arr, args)
+        if (args.hasFlag("plain")) {
+            val text = filtered.joinToString("\n") { "${if (it.granted) "✓" else "✗"} ${it.name}" }
+            return ok(text + if (text.isNotEmpty()) "\n" else "")
         }
-        val text = filtered.joinToString("\n") { "${if (it.granted) "✓" else "✗"} ${it.name}" }
-        return ok(text + if (text.isNotEmpty()) "\n" else "")
+        // P2: default to a JSON envelope; --plain keeps the old human text.
+        val granted = JSONArray()
+        val denied = JSONArray()
+        for (p in filtered) {
+            if (p.granted) granted.put(p.name) else denied.put(p.name)
+        }
+        return okEnvelope(JSONObject().put("granted", granted).put("denied", denied), args)
     }
 
     private fun permissionGrantRevoke(pkg: String?, perm: String?, args: OffloadArgs, grant: Boolean): NativeOffloadResult {
@@ -541,6 +540,7 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
         if (r.exitCode != 0) return errEnvelope("OPERATION_FAILED", failMessage(r), args)
         // Parse "DisplayDeviceInfo" blocks; each contains "<id>" + width/height/density/refresh.
         val displays = JSONArray()
+        val ids = displayIdsByName(r.stdout)
         val blockRegex = Regex("""DisplayDeviceInfo\{"[^"]*"[^}]*\}""")
         for (block in blockRegex.findAll(r.stdout)) {
             val text = block.value
@@ -549,7 +549,16 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
             val dpi = Regex("""density (\d+)""").find(text)?.groupValues?.get(1)?.toIntOrNull()
             val rate = Regex("""(\d+(?:\.\d+)?) fps""").find(text)?.groupValues?.get(1)?.toDoubleOrNull()
             val rotation = Regex("""rotation (\d+)""").find(text)?.groupValues?.get(1)?.toIntOrNull()
+            val name = Regex("""DisplayDeviceInfo\{"([^"]*)"""").find(text)?.groupValues?.get(1)
+            val unique = Regex("""uniqueId="([^"]*)"""").find(text)?.groupValues?.get(1)
+            // DisplayDeviceInfo itself has no id; the sibling DisplayInfo
+            // block carries {name, uniqueId, displayId}. Match either key.
+            val displayId = unique?.let { ids[it] }
+                ?: name?.let { ids[it] }
+                ?: Regex("""displayId[= ]+(\d+)""").find(text)?.groupValues?.get(1)?.toIntOrNull()
+                ?: -1
             displays.put(JSONObject()
+                .put("displayId", displayId)
                 .put("width", w ?: -1)
                 .put("height", h ?: -1)
                 .put("density", dpi ?: -1)
@@ -557,6 +566,19 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
                 .put("rotation", rotation ?: 0))
         }
         return okEnvelope(displays, args)
+    }
+
+    /** Map DisplayInfo name / uniqueId to its displayId for [displayList]. */
+    private fun displayIdsByName(dump: String): Map<String, Int> {
+        val out = HashMap<String, Int>()
+        for (block in Regex("""DisplayInfo\{[^}]*\}""").findAll(dump)) {
+            val text = block.value
+            val id = Regex("""displayId[= ]+(\d+)""").find(text)?.groupValues?.get(1)?.toIntOrNull()
+                ?: continue
+            Regex("""DisplayInfo\{"([^"]*)"""").find(text)?.groupValues?.get(1)?.let { out[it] = id }
+            Regex("""uniqueId[= ]+"?([^",]+)"?""").find(text)?.groupValues?.get(1)?.let { out[it] = id }
+        }
+        return out
     }
 
     private fun displaySet(args: OffloadArgs): NativeOffloadResult {
@@ -1281,13 +1303,45 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
 
     private fun fileLs(path: String?, args: OffloadArgs): NativeOffloadResult {
         if (path.isNullOrBlank()) return errEnvelope("INVALID_ARGS", "file ls <path>", args)
-        val cmd = mutableListOf("ls")
-        if (args.hasFlag("long", "l")) cmd.add("-la") else cmd.add("-1")
+        val cmd = mutableListOf("ls", "-la")
         if (args.hasFlag("recursive", "r")) cmd.add("-R")
         cmd.add(path)
         val r = ShizukuManager.runProcess(cmd.toTypedArray(), timeoutMs = 8_000)
-        return if (r.exitCode == 0) ok(r.stdout + "\n")
-        else errEnvelope("OPERATION_FAILED", failMessage(r), args)
+        return if (r.exitCode == 0) {
+            // P2: entries are structured; the old raw `ls` text was not
+            // machine-readable and callers had to parse toybox output anyway.
+            okEnvelope(
+                JSONObject().put("path", path).put("entries", parseLsEntries(r.stdout)),
+                args,
+            )
+        } else errEnvelope("OPERATION_FAILED", failMessage(r), args)
+    }
+
+    /** Parse toybox `ls -la` (optionally -R) into {name,type} rows. */
+    private fun parseLsEntries(stdout: String): JSONArray {
+        val entries = JSONArray()
+        for (raw in stdout.lineSequence()) {
+            val line = raw.trimEnd()
+            if (line.isBlank() || line.startsWith("total ")) continue
+            // `ls -R` prints a "path:" header before each directory.
+            if (line.endsWith(":") && line.first() !in "dlbcps-") continue
+            val kind = when (line.firstOrNull()) {
+                'd' -> "directory"
+                'l' -> "symlink"
+                '-' -> "file"
+                'b', 'c' -> "device"
+                'p' -> "fifo"
+                's' -> "socket"
+                else -> continue
+            }
+            // perms links owner group size date time name...
+            val parts = line.split(Regex("\\s+"), limit = 8)
+            if (parts.size < 8) continue
+            val name = parts[7]
+            if (name == "." || name == "..") continue
+            entries.put(JSONObject().put("name", name).put("type", kind))
+        }
+        return entries
     }
 
     private fun filePullPush(src: String?, dst: String?, args: OffloadArgs, pull: Boolean): NativeOffloadResult {
@@ -1580,7 +1634,7 @@ class ShizukuOffloadHandler(private val context: Context) : NativeOffloadHandler
             // package / permission
             "system", "third-party", "3", "disabled", "filter", "format",
             "replace", "r", "downgrade", "grant-permissions", "keep-data", "k",
-            "granted", "denied", "dangerous", "cache-only",
+            "granted", "denied", "dangerous", "cache-only", "plain",
             // activity / input
             "action", "a", "data", "d", "package", "p", "component", "n",
             "category", "c", "user", "display", "extra-string", "extra-int",
@@ -1699,10 +1753,13 @@ Usage:
         private const val PERMISSION_HELP = """permission — runtime + AppOps permissions.
 
 Usage:
-  android-shizuku-cli permission list <pkg> [--granted|--denied|--dangerous]
+  android-shizuku-cli permission list <pkg> [--granted|--denied|--dangerous] [--plain]
   android-shizuku-cli permission grant <pkg> <permission>
   android-shizuku-cli permission revoke <pkg> <permission>
   android-shizuku-cli permission appops <pkg> <op> <allow|deny|ignore|default>
+
+permission list returns {ok:true,data:{granted:[...],denied:[...]}} by default;
+--plain keeps the old check-mark text.
 """
 
         private const val ACTIVITY_HELP = """activity — Activity / process management.
@@ -1788,10 +1845,12 @@ Usage:
         private const val FILE_HELP = """file — privileged file access.
 
 Usage:
-  android-shizuku-cli file ls <path> [-l] [-r]
+  android-shizuku-cli file ls <path> [-r]
   android-shizuku-cli file pull <remote> <local>
   android-shizuku-cli file push <local> <remote>
   android-shizuku-cli file rm <path> [-r]
+
+file ls returns {ok:true,data:{path,entries:[{name,type}]}}.
 """
 
         private const val DEVICE_HELP = """device — device state.

@@ -28,7 +28,10 @@ internal object SpeechCli {
     const val EXIT_OK = 0
     const val EXIT_ERROR = 1
     const val EXIT_INVALID_ARGS = 2
-    const val EXIT_NOT_AVAILABLE = 4
+    // P2: Android failure codes are 0/1/2; the old iOS-style 4 made
+    // "service unavailable" indistinguishable from a script-level special
+    // case. Keep the named constant for callers, but align its value to 1.
+    const val EXIT_NOT_AVAILABLE = 1
     const val EXIT_PERMISSION = 77
 
     /** [T-431-cancel] The caller exited mid-run (128 + SIGINT, as a shell reports it). */

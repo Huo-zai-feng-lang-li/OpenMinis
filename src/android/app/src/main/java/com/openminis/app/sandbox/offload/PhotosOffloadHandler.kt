@@ -108,7 +108,7 @@ class PhotosOffloadHandler(private val context: Context) : NativeOffloadHandler 
 
     private fun handleList(args: OffloadArgs): NativeOffloadResult {
         val limit = limitOf(args, default = 20, max = 100)
-            ?: return NativeOffloadResult(2, "android-photos list: --max/--limit must be a positive integer\n")
+            ?: return NativeOffloadResult(2, "android-photos list: --max/--limit must be a non-negative integer\n")
         val type = (args.get("type") ?: "all").lowercase()
         if (type !in setOf("photo", "video", "all")) {
             return NativeOffloadResult(2, "android-photos list: --type must be photo|video|all\n")
@@ -196,7 +196,7 @@ class PhotosOffloadHandler(private val context: Context) : NativeOffloadHandler 
         ensureMediaLocationPermission(args)?.let { return it }
         val radius = args.getDouble("radius") ?: 1.0
         val max = limitOf(args, default = 20, max = 100)
-            ?: return NativeOffloadResult(2, "android-photos near: --max/--limit must be a positive integer\n")
+            ?: return NativeOffloadResult(2, "android-photos near: --max/--limit must be a non-negative integer\n")
         AppLogger.info(TAG, "near: lat=$lat lon=$lon radius=${radius}km max=$max")
         return NativeOffloadResult(0, OffloadOutput.formatBody(nearPhotos(lat, lon, radius, max), args) + "\n")
     }
@@ -408,7 +408,7 @@ class PhotosOffloadHandler(private val context: Context) : NativeOffloadHandler 
             return NativeOffloadResult(2, "android-photos album: --id <bucket_id> or --name <bucket_name> is required\n")
         }
         val limit = limitOf(args, default = 50, max = 200)
-            ?: return NativeOffloadResult(2, "android-photos album: --max/--limit must be a positive integer\n")
+            ?: return NativeOffloadResult(2, "android-photos album: --max/--limit must be a non-negative integer\n")
         val arr = JSONArray()
         val selection: String
         val selArgs: Array<String>
@@ -883,13 +883,13 @@ class PhotosOffloadHandler(private val context: Context) : NativeOffloadHandler 
      * as a Pair; either side may be null when no flag set.
      */
     /**
-     * MINOR ⑪: `--max -5` used to be swallowed as a flag (→ default 20) and
-     * `--max 0` silently became 1. A non-positive limit is a caller mistake,
-     * so it is INVALID_ARGS now; the upper clamp stays a convenience.
+     * P2: `--limit/--max 0` means "return zero rows" (same as contacts),
+     * not an argument error. Negative values remain INVALID_ARGS. The upper
+     * clamp stays a convenience.
      */
     private fun limitOf(args: OffloadArgs, default: Int, max: Int): Int? {
         val raw = args.getInt("limit") ?: args.getInt("max") ?: return default
-        if (raw <= 0) return null
+        if (raw < 0) return null
         return raw.coerceAtMost(max)
     }
 
@@ -954,7 +954,9 @@ class PhotosOffloadHandler(private val context: Context) : NativeOffloadHandler 
         }
         val json = JSONObject()
             .put("total_photos", count)
-            .put("total_size_mb", String.format("%.1f", totalSize / 1e6))
+            // P2: a numeric field must be a JSON number, not a formatted
+            // string — agents doing arithmetic cannot parse "12.3".
+            .put("total_size_mb", Math.round(totalSize / 1e6 * 10.0) / 10.0)
         if (earliest < Long.MAX_VALUE) json.put("earliest", dateFormat.format(Date(earliest)))
         if (latest > 0) json.put("latest", dateFormat.format(Date(latest)))
         return json.toString(2)

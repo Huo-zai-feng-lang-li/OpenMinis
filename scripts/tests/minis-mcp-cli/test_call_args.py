@@ -61,9 +61,9 @@ class CallArgsTest(unittest.TestCase):
 
     def assertParseError(self, err, *fragments):
         self.assertIsNotNone(err)
-        self.assertEqual(err["code"], "PARSE_ERROR")
+        self.assertEqual(err["error"]["code"], "PARSE_ERROR")
         for f in fragments:
-            self.assertIn(f, err["error"])
+            self.assertIn(f, err["error"]["message"])
         self.assertEqual(self.requests, [], "nothing may reach the daemon on a parse error")
 
     # --- accepted forms ----------------------------------------------------
@@ -111,6 +111,18 @@ class CallArgsTest(unittest.TestCase):
         # key={...} is a key=value pair, not a positional JSON argument.
         args, _ = self.call("s", "t", 'filter={"a":1}')
         self.assertEqual(args, {"filter": '{"a":1}'})
+
+    def test_call_result_exposes_parsed_json_and_keeps_text(self):
+        raw = {"server": "s", "tool": "t", "result": {"content": [
+            {"type": "text", "text": '{"answer": 42}'},
+            {"type": "text", "text": "plain prose"},
+        ]}}
+        data = main._normalize_call_result(raw)
+        blocks = data["result"]["content"]
+        self.assertEqual(blocks[0]["text"], '{"answer": 42}')
+        self.assertEqual(blocks[0]["json"], {"answer": 42})
+        self.assertEqual(blocks[1]["text"], "plain prose")
+        self.assertNotIn("json", blocks[1])
 
     def test_no_arguments(self):
         args, _ = self.call("s", "t")

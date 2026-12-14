@@ -540,9 +540,11 @@ class NotificationOffloadHandler(private val context: Context) : NativeOffloadHa
         }
 
         val out = JSONObject()
-            .put("count", arr.length())
-            .put("total_active", active.size)
-            .put("notifications", arr)
+            .put("ok", true)
+            .put("data", JSONObject()
+                .put("count", arr.length())
+                .put("total_active", active.size)
+                .put("notifications", arr))
             .toString(2)
         return NativeOffloadResult(0, OffloadOutput.formatBody(out, args) + "\n")
     }

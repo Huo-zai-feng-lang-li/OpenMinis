@@ -17,7 +17,10 @@ Subcommands:
   shutdown                                      stop the background daemon
 
 All structured output is JSON on stdout (use --pretty for indentation).
-Errors print the unified envelope {"error","code","server"} and exit non-zero.
+Success is {"ok":true,"data":...}; errors are
+{"ok":false,"error":{"code","message"}}. Argument errors exit 2, runtime
+errors exit 1. `call` exposes JSON-looking content[].text as an additional
+content[].json field while keeping the original text for passthrough.
 Diagnostics go to /var/minis/mcp-servers/mcp-cli.log, never to stdout.
 
 list / tools / ping / call run through a self-forked daemon that keeps MCP
@@ -64,10 +67,21 @@ def _emit(obj, pretty):
         print(json.dumps(obj, ensure_ascii=False))
 
 
+def _emit_ok(data, pretty):
+    """Every successful command uses the same {ok:true,data} envelope."""
+    _emit({"ok": True, "data": data}, pretty)
+
+
 def _fail(message, code, server=None, pretty=False):
+    """Emit the unified error envelope and exit.
+
+    Argument errors (PARSE_ERROR) exit 2; runtime failures exit 1, matching
+    the rest of the Minis CLI surface. `server` stays top-level for callers
+    that route errors by server.
+    """
     _log("ERROR [%s] %s (server=%s)" % (code, message, server))
-    _emit({"error": message, "code": code, "server": server}, pretty)
-    sys.exit(1)
+    _emit({"ok": False, "error": {"code": code, "message": message}, "server": server}, pretty)
+    sys.exit(2 if code in ("PARSE_ERROR", "INVALID_ARGS") else 1)
 
 
 def _require_server(name, pretty):
@@ -307,7 +321,7 @@ def _pop_opt_all(args, name):
 def cmd_list(args, pretty):
     show_all = _pop_flag(args, "--all")
     result = call_daemon({"cmd": "list", "all": show_all}, pretty)
-    _emit(result, pretty)
+    _emit_ok(result, pretty)
 
 
 def cmd_info(args, pretty):
@@ -315,7 +329,7 @@ def cmd_info(args, pretty):
     if not name:
         _fail("usage: info <server>", "PARSE_ERROR", None, pretty)
     server = _require_server(name, pretty)
-    _emit({"name": name, "config": server}, pretty)
+    _emit_ok({"name": name, "config": server}, pretty)
 
 
 def cmd_tools(args, pretty, force_refresh=False):
@@ -327,7 +341,7 @@ def cmd_tools(args, pretty, force_refresh=False):
     if not name:
         _fail("usage: tools <server> [--refresh]", "PARSE_ERROR", None, pretty)
     result = call_daemon({"cmd": "tools", "server": name, "refresh": refresh}, pretty)
-    _emit(result, pretty)
+    _emit_ok(result, pretty)
 
 
 def cmd_ping(args, pretty):
@@ -335,7 +349,7 @@ def cmd_ping(args, pretty):
     if not name:
         _fail("usage: ping <server>", "PARSE_ERROR", None, pretty)
     result = call_daemon({"cmd": "ping", "server": name}, pretty)
-    _emit(result, pretty)
+    _emit_ok(result, pretty)
 
 
 def _looks_like_json(token):
@@ -355,6 +369,41 @@ def _parse_json_object(raw, label, name, pretty):
         _fail("%s must be a JSON object {...} (got %s)" % (label, type(parsed).__name__),
               "PARSE_ERROR", name, pretty)
     return parsed
+
+
+def _normalize_call_result(result):
+    """Expose JSON-looking MCP text content as content[].json.
+
+    The raw `text` is kept verbatim: some tools return ordinary prose, and
+    callers that rely on byte-for-byte passthrough must not lose it.
+    """
+    if not isinstance(result, dict):
+        return result
+    data = dict(result)
+    payload = data.get("result")
+    if not isinstance(payload, dict):
+        return data
+    content = payload.get("content")
+    if not isinstance(content, list):
+        return data
+    normalized = []
+    for block in content:
+        if (isinstance(block, dict) and block.get("type") == "text"
+                and isinstance(block.get("text"), str)):
+            try:
+                parsed = json.loads(block["text"])
+            except (TypeError, ValueError):
+                parsed = None
+            if parsed is not None:
+                enriched = dict(block)
+                enriched["json"] = parsed
+                normalized.append(enriched)
+                continue
+        normalized.append(block)
+    payload = dict(payload)
+    payload["content"] = normalized
+    data["result"] = payload
+    return data
 
 
 def cmd_call(args, pretty):
@@ -390,18 +439,18 @@ def cmd_call(args, pretty):
                   "Example: minis-mcp-cli call %s %s '{\"query\":\"test\"}'" % (token, name, tool),
                   "PARSE_ERROR", name, pretty)
     result = call_daemon({"cmd": "call", "server": name, "tool": tool, "args": arguments}, pretty)
-    _emit(result, pretty)
+    _emit_ok(_normalize_call_result(result), pretty)
 
 
 def cmd_shutdown(args, pretty):
     """Stop the background daemon (no-op if it isn't running)."""
     if not daemon_alive():
-        _emit({"shutdown": False, "running": False}, pretty)
+        _emit_ok({"shutdown": False, "running": False}, pretty)
         return
     resp = send_to_daemon({"cmd": "shutdown"}, timeout=10)
     if not resp.get("ok"):
         _fail(resp.get("error", "shutdown failed"), resp.get("code", "MCP_ERROR"), None, pretty)
-    _emit(resp.get("result", {"shutdown": True}), pretty)
+    _emit_ok(resp.get("result", {"shutdown": True}), pretty)
 
 
 def cmd_add(args, pretty):
@@ -521,7 +570,7 @@ def cmd_add(args, pretty):
             "Authorize to complete sign-in."
             % (" (client secret seeded for the app to import)" if seeded_secret else "",
                name))
-    _emit(out, pretty)
+    _emit_ok(out, pretty)
 
 
 def cmd_remove(args, pretty):
@@ -530,7 +579,7 @@ def cmd_remove(args, pretty):
         _fail("usage: remove <server>", "PARSE_ERROR", None, pretty)
     if not config.remove_server(name):
         _fail("server not found: %s" % name, "NOT_FOUND", name, pretty)
-    _emit({"removed": name}, pretty)
+    _emit_ok({"removed": name}, pretty)
 
 
 def cmd_set_enabled(args, pretty, enabled):
@@ -539,7 +588,7 @@ def cmd_set_enabled(args, pretty, enabled):
         _fail("usage: %s <server>" % ("enable" if enabled else "disable"), "PARSE_ERROR", None, pretty)
     if not config.set_enabled(name, enabled):
         _fail("server not found: %s" % name, "NOT_FOUND", name, pretty)
-    _emit({"server": name, "enabled": enabled}, pretty)
+    _emit_ok({"server": name, "enabled": enabled}, pretty)
 
 
 USAGE = """minis-mcp-cli — MCP (Model Context Protocol) client for the Minis agent.
@@ -620,6 +669,14 @@ Server startup timeout (Minis config, not part of the MCP protocol):
   descending priority: startup_timeout_sec, startupTimeout, handshakeTimeout,
   initializeTimeout. An out-of-range / non-numeric value is rejected (add) or
   ignored with a warning (daemon), never silently applied.
+
+Output:
+  Success: {"ok":true,"data":...}
+  Error:   {"ok":false,"error":{"code","message"},"server":...}
+  Argument errors exit 2; runtime errors exit 1.
+  `call` keeps every MCP content block as returned. A text block whose text
+  is valid JSON also gets `content[].json` with the parsed value; ordinary
+  text is passed through unchanged.
 """
 
 
