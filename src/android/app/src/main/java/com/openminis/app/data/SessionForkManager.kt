@@ -176,6 +176,105 @@ class SessionForkManager(
     }
 
     /**
+     * [T-android-session-branch] Fork [sessionId] at [throughMessageId]: copy
+     * every message up to and including that turn, leaving the source intact.
+     * The cut is widened to the end of the assistant turn so a tool_use is
+     * never separated from its tool_result. Local fork feature retained across
+     * the upstream merge; media and compact markers are remapped exactly like
+     * [duplicateSession].
+     */
+    suspend fun branchSession(
+        sessionId: String,
+        throughMessageId: String,
+        title: String,
+    ): String? {
+        val source = chatRepository.getSession(sessionId) ?: run {
+            AppLogger.warning(TAG, "branchSession: $sessionId not found")
+            return null
+        }
+        val all = chatRepository.loadMessages(sessionId)
+        val cut = all.indexOfFirst { it.id == throughMessageId }
+        if (cut < 0) {
+            AppLogger.warning(TAG, "branchSession: message $throughMessageId not in $sessionId")
+            return null
+        }
+        var end = cut
+        while (end + 1 < all.size && all[end + 1].role != "user") end++
+        val prefix = all.subList(0, end + 1).toList()
+        if (prefix.isEmpty()) return null
+
+        val new = chatRepository.createSession(
+            modelId = source.modelId,
+            title = title,
+            category = source.category,
+            categorySource = source.categorySource,
+        )
+        if (source.modelBinding != null) {
+            chatRepository.updateSessionBinding(new.id, source.modelBinding, source.modelId)
+        }
+        if (source.memoryEnabled == 0) {
+            chatRepository.dao.updateMemoryEnabled(new.id, 0)
+        }
+        source.thinkingOverride?.let { override ->
+            chatRepository.dao.updateThinkingOverride(new.id, override)
+        }
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            SessionFolderCopy.copy(filesDir, sessionId, new.id)
+        }
+        val oldToNewId = HashMap<String, String>()
+        val oldToNewSort = HashMap<String, Int>()
+        for (msg in prefix) {
+            val newMsg = chatRepository.appendMessage(
+                sessionId = new.id,
+                role = msg.role,
+                partsJson = com.openminis.app.backup.BackupRecordMapper.rebaseMediaPaths(
+                    msg.partsJson, sessionId, new.id,
+                ),
+                tokenUsage = com.openminis.app.usage.StoredUsageJson.markCopied(msg.tokenUsage),
+                reasoningContent = msg.reasoningContent,
+                sentTime = msg.sentTime,
+            )
+            oldToNewId[msg.id] = newMsg.id
+            oldToNewSort[msg.id] = newMsg.sortOrder
+        }
+
+        for (marker in chatRepository.dao.listCompactMarkers(sessionId)) {
+            fun remapId(id: String?): String? = id?.let { oldToNewId[it] }
+            fun remapSort(messageId: String?, original: Int): Int =
+                messageId?.let { oldToNewSort[it] } ?: original
+            val firstKeptNew = remapId(marker.firstKeptMessageId)
+            val lastCompactedNew = remapId(marker.lastCompactedMessageId)
+            val boundaryNew = remapId(marker.boundaryMessageId)
+            if ((marker.firstKeptMessageId != null && firstKeptNew == null) ||
+                (marker.lastCompactedMessageId != null && lastCompactedNew == null) ||
+                (marker.boundaryMessageId != null && boundaryNew == null)
+            ) {
+                continue
+            }
+            chatRepository.dao.insertCompactMarker(
+                marker.copy(
+                    id = java.util.UUID.randomUUID().toString(),
+                    sessionId = new.id,
+                    firstKeptSortOrder = remapSort(marker.firstKeptMessageId, marker.firstKeptSortOrder),
+                    uiBoundarySortOrder = marker.uiBoundarySortOrder?.let {
+                        remapSort(marker.boundaryMessageId, it)
+                    },
+                    boundaryMessageId = boundaryNew,
+                    firstKeptMessageId = firstKeptNew,
+                    lastCompactedMessageId = lastCompactedNew,
+                ),
+            )
+        }
+
+        AppLogger.info(
+            TAG,
+            "branched session $sessionId → ${new.id} at $throughMessageId " +
+                "(${prefix.size}/${all.size} msgs)",
+        )
+        return new.id
+    }
+
+    /**
      * Clone a skill into the local library. When [skillRepository] is wired,
      * reuses `importFromContent` so the skill lands in DB + `SKILL.md` just
      * like a fresh import. Returns whether the import succeeded.

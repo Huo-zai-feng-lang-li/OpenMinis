@@ -11,10 +11,19 @@ package com.openminis.app.sandbox.offload
  *
  * Short flags (`-h`) are matched literally by [hasFlag].
  */
-internal class OffloadArgs(argv: List<String>, booleanFlags: Set<String> = emptySet()) {
+internal class OffloadArgs(
+    argv: List<String>,
+    booleanFlags: Set<String> = emptySet(),
+    shortValueFlags: Set<String> = emptySet(),
+) {
     val positional: List<String>
     private val flags: Set<String>
     private val values: Map<String, String>
+
+    /** Every boolean flag seen, long or short, for unknown-flag rejection. */
+    val flagNames: Set<String> get() = flags
+    /** Every value-taking flag seen, for unknown-flag rejection. */
+    val valueNames: Set<String> get() = values.keys
 
     init {
         // T54: every android-* command supports --compact / -q / --quiet for
@@ -55,7 +64,16 @@ internal class OffloadArgs(argv: List<String>, booleanFlags: Set<String> = empty
                         i++
                     }
                 }
-                a.startsWith("-") && a.length > 1 -> fs.add(a.substring(1))
+                a.startsWith("-") && a.length > 1 -> {
+                    val key = a.substring(1)
+                    val next = argv.getOrNull(i + 1)
+                    if (key in shortValueFlags && next != null) {
+                        vs[key] = next
+                        i++
+                    } else {
+                        fs.add(key)
+                    }
+                }
                 else -> pos.add(a)
             }
             i++

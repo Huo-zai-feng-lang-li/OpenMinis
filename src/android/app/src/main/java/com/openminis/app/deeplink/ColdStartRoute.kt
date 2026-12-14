@@ -26,7 +26,6 @@ internal object ColdStartRoute {
     /** Null when [link] does not choose the start destination (the session list, or a link navigated to later). */
     fun plan(link: DeepLinkAction?, newDraftId: () -> String): Plan? = when (link) {
         is DeepLinkAction.OpenHtmlPreview -> Plan(chatRoute(link.sessionId), htmlPreview = link)
-        is DeepLinkAction.NewVoiceChat -> Plan(chatRoute(newDraftId()), DeepLinkCoordinator.ChatAction.START_VOICE)
         is DeepLinkAction.NewCameraChat -> Plan(chatRoute(newDraftId()), DeepLinkCoordinator.ChatAction.OPEN_CAMERA)
         is DeepLinkAction.NewChat -> Plan(chatRoute(newDraftId()))
         else -> null

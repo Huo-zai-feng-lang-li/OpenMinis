@@ -1513,8 +1513,7 @@ object SessionActivityTracker {
             Log.w(TAG, "Context not initialized, cannot stop service")
             return
         }
-        synchronized(serviceLock) {
-            serviceWanted = false
+        serviceGate.locked {
             // [T-vd-island-resident] The agent-side idle self-stop must not
             // drag the island down: while a virtual display is still live the
             // service stays resident. The service's own display-change

@@ -46,6 +46,10 @@ fun OffloadPermissionScreen(
     // [T-android-privileged-backend] Navigate to the multi-backend
     // (Shizuku + AXManager) screen from the privileged-backend integration row.
     onOpenPrivilegedBackend: () -> Unit = {},
+    // Kept for the upstream navigation contract; this fork's page body does
+    // not yet surface these two entries separately.
+    onOpenBackground: () -> Unit = {},
+    focusDeviceControl: Boolean = false,
 ) {
     val grouped = OffloadPermissionManager.toolRegistry
         .filter { it.showInSettings }
@@ -504,48 +508,6 @@ private fun isA11yServiceEnabled(context: Context): Boolean {
         Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
     ) ?: return false
     return enabled.split(':').any { it.equals(expected, ignoreCase = true) }
-}
-
-private fun openAccessibilitySettings(context: Context) {
-    try {
-        context.startActivity(
-            Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-        )
-    } catch (_: Throwable) {
-        try {
-            context.startActivity(
-                Intent(Settings.ACTION_SETTINGS).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-            )
-        } catch (_: Throwable) {}
-    }
-}
-
-/**
- * [T-android-restricted-settings] Open Minis' own App info page — "Allow
- * restricted settings" lives in that page's overflow (⋮) menu, and there is no
- * public intent that opens the menu item directly.
- */
-private fun openAppDetailsSettings(context: Context) {
-    try {
-        context.startActivity(
-            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                data = Uri.fromParts("package", context.packageName, null)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-        )
-    } catch (_: Throwable) {
-        try {
-            context.startActivity(
-                Intent(Settings.ACTION_SETTINGS).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-            )
-        } catch (_: Throwable) {}
-    }
 }
 
 private fun shizukuSubtitleRes(state: ShizukuManager.State): Int = when (state) {

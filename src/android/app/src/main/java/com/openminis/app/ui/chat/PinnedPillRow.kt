@@ -54,11 +54,11 @@ internal fun PinnedPillRow(currentSessionId: () -> String) {
         ScheduledPillModel.state(schedJobs) != null &&
             !ScheduledPillModel.isDismissed(schedLiveIds, ScheduledPillDismissals.hidden[sessionId] ?: emptySet())
 
-    val subLive = SubAgentPillModel.jobsFor(sessionId, agentJobs)
+    val subLive = LocalSubAgentPillModel.jobsFor(sessionId, agentJobs)
     val subLiveIds = subLive.mapTo(HashSet()) { it.id }
     val shownSub =
-        SubAgentPillModel.state(subLive) != null &&
-            !SubAgentPillModel.isDismissed(subLiveIds, SubAgentPillDismissals.hidden[sessionId] ?: emptySet())
+        LocalSubAgentPillModel.state(subLive) != null &&
+            !LocalSubAgentPillModel.isDismissed(subLiveIds, SubAgentPillDismissals.hidden[sessionId] ?: emptySet())
 
     Row(
         modifier = Modifier.fillMaxWidth().padding(top = 2.dp, bottom = 2.dp),

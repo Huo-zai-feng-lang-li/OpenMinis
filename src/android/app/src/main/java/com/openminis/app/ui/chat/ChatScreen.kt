@@ -161,7 +161,6 @@ import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material.icons.outlined.Delete
-import com.openminis.app.ui.components.MinisIcons
 import com.openminis.app.ui.components.MenuItemIcon
 import com.openminis.app.ui.components.MinisMenuDivider
 import androidx.compose.material3.HorizontalDivider
@@ -3474,7 +3473,7 @@ fun ChatScreen(
                                     }
                                 },
                                 leadingIcon = {
-                                    MenuItemIcon(MinisIcons.SquareAndPencil)
+                                    MenuItemIcon(Icons.Outlined.Edit)
                                 },
                             )
                             // [T-multi-select-share] Share Chat… beside New Chat (iOS
@@ -5304,7 +5303,7 @@ fun ChatScreen(
                                 val retryAttempt by viewModel.autoRetryAttempt.collectAsState()
                                 TypingIndicator(
                                     retryAttempt = retryAttempt,
-                                    retryMax = viewModel.autoRetryMax,
+                                    retryMax = viewModel.autoRetryMax.collectAsState().value,
                                     onRetryBadgeClick = { retrySheetSnapshot = viewModel.retryLog.value },
                                 )
                             }

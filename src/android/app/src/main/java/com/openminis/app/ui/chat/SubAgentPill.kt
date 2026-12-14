@@ -131,7 +131,7 @@ internal object SubAgentPillDismissals {
 }
 
 /** Pure pill decisions for [SubAgentPill], JVM-tested. */
-internal object SubAgentPillModel {
+internal object LocalSubAgentPillModel {
     /**
      * The jobs this session's pill shows: this chat's OWN sub agents -
      * child-of-current jobs of [sessionId] - that are still active.
@@ -183,12 +183,12 @@ internal fun SubAgentPill(currentSessionId: () -> String, fillWidth: Boolean = t
     // first message resolves the id.
     val sessionId = currentSessionId()
 
-    val live = SubAgentPillModel.jobsFor(sessionId, jobsAll)
+    val live = LocalSubAgentPillModel.jobsFor(sessionId, jobsAll)
     val liveIds = live.mapTo(HashSet()) { it.id }
     LaunchedEffect(liveIds) { SubAgentPillDismissals.prune(liveIds, sessionId) }
     val hidden = SubAgentPillDismissals.hidden[sessionId] ?: emptySet<String>()
-    val state = SubAgentPillModel.state(live)
-        ?.takeIf { !SubAgentPillModel.isDismissed(liveIds, hidden) }
+    val state = LocalSubAgentPillModel.state(live)
+        ?.takeIf { !LocalSubAgentPillModel.isDismissed(liveIds, hidden) }
 
     var listOpen by remember { mutableStateOf(false) }
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -353,7 +353,7 @@ private fun SubAgentListSheet(
                                 modifier = Modifier.padding(top = 1.dp),
                             )
                         }
-                        SubAgentPillModel.elapsed(job, now)?.let {
+                        LocalSubAgentPillModel.elapsed(job, now)?.let {
                             Text(
                                 it,
                                 fontSize = 15.sp,
@@ -405,7 +405,7 @@ private fun stopLiveSubAgent(context: Context, job: AgentJob) {
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun SubAgentPillCard(
-    state: SubAgentPillModel.State,
+    state: LocalSubAgentPillModel.State,
     job: AgentJob,
     now: Long,
     onOpen: () -> Unit,
@@ -418,7 +418,7 @@ private fun SubAgentPillCard(
     val running = job.state == AgentJobState.RUNNING
     val accent = helperAccent()
     val waitingLabel = stringResource(R.string.subagent_pill_waiting)
-    val clock = SubAgentPillModel.elapsed(job, now) ?: waitingLabel
+    val clock = LocalSubAgentPillModel.elapsed(job, now) ?: waitingLabel
     val round = job.roundCount?.takeIf { it > 0 }?.let { stringResource(R.string.agent_callback_turn, it) }
     val hideLabel = stringResource(R.string.subagent_pill_hide)
     val stopLabel = stringResource(R.string.subagent_pill_stop)
@@ -694,7 +694,7 @@ private fun SubAgentRunDetailSheet(
                         color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f),
                     )
                 }
-                SubAgentPillModel.elapsed(live, now)?.let {
+                LocalSubAgentPillModel.elapsed(live, now)?.let {
                     Text(
                         it,
                         fontSize = 15.sp,
@@ -770,7 +770,7 @@ private fun SubAgentRunDetailSheet(
 /** One line for TalkBack, the pill's whole state (iOS accessibilityText analogue). */
 @Composable
 private fun buildSpoken(
-    state: SubAgentPillModel.State,
+    state: LocalSubAgentPillModel.State,
     job: AgentJob,
     running: Boolean,
     clock: String,

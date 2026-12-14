@@ -251,7 +251,7 @@ First-run: enable "Minis" under Settings → Accessibility, then `service ping`.
             val usable = kotlinx.coroutines.runBlocking {
                 AccessibilityRecoveryManager.ensureGrantOrPrompt(context)
             }
-            if (!usable) {
+            if (usable != AccessibilityRecoveryManager.GrantCheck.USABLE) {
                 // [T-android-restricted-settings] Distinguish the two reasons
                 // the grant can be missing. If the OS has flagged this install
                 // (sideloaded from a downloaded APK), telling the user to

@@ -338,7 +338,7 @@ internal fun SpeechPlayerCapsule(
                 // [UI-261103-05] The scroll buttons' end padding: one column, one
                 // centre line (it was 16dp beside their 12dp, 40dp beside 36dp).
                 // The host Box is the chat pane, so this box's width is the pane's.
-                .padding(end = 12.dp + com.openminis.app.ui.chat.chatFabEndInset(maxWidth), bottom = 12.dp + animatedLift)
+                .padding(end = 12.dp, bottom = 12.dp + animatedLift)
                 // x is always 0: the capsule stays pinned to the resting edge.
                 .offset { IntOffset(0, dragY.toInt()) }
                 .onGloballyPositioned { capsuleH = it.size.height }
