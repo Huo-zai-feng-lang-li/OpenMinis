@@ -1,9 +1,11 @@
 package com.openminis.app.data
 
 import android.content.Context
+import com.openminis.app.data.repository.AttachedFilesInventory
 import com.openminis.app.data.repository.ChatRepository
 import com.openminis.app.data.repository.SkillRepository
 import com.openminis.app.logging.AppLogger
+import org.json.JSONArray
 import java.io.File
 
 /**
@@ -25,6 +27,8 @@ class SessionForkManager(
 ) {
     companion object {
         private const val TAG = "SessionForkManager"
+        // Chat reload hides only complete, exact tags; preview cleanup also eats literal fragments.
+        private val COMPLETE_REMINDER = Regex("<system-reminder>.*?</system-reminder>", RegexOption.DOT_MATCHES_ALL)
     }
 
     /**
@@ -199,7 +203,11 @@ class SessionForkManager(
             return null
         }
         var end = cut
-        while (end + 1 < all.size && all[end + 1].role != "user") end++
+        while (end + 1 < all.size) {
+            val next = all[end + 1]
+            if (next.role == "user" && startsForkTurn(next.partsJson)) break
+            end++
+        }
         val prefix = all.subList(0, end + 1).toList()
         if (prefix.isEmpty()) return null
 
@@ -234,6 +242,7 @@ class SessionForkManager(
                 reasoningContent = msg.reasoningContent,
                 sentTime = msg.sentTime,
             )
+            msg.errorInfo?.let { chatRepository.updateMessageErrorInfo(newMsg.id, it) }
             oldToNewId[msg.id] = newMsg.id
             oldToNewSort[msg.id] = newMsg.sortOrder
         }
@@ -272,6 +281,24 @@ class SessionForkManager(
                 "(${prefix.size}/${all.size} msgs)",
         )
         return new.id
+    }
+
+    // Unlike error persistence, a fork follows the visible turn across hidden resume nudges.
+    private fun startsForkTurn(partsJson: String): Boolean {
+        val parts = runCatching { JSONArray(partsJson) }.getOrNull() ?: return true
+        for (i in 0 until parts.length()) {
+            val part = parts.optJSONObject(i) ?: return true
+            when (part.optString("type")) {
+                "toolResult" -> continue
+                "text" -> {
+                    val raw = part.opt("value") as? String ?: return true
+                    if (COMPLETE_REMINDER.replace(raw, "").isNotBlank()) return true
+                }
+                else -> return true
+            }
+        }
+        // Reload builds file cards from the raw inventory, even if a reminder swallowed its text.
+        return AttachedFilesInventory.uploadedFiles(parts).isNotEmpty()
     }
 
     /**

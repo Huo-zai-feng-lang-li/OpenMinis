@@ -561,7 +561,7 @@ fun ChatScreen(
     /** [T-android-session-branch] A fork finished: open the freshly created
      *  session. Same navigation contract as [onMoveToSession] — the caller
      *  decides whether that swaps a pane or pushes a screen. */
-    onForkCreated: (sessionId: String) -> Unit = {},
+    onForkCreated: (sessionId: String) -> Unit,
     onBrowseChatFiles: () -> Unit = {},
     /** [T-minis-folder-link] Open the chat file browser at a Linux folder path. */
     onBrowseChatFolder: (String) -> Unit = {},
@@ -930,10 +930,10 @@ fun ChatScreen(
     // Drag progress 0..1 as fraction of the trigger distance. Drives the
     // floating send-arrow hint + "Release to send" capsule overlay. Only
     // updated while the input has non-empty text.
-    var sendSwipeProgress by remember { mutableStateOf(0f) }
+    var sendSwipeProgress by remember(sessionId) { mutableStateOf(0f) }
     // Live fingertip position inside the input bar (px). Hint floats ~60dp
     // above this point so it isn't hidden under the user's thumb.
-    var sendSwipeLocation by remember { mutableStateOf(Offset.Zero) }
+    var sendSwipeLocation by remember(sessionId) { mutableStateOf(Offset.Zero) }
     val swipeThresholdPx = with(LocalDensity.current) { 120.dp.toPx() }
     // Match iOS: haptic + capsule full-opacity + release-fires-send all
     // engage at this fraction (below 1.0 so user gets earlier confirmation).
@@ -1939,8 +1939,8 @@ fun ChatScreen(
         }.collect { AppLogger.debug("ScrollFAB2", it) }
     }
 
-    // T-drag-send-queue: shared send-or-enqueue handler used by BOTH the
-    // send-button tap and the swipe-up-to-send drag. Routes through
+    // T-drag-send-queue: shared send-or-enqueue handler for the send button,
+    // Enter, swipe-up and the attachment sheet. Routes through
     // `viewModel.sendMessage(...)` which internally dispatches to
     // `enqueuePrompt()` when `_isStreaming.value` is true, so the message is
     // queued rather than dropped when the agent loop is mid-flight. Slash-
@@ -1969,9 +1969,7 @@ fun ChatScreen(
     /**
      * [T-android-hwkeyboard-keep-focus] Release the composer after a send —
      * except on a hardware keyboard, where focus is kept so the user can keep
-     * typing. Centralised so every send path makes the same choice; there are
-     * four of them (button, Enter, slash-command via either) and they had
-     * drifted into repeating the same two lines.
+     * typing. Centralised so every send path makes the same choice.
      */
     val releaseComposerAfterSend: () -> Unit = {
         if (!hasHardwareKeyboard) {
@@ -2700,6 +2698,26 @@ fun ChatScreen(
         error?.let {
             snackbarHostState.showSnackbar(it)
             viewModel.clearError()
+        }
+    }
+
+    // Attachment ingest reports each reason separately, including for queued sends.
+    LaunchedEffect(viewModel) {
+        viewModel.attachmentTooLargeEvent.collect { count ->
+            snackbarHostState.showSnackbar(
+                context.getString(
+                    R.string.attachment_too_large, count,
+                    (AttachmentLimits.MAX_IMAGE_BYTES / AttachmentLimits.MB).toInt(),
+                    (AttachmentLimits.MAX_DOCUMENT_BYTES / AttachmentLimits.MB).toInt(),
+                ),
+            )
+        }
+    }
+    LaunchedEffect(viewModel) {
+        viewModel.attachmentSaveFailedEvent.collect { count ->
+            snackbarHostState.showSnackbar(
+                context.resources.getQuantityString(R.plurals.attachment_save_failed, count, count),
+            )
         }
     }
 
@@ -4496,8 +4514,6 @@ fun ChatScreen(
                 val grayedMap = remember(messages) {
                     messages.associate { it.id to it.isCompactedHistory }
                 }
-                fun originalMessageId(id: String): String =
-                    id.substringBefore('#')
                 fun FlatChatItem.isCompacted(): Boolean = when (this) {
                     is FlatChatItem.UserBubble -> grayedMap[originalMessageId(message.id)] == true
                     is FlatChatItem.AgentCallbackCard -> grayedMap[originalMessageId(message.id)] == true
@@ -4790,10 +4806,8 @@ fun ChatScreen(
                     // covers that turn, and showing both at once is confusing
                     // (Resume on a turn that hit rate-limit would just retrace
                     // into the same failure).
-                    val lastAssistantHasError = messages
-                        .lastOrNull { it.role == "assistant" }
-                        ?.error
-                        ?.isNotBlank() == true
+                    val lastAssistant = messages.lastOrNull { it.role == "assistant" }
+                    val lastAssistantHasError = !lastAssistant?.error.isNullOrBlank()
                     // [T-android-compact-progress] Live compaction status, so a
                     // long-running compact reads as "working" rather than
                     // "hung". Sits above the resume banner because the two are
@@ -5027,7 +5041,7 @@ fun ChatScreen(
                                 // the fork reads the persisted transcript, and a
                                 // half-written turn would be copied truncated.
                                 onFork = if (isStreaming || item.message.isQueued) null else ({
-                                    viewModel.forkFromMessage(item.message.id) { newId ->
+                                    viewModel.forkFromMessage(item.message.forkAnchorId()) { newId ->
                                         onForkCreated(newId)
                                     }
                                 }),
@@ -5325,10 +5339,10 @@ fun ChatScreen(
                             }
                             is FlatChatItem.AssistantError -> InlineErrorBanner(
                                 error = item.error,
-                                onRetry = {
+                                onRetry = if (canRetryAssistantError(item.messageId, lastAssistant, isStreaming, grayedMap.keys)) ({
                                     coroutineScope.launch { tracedScrollToItem("INLINE-RETRY-LAST", 0, 0) }
                                     safeMutate { viewModel.retryLast() }
-                                },
+                                }) else null,
                             )
                             is FlatChatItem.AssistantLegacyContent -> BoundsTrackedBlock(
                                 messageId = item.messageId,
@@ -6285,16 +6299,11 @@ fun ChatScreen(
                 // carried it into the next chat. Same gate as iOS
                 // hasMovableShareContent [T-ios-moveto-empty-content].
                 val showMoveCapsule = shareInjected && hasMovableShareContent(inputText, attachments.size)
-                // Mirrors iOS swipe-up-to-send: drag the input bar upward —
-                // if it holds text, a floating send-arrow + "Release to send"
-                // capsule track the finger; releasing past `swipeArmFraction`
-                // sends. With empty text + collapsed keyboard, releasing
-                // activates the keyboard instead. Box wraps the existing
-                // composer Column so the gesture + overlay live in the same
-                // coordinate space without disturbing the bar's own layout.
+                // Read the live draft for both the hint and release. Key the gesture to
+                // this chat so a reused two-pane detail never sends the previous chat's draft.
                 Box(modifier = Modifier
                     .fillMaxWidth()
-                    .pointerInput(Unit) {
+                    .pointerInput(sessionId, viewModel) {
                         val slop = viewConfiguration.touchSlop
                         awaitEachGesture {
                             val down = awaitFirstDown(requireUnconsumed = false)
@@ -6306,7 +6315,7 @@ fun ChatScreen(
                             var totalDy = 0f
                             var claimed = false
                             var lastPos = down.position
-                            verticalDrag(down.id) { change ->
+                            val released = verticalDrag(down.id) { change ->
                                 val delta = change.positionChange()
                                 totalDx += delta.x
                                 totalDy += delta.y
@@ -6322,12 +6331,10 @@ fun ChatScreen(
                                 }
                                 change.consume()
                                 if (totalDy < 0) {
-                                    // Swiping up. Show hint only when there
-                                    // is text to send; otherwise keep the
-                                    // overlay hidden and defer keyboard
-                                    // activation to onEnd.
-                                    val hasText = viewModel.inputText.value.isNotBlank()
-                                    if (hasText) {
+                                    val canSend = ComposerSendRules.hasSendable(
+                                        viewModel.inputText.value, viewModel.attachments.value.size,
+                                    )
+                                    if (canSend) {
                                         val newProgress = (-totalDy / swipeThresholdPx).coerceIn(0f, 1f)
                                         if (newProgress >= swipeArmFraction && sendSwipeProgress < swipeArmFraction) {
                                             swipeHaptics.performHapticFeedback(
@@ -6344,35 +6351,26 @@ fun ChatScreen(
                                     sendSwipeProgress = 0f
                                 }
                             }
-                            // Drag ended (finger up or pointer cancel).
-                            val hasText = viewModel.inputText.value.isNotBlank()
-                            val swipedUp = claimed && totalDy < 0 &&
+                            // A competing gesture can cancel an armed drag. Never send on cancellation.
+                            val swipedUp = released && claimed && totalDy < 0 &&
                                 kotlin.math.abs(totalDy) > kotlin.math.abs(totalDx)
-                            if (swipedUp && hasText) {
-                                val attachmentsCount = viewModel.attachments.value.size
-                                val canSendNow = hasText || attachmentsCount > 0
-                                if (sendSwipeProgress >= swipeArmFraction && canSendNow) {
-                                    // T-drag-send-queue: route through the
-                                    // shared send-or-enqueue handler so a
-                                    // drag-to-send during streaming enqueues
-                                    // the prompt instead of being dropped —
-                                    // matches the send-button tap path which
-                                    // already enqueues mid-stream via
-                                    // viewModel.sendMessage → enqueuePrompt.
-                                    performSendOrEnqueue(viewModel.inputText.value)
+                            if (swipedUp) {
+                                val text = viewModel.inputText.value
+                                val action = composerSwipeAction(
+                                    text, viewModel.attachments.value.size,
+                                    armed = sendSwipeProgress >= swipeArmFraction,
+                                    inputFocused = inputFocused,
+                                )
+                                when (action) {
+                                    ComposerSwipeAction.SEND -> performSendOrEnqueue(text)
+                                    ComposerSwipeAction.SHOW_KEYBOARD -> {
+                                        inputFocusRequester.requestFocus()
+                                        keyboardController?.show()
+                                    }
+                                    ComposerSwipeAction.NONE -> Unit
                                 }
-                                sendSwipeProgress = 0f
-                            } else if (swipedUp && !hasText && !inputFocused) {
-                                // Empty input + collapsed keyboard -> bring
-                                // up the keyboard. If the keyboard is
-                                // already open, do nothing so a stray drag
-                                // doesn't re-trigger anything.
-                                inputFocusRequester.requestFocus()
-                                keyboardController?.show()
-                                sendSwipeProgress = 0f
-                            } else {
-                                sendSwipeProgress = 0f
                             }
+                            sendSwipeProgress = 0f
                         }
                     },
                 ) {
@@ -6853,32 +6851,8 @@ fun ChatScreen(
                         // onSend; this lambda is the single source of
                         // truth for what "press Enter to send" means.
                         val performEnterSend: () -> Boolean = handler@{
-                            if (inputText.isBlank() && attachments.isEmpty()) return@handler false
-                            // Intercept slash commands so "/compact" et al.
-                            // run locally instead of being sent as a chat
-                            // turn. Mirrors iOS performSend().
-                            if (viewModel.tryExecuteInputAsSlashCommand(inputText)) {
-                                viewModel.setInputText("")
-                                releaseComposerAfterSend()
-                                return@handler true
-                            }
-                            // T160: snapshot → clear state + IME →
-                            // sendMessage. Same ordering as the send-
-                            // button click; finishComposingText fires
-                            // when focus drops so any IME composing
-                            // buffer is committed/dropped before the
-                            // empty inputText becomes visible.
-                            val toSend = inputText
-                            lastSendTimeMs = System.currentTimeMillis()
-                            viewModel.setInputText("")
-                            releaseComposerAfterSend()
-                            viewModel.sendMessage(toSend)
-                            userScrolledAway = false
-                            coroutineScope.launch {
-                                tracedScrollToItem("SEND-PATH(keyboard-imeAction)/initial", 0, 0)
-                                kotlinx.coroutines.delay(100)
-                                tracedScrollToItem("SEND-PATH(keyboard-imeAction)/settle", 0, 0)
-                            }
+                            if (!ComposerSendRules.hasSendable(inputText, attachments.size)) return@handler false
+                            performSendOrEnqueue(inputText)
                             true
                         }
                         BasicTextField(
@@ -7424,20 +7398,8 @@ fun ChatScreen(
                         Spacer(modifier = Modifier.width(8.dp))
 
                         // Right: 3-state Send / Enqueue / Stop button (mirrors iOS sendButton).
-                        //   • streaming + hasText  → SEND (routes through viewModel.sendMessage,
-                        //     which dispatches to enqueuePrompt since _isStreaming is true).
-                        //     Visual feedback for the queued prompt comes from the dashed
-                        //     bubble that ChatViewModel.enqueuePrompt appends to the message
-                        //     list — no extra button badge needed (matches iOS).
-                        //   • streaming + !hasText → STOP (cancel current run).
-                        //   • !streaming           → SEND (full color when hasText, dimmed
-                        //     when empty; same as before).
-                        // T180: an attachments-only send (no caption) is a
-                        // valid message — mirrors iOS where !attachments.isEmpty
-                        // satisfies the composer's send guard. Without this an
-                        // image-only "look at this" send is impossible.
-                        val hasText = inputText.isNotBlank()
-                        val hasContent = hasText || attachments.isNotEmpty()
+                        // Text or attachments go through sendMessage, which queues while streaming.
+                        val hasContent = ComposerSendRules.hasSendable(inputText, attachments.size)
                         // [T-android-showstop-subagent] "Is this conversation
                         // working" is not "is this VM streaming". Once the
                         // parent delegates, it stops streaming and waits for the
@@ -7558,7 +7520,6 @@ fun ChatScreen(
                         } else {
                             // Streaming with content → Send-into-queue; Idle with content → Send.
                             // Idle without text or attachments → disabled.
-                            val canActivate = hasContent
                             // [T-send-longpress-return-mode] Extracted to
                             // ComposerSendButton so long-press can open the
                             // Return-key chooser — including on the grey
@@ -7566,7 +7527,7 @@ fun ChatScreen(
                             // made gesture-dead. Tap semantics are unchanged:
                             // only sends when canActivate.
                             ComposerSendButton(
-                                canActivate = canActivate,
+                                canActivate = hasContent,
                                 onSend = {
                                     // T-drag-send-queue: route through the
                                     // shared send-or-enqueue handler. Same
@@ -8315,6 +8276,24 @@ private fun SpeedTierNavBadge(tier: com.openminis.app.data.SpeedTier, textSize: 
     )
 }
 
+private fun originalMessageId(id: String): String {
+    val suffix = id.substringAfterLast('#', "").toIntOrNull() ?: return id
+    return if (suffix >= 2) id.substringBeforeLast('#') else id
+}
+
+// retryLast always operates on the tail, never the historical row displaying an error.
+internal fun canRetryAssistantError(
+    messageId: String, lastAssistant: ChatMessage?, isStreaming: Boolean, messageIds: Set<String>,
+): Boolean {
+    if (isStreaming || lastAssistant == null || lastAssistant.isStreaming || lastAssistant.error.isNullOrBlank()) return false
+    // An imported row can itself be named "a#2". Prefer it over treating it as a copy of "a".
+    return (if (messageId in messageIds) messageId else originalMessageId(messageId)) == lastAssistant.id
+}
+
+// Drained bubbles keep their queued_msg_ id; a real imported row id may itself contain #.
+internal fun ChatMessage.forkAnchorId(): String =
+    sourceDbIds.firstOrNull() ?: originalMessageId(id)
+
 /**
  * [T-android-moveto-empty-content] Whether the composer holds share content
  * worth moving: non-blank text or at least one attachment. Port of iOS
@@ -8322,6 +8301,21 @@ private fun SpeedTierNavBadge(tier: com.openminis.app.data.SpeedTier, textSize: 
  */
 internal fun hasMovableShareContent(inputText: String, attachmentCount: Int): Boolean =
     inputText.isNotBlank() || attachmentCount > 0
+
+internal enum class ComposerSwipeAction { SEND, SHOW_KEYBOARD, NONE }
+
+/** An upward drag on an empty composer opens the keyboard without needing to arm a send. */
+internal fun composerSwipeAction(
+    text: String,
+    attachmentCount: Int,
+    armed: Boolean,
+    inputFocused: Boolean,
+): ComposerSwipeAction {
+    if (ComposerSendRules.hasSendable(text, attachmentCount)) {
+        return if (armed) ComposerSwipeAction.SEND else ComposerSwipeAction.NONE
+    }
+    return if (inputFocused) ComposerSwipeAction.NONE else ComposerSwipeAction.SHOW_KEYBOARD
+}
 
 /**
  * [T-2.00-attach-inline-composer] One-slot relay for a local lambda.

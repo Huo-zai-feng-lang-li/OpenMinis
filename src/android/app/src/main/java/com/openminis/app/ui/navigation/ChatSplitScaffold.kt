@@ -56,6 +56,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.rememberCoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -305,6 +306,7 @@ fun ChatSplitScaffold(
         onBack: () -> Unit,
         onNewChatInPane: () -> Unit,
         onMoveToInPane: (String) -> Unit,
+        canOpenFork: () -> Boolean,
         /**
          * [T-android-tablet-sidebar-collapse] Show/hide the session list, or
          * null when there is no list to toggle (single-pane, where the same
@@ -786,6 +788,19 @@ fun ChatSplitScaffold(
                         sidebarCollapsed = listCollapsed,
                     )
                 } else {
+                    // A fork can outlive this navigator or finish under a dialog.
+                    // Read both the latest tap and the actual destination at completion.
+                    val canOpenFork: () -> Boolean = {
+                        scope.isActive &&
+                            shareLifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED) &&
+                            shouldOpenFork(
+                                sourcePaneKey = sessionId,
+                                selectedSessionId = selectedSessionId,
+                                currentDetailKey = navigator.currentDestination
+                                    ?.takeIf { it.pane == ListDetailPaneScaffoldRole.Detail }
+                                    ?.contentKey,
+                            )
+                    }
                     detailPane(
                         sessionId,
                         {
@@ -807,6 +822,7 @@ fun ChatSplitScaffold(
                                 )
                             }
                         },
+                        canOpenFork,
                         // [T-android-tablet-sidebar-collapse] Only offered in
                         // two-pane: in single-pane this slot is the back arrow,
                         // and there is no second pane to collapse anyway.
@@ -1128,6 +1144,13 @@ fun newDraftSessionId(): String = "__new__${UUID.randomUUID()}"
  */
 fun isDraftSessionId(id: String?): Boolean = id?.startsWith("__new__") == true
 
+// Promotion changes the database id, not the pane key that initiated the fork.
+internal fun shouldOpenFork(
+    sourcePaneKey: String,
+    selectedSessionId: String?,
+    currentDetailKey: String?,
+): Boolean = sourcePaneKey == selectedSessionId && sourcePaneKey == currentDetailKey
+
 /**
  * [T-android-tablet-split] Route-level wiring for [ChatSplitScaffold].
  *
@@ -1199,7 +1222,7 @@ fun ChatSplitScaffoldRoute(
                 )
             },
             detailPane = { sessionId, onBackInPane, onNewChatInPane, onMoveToInPane,
-                onToggleSidebar, sidebarCollapsed ->
+                canOpenFork, onToggleSidebar, sidebarCollapsed ->
                 com.openminis.app.ui.chat.ChatScreen(
                     // The pane navigator's contentKey IS the session id, so a
                     // draft ("__new__…") flows through unchanged and ChatScreen's
@@ -1228,6 +1251,9 @@ fun ChatSplitScaffoldRoute(
                     // highlighting a row (no persisted id matches a draft) — the
                     // two-pane equivalent of the old popUpTo(SESSION_LIST) push.
                     onNewChat = onNewChatInPane,
+                    onForkCreated = { newId ->
+                        if (canOpenFork()) onMoveToInPane(newId)
+                    },
                     // Everything below leaves the list/detail pair entirely and so
                     // stays on the OUTER NavHost as a full-screen push.
                     // [FIX-261116-B-Android] The pane's key stays `__new__...` for
