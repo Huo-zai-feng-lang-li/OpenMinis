@@ -1,12 +1,35 @@
 package com.openminis.app.data
 
 import android.content.Context
+import com.openminis.app.agent.jobs.AgentCallback
+import com.openminis.app.backup.BackupFormat
+import com.openminis.app.data.db.MessageEntity
 import com.openminis.app.data.repository.AttachedFilesInventory
 import com.openminis.app.data.repository.ChatRepository
 import com.openminis.app.data.repository.SkillRepository
 import com.openminis.app.logging.AppLogger
+import com.openminis.app.ui.chat.ChatMessage
+import com.openminis.app.ui.chat.ModelImageRef
+import com.openminis.app.ui.chat.QueuedPromptBoundary
+import com.openminis.app.ui.chat.QueuedPromptOrigin
+import com.openminis.app.ui.chat.UploadedFileRef
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import org.json.JSONArray
 import java.io.File
+import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.LinkOption
+
+internal class BranchAttachmentException(cause: Throwable? = null) :
+    IOException("Cannot safely copy an attachment or pasted text. No branch was created.", cause)
 
 /**
  * Clone a session (or its skill/memory artifacts) into a fresh local session.
@@ -28,7 +51,7 @@ class SessionForkManager(
     companion object {
         private const val TAG = "SessionForkManager"
         // Chat reload hides only complete, exact tags; preview cleanup also eats literal fragments.
-        private val COMPLETE_REMINDER = Regex("<system-reminder>.*?</system-reminder>", RegexOption.DOT_MATCHES_ALL)
+        private val DATE_PREFIX = Regex("""(?:media/)?[0-9]{4}/[0-9]{2}/[0-9]{2}/""")
     }
 
     /**
@@ -183,9 +206,8 @@ class SessionForkManager(
      * [T-android-session-branch] Fork [sessionId] at [throughMessageId]: copy
      * every message up to and including that turn, leaving the source intact.
      * The cut is widened to the end of the assistant turn so a tool_use is
-     * never separated from its tool_result. Local fork feature retained across
-     * the upstream merge; media and compact markers are remapped exactly like
-     * [duplicateSession].
+     * never separated from its tool_result. Unlike [duplicateSession], a branch
+     * owns its dated media too, so deleting the original cannot break replay.
      */
     suspend fun branchSession(
         sessionId: String,
@@ -205,39 +227,55 @@ class SessionForkManager(
         var end = cut
         while (end + 1 < all.size) {
             val next = all[end + 1]
-            if (next.role == "user" && startsForkTurn(next.partsJson)) break
+            if (next.role == "user" && startsForkTurn(next)) break
             end++
         }
         val prefix = all.subList(0, end + 1).toList()
         if (prefix.isEmpty()) return null
 
-        val new = chatRepository.createSession(
+        val new = chatRepository.newSession(
             modelId = source.modelId,
             title = title,
+            memoryEnabled = source.memoryEnabled != 0,
             category = source.category,
             categorySource = source.categorySource,
+        ).copy(modelBinding = source.modelBinding, thinkingOverride = source.thinkingOverride)
+        val sessionIds = withContext(Dispatchers.IO) { chatRepository.dao.listSessions().map { it.id }.toSet() }
+        val paths = BranchPaths(sessionId, new.id, filesDir, sessionIds)
+        val history = withContext(Dispatchers.Default) { prefix.map(paths::prepare) }
+        SessionFolderCopy.withBranchFiles(filesDir, sessionId, new.id, paths.required, paths.externalCopies) { copied ->
+            val caller = currentCoroutineContext()
+            // Check cancellation inside Room. A cancelled dispatch back AFTER commit must
+            // never be mistaken for a rollback and remove a committed branch’s files.
+            withContext(NonCancellable) {
+                chatRepository.dao.writeBranch {
+                    caller.ensureActive()
+                    check(chatRepository.getSession(sessionId) != null) { "Branch source was deleted" }
+                    check(chatRepository.getSession(new.id) == null) { "Branch id already exists" }
+                    chatRepository.dao.insertSession(new)
+                    copyBranchHistory(sessionId, new.id, history, if (copied) paths else null)
+                    caller.ensureActive()
+                }
+            }
+        }
+        AppLogger.info(
+            TAG,
+            "branched session $sessionId → ${new.id} at $throughMessageId " +
+                "(${prefix.size}/${all.size} msgs)",
         )
-        if (source.modelBinding != null) {
-            chatRepository.updateSessionBinding(new.id, source.modelBinding, source.modelId)
-        }
-        if (source.memoryEnabled == 0) {
-            chatRepository.dao.updateMemoryEnabled(new.id, 0)
-        }
-        source.thinkingOverride?.let { override ->
-            chatRepository.dao.updateThinkingOverride(new.id, override)
-        }
-        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            SessionFolderCopy.copy(filesDir, sessionId, new.id)
-        }
+        return new.id
+    }
+
+    private suspend fun copyBranchHistory(
+        sessionId: String, newId: String, prefix: List<MessageEntity>, paths: BranchPaths?,
+    ) {
         val oldToNewId = HashMap<String, String>()
         val oldToNewSort = HashMap<String, Int>()
         for (msg in prefix) {
             val newMsg = chatRepository.appendMessage(
-                sessionId = new.id,
+                sessionId = newId,
                 role = msg.role,
-                partsJson = com.openminis.app.backup.BackupRecordMapper.rebaseMediaPaths(
-                    msg.partsJson, sessionId, new.id,
-                ),
+                partsJson = msg.partsJson,
                 tokenUsage = com.openminis.app.usage.StoredUsageJson.markCopied(msg.tokenUsage),
                 reasoningContent = msg.reasoningContent,
                 sentTime = msg.sentTime,
@@ -263,7 +301,8 @@ class SessionForkManager(
             chatRepository.dao.insertCompactMarker(
                 marker.copy(
                     id = java.util.UUID.randomUUID().toString(),
-                    sessionId = new.id,
+                    sessionId = newId,
+                    summary = paths?.summary(marker.summary) ?: marker.summary,
                     firstKeptSortOrder = remapSort(marker.firstKeptMessageId, marker.firstKeptSortOrder),
                     uiBoundarySortOrder = marker.uiBoundarySortOrder?.let {
                         remapSort(marker.boundaryMessageId, it)
@@ -274,31 +313,260 @@ class SessionForkManager(
                 ),
             )
         }
+    }
 
-        AppLogger.info(
-            TAG,
-            "branched session $sessionId → ${new.id} at $throughMessageId " +
-                "(${prefix.size}/${all.size} msgs)",
-        )
-        return new.id
+    // Backup/duplicate intentionally keep dated paths shared. Branch moves both layouts in one pass.
+    private class BranchPaths(
+        private val from: String,
+        private val to: String,
+        private val filesDir: File,
+        private val sessionIds: Set<String>,
+    ) {
+        private data class InventoryBoundary(val bodyPartCount: Int, val fileCount: Int)
+
+        val required = mutableSetOf<String>()
+        val externalCopies = mutableMapOf<String, String>()
+        private val dated = if (SessionFolderCopy.canCopyBranchFiles(from, to)) {
+            Regex("""(?<![0-9])(${DATE_PREFIX.pattern})${Regex.escape(from)}/""")
+        } else null
+
+        fun summary(text: String): String = dated?.replace(text) { "${it.groupValues[1]}$to/" } ?: text
+
+        private fun JsonObject.string(key: String): String? =
+            (get(key) as? JsonPrimitive)?.takeIf { it.isString }?.content
+
+        // A short ID can be the year, month, day or even "media". Replace only the owner segment.
+        private fun ownerOffset(path: String, modelCopy: Boolean = false, requiredMedia: Boolean = false): Int? {
+            if (dated == null) throw BranchAttachmentException()
+            val offset = SessionFolderCopy.branchOwnerOffset(path) ?:
+                if (requiredMedia) throw BranchAttachmentException() else return null
+            val end = path.indexOf('/', offset).let { if (it < 0) path.length else it }
+            val owner = path.substring(offset, end)
+            if (owner == from) return offset
+            if (!SessionFolderCopy.canCopyBranchFiles(owner, to)) throw BranchAttachmentException()
+            if (owner !in sessionIds) {
+                if (requiredMedia || modelCopy) throw BranchAttachmentException()
+                return null
+            }
+            if (SessionFolderCopy.safeBranchPath(filesDir, path, requireFile = !modelCopy) == null) {
+                if (requiredMedia || modelCopy) throw BranchAttachmentException()
+                return null
+            }
+            if (!modelCopy) {
+                val target = path.replaceRange(offset, end, to)
+                externalCopies[path] = target
+                // Same key shape as `move`: the walk reports filesDir-relative
+                // paths, so a bare dated path needs the `media/` root and a
+                // session-tree path needs `minis-sessions/`.
+                required += SessionFolderCopy.branchFileKey(path) ?: throw BranchAttachmentException()
+            }
+            return offset
+        }
+
+        private fun requireUpload(linuxPath: String) {
+            if (dated == null) throw BranchAttachmentException()
+            val name = ModelImageRef.safeName(AttachedFilesInventory.uploadName(linuxPath))
+                ?: throw BranchAttachmentException()
+            required += "minis-sessions/$from/attachments/uploads/$name"
+        }
+
+        private fun checkMedia(value: JsonObject, nested: Boolean) {
+            val uploads = value.string(UploadedFileRef.STORE_KEY) == UploadedFileRef.STORE_UPLOADS
+            val linux = value.string("linuxPath").orEmpty()
+            if (uploads || linux.startsWith(AttachedFilesInventory.UPLOADS_DIR)) requireUpload(linux)
+            if (uploads) return // This legacy form ignores relativePath.
+            val path = value.string("relativePath") ?: throw BranchAttachmentException()
+            val modelCopy = value.string(ModelImageRef.COPY_KEY) == ModelImageRef.COPY_MODEL
+            val offset = ownerOffset(path, modelCopy = modelCopy, requiredMedia = true)
+                ?: throw BranchAttachmentException()
+            if (modelCopy) {
+                val end = path.indexOf('/', offset).let { if (it < 0) path.length else it }
+                val prefix = "${path.substring(offset, end)}/attachments/"
+                if (offset != 0 || !path.startsWith(prefix) || ModelImageRef.safeName(path.removePrefix(prefix)) == null) {
+                    throw BranchAttachmentException()
+                }
+                // A model copy is never copied by a branch (the reader rebuilds it),
+                // so it may only be re-pointed when the uploads original is present:
+                // replay falls back to it. Without that the branch would carry a
+                // dangling reference. A symlinked/unsafe copy still fails outright.
+                SessionFolderCopy.safeBranchPath(filesDir, path, requireFile = false)
+                    ?: throw BranchAttachmentException()
+                val hasUpload = linux.startsWith(AttachedFilesInventory.UPLOADS_DIR) && linux.isNotEmpty() &&
+                    SessionFolderCopy.safeBranchPath(
+                        filesDir,
+                        "$from/attachments/uploads/${AttachedFilesInventory.uploadName(linux)}",
+                        requireFile = true,
+                    ) != null
+                if (!hasUpload) throw BranchAttachmentException()
+            } else if (!nested && (offset == 0 || path.startsWith("media/"))) {
+                // Replay opens unmarked parts (including pastes) relative to the media root.
+                throw BranchAttachmentException()
+            }
+        }
+
+        private fun checkPart(part: JsonObject, user: Boolean, scanInventory: Boolean = user) {
+            when (part.string("type")) {
+                "mediaRef" -> checkMedia(part["value"] as? JsonObject ?: throw BranchAttachmentException(), nested = false)
+                "text" -> if (scanInventory) {
+                    for (entry in AttachedFilesInventory.entries(part.string("value").orEmpty())) {
+                        if (entry.linuxPath.startsWith(AttachedFilesInventory.UPLOADS_DIR)) requireUpload(entry.linuxPath)
+                    }
+                }
+            }
+        }
+
+        private fun readParts(json: String): JsonArray? {
+            if ("mediaRef" !in json && "relativePath" !in json && "user-attached-files" !in json &&
+                "\\u" !in json
+            ) return null
+            return try {
+                BackupFormat.json.parseToJsonElement(json) as? JsonArray
+            } catch (_: IllegalArgumentException) {
+                // Replay also accepts lenient org.json rows. Do not silently skip their attachments.
+                val normalized = runCatching { JSONArray(json).toString() }.getOrNull() ?: return null
+                BackupFormat.json.parseToJsonElement(normalized) as? JsonArray
+            }
+        }
+
+        private fun inventoryBoundary(root: JsonArray): InventoryBoundary? {
+            for (part in root) {
+                if (part !is JsonObject) continue
+                val metadata = (part[QueuedPromptBoundary.KEY] as? JsonObject)
+                    ?: if (part.string("type") == QueuedPromptBoundary.TYPE) part else continue
+                // The standard frame uses the long keys; a frame written at the
+                // row-length limit uses the short ones (`b` = body parts, `f` =
+                // file attachments). Both must be read or a fork would treat a
+                // literal XML example inside the body as a real attachment.
+                fun int(vararg keys: String): Int? {
+                    for (key in keys) (metadata[key] as? JsonPrimitive)?.content?.toIntOrNull()?.let { return it }
+                    return null
+                }
+                val body = int("bodyPartCount", "b") ?: continue
+                val owners = metadata["owners"] as? JsonArray
+                val fileCount = if (owners != null) {
+                    val images = int("imageCount") ?: continue
+                    owners.size - images
+                } else {
+                    int("fileCount", "f") ?: 0
+                }
+                if (body !in 0..root.size || fileCount < 0) continue
+                return InventoryBoundary(body, fileCount)
+            }
+            return null
+        }
+
+        private fun move(path: String, modelCopy: Boolean): JsonPrimitive? {
+            val offset = ownerOffset(path, modelCopy = modelCopy) ?: return null
+            val end = path.indexOf('/', offset).let { if (it < 0) path.length else it }
+            if (path.substring(offset, end) != from) return JsonPrimitive(path.replaceRange(offset, end, to))
+            // checkMedia has already rejected an unsafe/missing model copy that has no
+            // uploads original to fall back to; here a missing copy is simply not made
+            // a required file, and its reference is re-pointed like any other.
+            if (modelCopy) {
+                val shaped = SessionFolderCopy.safeBranchPath(filesDir, path, requireFile = false)
+                    ?: throw BranchAttachmentException()
+                if (Files.notExists(shaped.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                    return JsonPrimitive(path.replaceRange(offset, offset + from.length, to))
+                }
+            }
+            required += SessionFolderCopy.branchFileKey(path) ?: throw BranchAttachmentException()
+            return JsonPrimitive(path.replaceRange(offset, offset + from.length, to))
+        }
+
+        fun prepare(message: MessageEntity): MessageEntity {
+            val json = message.partsJson
+            val root = readParts(json) ?: return message
+            val boundary = inventoryBoundary(root)
+            for ((index, part) in root.withIndex()) if (part is JsonObject) {
+                val scanInventory = message.role == "user" &&
+                    (boundary == null || (boundary.fileCount > 0 && index >= boundary.bodyPartCount))
+                checkPart(part, message.role == "user", scanInventory)
+            }
+            var changed = false
+            fun walk(element: JsonElement): JsonElement = when (element) {
+                is JsonArray -> JsonArray(element.map(::walk))
+                is JsonObject -> JsonObject(element.mapValues { (key, value) ->
+                    if (key == "mediaRef" && value is JsonObject) checkMedia(value, nested = true)
+                    val path = if (key == "relativePath" &&
+                        element.string(UploadedFileRef.STORE_KEY) != UploadedFileRef.STORE_UPLOADS
+                    ) {
+                        element.string(key)?.let {
+                            move(it, element.string(ModelImageRef.COPY_KEY) == ModelImageRef.COPY_MODEL)
+                        }
+                    } else null
+                    if (path != null) changed = true
+                    path ?: walk(value)
+                })
+                else -> element
+            }
+            val result = walk(root)
+            if (!changed) return message
+            val parts = result.toString()
+            // Expanding a short ID must not make appendMessage truncate away the attachment.
+            if (parts.length > ChatRepository.MAX_MESSAGE_PARTS_JSON_LENGTH) throw BranchAttachmentException()
+            return message.copy(partsJson = parts)
+        }
     }
 
     // Unlike error persistence, a fork follows the visible turn across hidden resume nudges.
-    private fun startsForkTurn(partsJson: String): Boolean {
-        val parts = runCatching { JSONArray(partsJson) }.getOrNull() ?: return true
+    private fun startsForkTurn(message: MessageEntity): Boolean {
+        val parts = runCatching { JSONArray(message.partsJson) }.getOrNull() ?: return true
+        val boundary = QueuedPromptBoundary.read(parts, message.partsJson.length)
+        if (hasDirectForkInput(parts, framed = boundary != null)) return true
+        if (boundary == null) return AttachedFilesInventory.uploadedFiles(parts).isNotEmpty()
+
+        // Media parts already cut the turn. As on reload, only the generated inventory counts
+        // as files, and each queued prompt has its own origin even when stored in one text part.
+        if (boundary.fileCount > 0) return true
+        val row = ChatMessage(message.id, message.role, "")
+        val hasToolResult = (0 until parts.length()).any {
+            parts.optJSONObject(it)?.optString("type") == "toolResult"
+        }
+        return boundary.expand(row, emptyList(), emptyList()).any {
+            hasForkText(it.content, it.queuedOrigin, hasToolResult)
+        }
+    }
+
+    private fun hasDirectForkInput(parts: JSONArray, framed: Boolean): Boolean {
         for (i in 0 until parts.length()) {
             val part = parts.optJSONObject(i) ?: return true
             when (part.optString("type")) {
                 "toolResult" -> continue
+                QueuedPromptBoundary.TYPE -> if (!framed) return true
                 "text" -> {
                     val raw = part.opt("value") as? String ?: return true
-                    if (COMPLETE_REMINDER.replace(raw, "").isNotBlank()) return true
+                    if (!framed && hasForkText(raw, hasToolResult = hasToolResult(parts))) return true
                 }
                 else -> return true
             }
         }
-        // Reload builds file cards from the raw inventory, even if a reminder swallowed its text.
-        return AttachedFilesInventory.uploadedFiles(parts).isNotEmpty()
+        return false
+    }
+
+    private fun hasToolResult(parts: JSONArray): Boolean = (0 until parts.length()).any {
+        parts.optJSONObject(it)?.optString("type") == "toolResult"
+    }
+
+    private fun hasForkText(
+        raw: String,
+        origin: QueuedPromptOrigin? = null,
+        hasToolResult: Boolean = false,
+    ): Boolean {
+        // A user can quote even an entire reminder or callback verbatim.
+        if (origin == QueuedPromptOrigin.USER) return raw.isNotBlank()
+        // Old rows carry no origin. Reuse the exact rule the bubble and the edit
+        // box use, then parse callbacks out of the text that rule leaves. Do NOT
+        // strip every <system-reminder> here: legacyUserVisibleText already
+        // returns the user's own text verbatim when the tag was typed by hand,
+        // and removing it would hide a real new question from this classifier.
+        val visible = com.openminis.app.data.repository.InternalTags.legacyUserVisibleText(
+            raw,
+            hasToolResult = hasToolResult,
+            isKnownInternalNudge = ChatMessage.isInternalUserNudgeText(raw.trim()),
+        )
+        if (visible !== raw) return visible.isNotBlank()
+        val callbacks = AgentCallback.splitLeading(visible, singleReport = origin == QueuedPromptOrigin.PROGRAMMATIC)
+        return (callbacks?.remainder ?: visible).isNotBlank()
     }
 
     /**

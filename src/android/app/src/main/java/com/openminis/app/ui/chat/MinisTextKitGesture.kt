@@ -880,7 +880,7 @@ data class SelectionToolbarActions(
      * [T-android-selection-readaloud] Speak the currently-selected plain text
      * through Minis TTS. Null hides the button. Mirrors iOS's "Read Selection".
      */
-    val onReadAloud: ((String) -> Unit)? = null,
+    val onReadAloud: ((String) -> Boolean)? = null,
     /**
      * [T-android-readaloud-selection-vs-reply] Speak the WHOLE message that
      * owns the selection, from its beginning — iOS's "Read from Start".
@@ -897,7 +897,7 @@ data class SelectionToolbarActions(
      * while the reply is still streaming, matching iOS, where replaying a
      * half-arrived answer would narrate a truncated text.
      */
-    val onReadFromStart: ((String) -> Unit)? = null,
+    val onReadFromStart: ((String) -> Boolean)? = null,
     /**
      * [T-multi-select-share] Opens the share picker with the round of the message
      * that owns the selection preselected (null: a cross-message selection, nothing
@@ -1248,8 +1248,7 @@ fun MinisSelectionToolbarHost(
                     if (actions?.onReadAloud != null) {
                         add(SelectionAction(labelReadSelection, com.openminis.app.ui.components.MenuSymbols.VolumeUp) {
                             val text = controller.selectedPlainText()
-                            if (text.isNotEmpty()) actions.onReadAloud.invoke(text)
-                            controller.clearSelection()
+                            if (text.isNotEmpty() && actions.onReadAloud.invoke(text)) controller.clearSelection()
                         })
                     }
                     if (actions?.onReadFromStart != null) {
@@ -1263,8 +1262,7 @@ fun MinisSelectionToolbarHost(
                             // rather than silently nothing.
                             val source = actions.resolveSelectionMarkdown()
                                 ?: controller.selectedPlainText()
-                            if (source.isNotEmpty()) actions.onReadFromStart.invoke(source)
-                            controller.clearSelection()
+                            if (source.isNotEmpty() && actions.onReadFromStart.invoke(source)) controller.clearSelection()
                         })
                     }
                 }

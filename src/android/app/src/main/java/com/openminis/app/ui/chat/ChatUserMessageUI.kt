@@ -493,26 +493,11 @@ internal fun UserMessageBubble(
                                 )
                             }
                         }
-                        if (isQueued && onWithdraw != null) {
-                            // T52: bring the withdraw target up to Material's
-                            // 44dp recommended minimum so it can be hit
-                            // reliably from the soft-IME-keyboard region;
-                            // 28dp was below the spec and frustrating on
-                            // Pixel-class displays. Icon nudged to 24dp to
-                            // stay visually centred in the larger ring.
-                            IconButton(
-                                onClick = onWithdraw,
-                                modifier = Modifier.size(44.dp),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.Cancel,
-                                    contentDescription = "Withdraw queued message",
-                                    tint = Color(0xFFFF3B30),
-                                    modifier = Modifier.size(24.dp),
-                                )
-                            }
-                        }
+                        if (isQueued && onWithdraw != null) WithdrawQueuedMessageButton(onWithdraw)
                     }
+                } else if (isQueued && onWithdraw != null) {
+                    // An attachment-only prompt has no text row to host the button.
+                    WithdrawQueuedMessageButton(onWithdraw)
                 }
             }
 
@@ -689,6 +674,18 @@ internal fun UserMessageBubble(
             }
         }
     }
+    }
+}
+
+@Composable
+private fun WithdrawQueuedMessageButton(onWithdraw: () -> Unit) {
+    IconButton(onClick = onWithdraw, modifier = Modifier.size(44.dp)) {
+        Icon(
+            imageVector = Icons.Filled.Cancel,
+            contentDescription = stringResource(R.string.queued_withdraw_message),
+            tint = Color(0xFFFF3B30),
+            modifier = Modifier.size(24.dp),
+        )
     }
 }
 

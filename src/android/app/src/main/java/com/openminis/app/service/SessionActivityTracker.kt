@@ -550,6 +550,48 @@ object SessionActivityTracker {
      */
     fun shouldRunServiceNow(): Boolean = shouldRunService()
 
+    /** A cold display has no live service listener yet, so its creator starts the service. */
+    internal fun onVirtualDisplayCreated() {
+        if (!canDriveService()) return
+        val hasDisplay = AgentForegroundService.vdDisplayResident()
+        if (!shouldStartServiceForDisplay(hasDisplay, AgentForegroundService.isAlive)) return
+        noteStartOutcome(serviceGate.start(::shouldRunServiceIncludingDisplay))
+    }
+
+    internal fun shouldStartServiceForDisplay(hasDisplay: Boolean, serviceAlive: Boolean): Boolean =
+        hasDisplay && !serviceAlive
+
+    private fun shouldRunServiceIncludingDisplay(): Boolean =
+        shouldRunService() || AgentForegroundService.vdDisplayResident()
+
+    /**
+     * Reconcile the service after a virtual display is created or released.
+     * Display residency is deliberately not folded into [shouldRunService]:
+     * active/present/scheduled state owns the tracker predicate, while the
+     * display manager owns the independent resident-display hold. This hook is
+     * called by the live FGS manager listener after the registry mutation, so a
+     * final display release cannot leave an idle service behind.
+     */
+    internal fun onVirtualDisplayChanged() {
+        val hasDisplay = AgentForegroundService.vdDisplayResident()
+        val trackerNeedsService = shouldRunService()
+        if (!shouldKeepServiceForDisplay(hasDisplay, trackerNeedsService)) {
+            stopService()
+            return
+        }
+        if (hasDisplay) {
+            // A resident display must keep an already-live notification current;
+            // this is an in-place refresh, not a new FGS start.
+            if (AgentForegroundService.isAlive) AgentForegroundService.refreshLive()
+        } else {
+            updateService()
+        }
+    }
+
+    /** Pure keep-alive rule: any live display or existing tracker reason wins. */
+    internal fun shouldKeepServiceForDisplay(hasDisplay: Boolean, trackerNeedsService: Boolean): Boolean =
+        hasDisplay || trackerNeedsService
+
     private fun shouldRunService(): Boolean =
         _activeSessions.value.isNotEmpty() || _presentSessions.value.isNotEmpty() ||
             _overlayCompletionPending.value ||
@@ -1354,6 +1396,9 @@ object SessionActivityTracker {
         if (shouldRunService() && !AgentForegroundService.isAlive) {
             Log.d(TAG, "retrying the foreground service start refused in the background")
             startServiceIfNeeded()
+        } else {
+            // A refused display-only start has no session to trigger the retry.
+            onVirtualDisplayCreated()
         }
     }
 

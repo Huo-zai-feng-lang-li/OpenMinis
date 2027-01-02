@@ -2,6 +2,16 @@ package com.openminis.app.ui.chat
 
 import android.content.Context
 import com.openminis.app.speech.ReadAloudPlayer
+import com.openminis.app.speech.VoiceOutputState
+
+/** Check at tap time, before a clipboard copy can dismiss Compose’s selection. */
+internal fun allowSelectionReadAloud(context: Context): Boolean {
+    if (!VoiceOutputState.capturing) return true
+    android.widget.Toast.makeText(
+        context, com.openminis.app.R.string.read_aloud_blocked_by_recording, android.widget.Toast.LENGTH_SHORT,
+    ).show()
+    return false
+}
 
 /**
  * [T-android-selection-readaloud] Defers [ReadAloudPlayer] construction until
@@ -27,13 +37,14 @@ internal class LazyReadAloudPlayer(context: Context) {
      * switched on (and un-muted) first — otherwise, with the default settings,
      * the player drops the text silently. [T-android-readaloud-menu-enable]
      */
-    fun speak(text: String) {
-        if (text.isBlank()) return
-        com.openminis.app.speech.VoiceOutputState.activateForExplicitReadAloud()
+    fun speak(text: String): Boolean {
+        if (text.isBlank() || !allowSelectionReadAloud(appContext)) return false
+        VoiceOutputState.activateForExplicitReadAloud()
         val p = player ?: synchronized(this) {
             player ?: ReadAloudPlayer(appContext).also { player = it }
         }
         p.speak(text)
+        return true
     }
 
     /**

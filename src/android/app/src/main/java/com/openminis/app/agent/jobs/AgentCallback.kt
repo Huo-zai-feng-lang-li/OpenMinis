@@ -76,6 +76,9 @@ data class AgentCallback(
     /** [FEAT-261028-04] A report about a run still going: progress, or the time warning. */
     val isLiveReport: Boolean get() = kind == Kind.PROGRESS || kind == Kind.EXPIRING
 
+    internal data class Envelope(val xml: String, val callback: AgentCallback)
+    internal class Prefix(val envelopes: List<Envelope>, val remainder: String)
+
     val xml: String
         get() {
             val attrs = mutableListOf("kind" to kind.wire, "job" to jobId)
@@ -123,6 +126,79 @@ data class AgentCallback(
         /** Cheap prefix test used on every render / preview pass. */
         fun isCallbackText(text: String): Boolean =
             text.startsWith("<$TAG ") || text.startsWith("<$TAG>")
+
+        /** Queued prompts share one row. Only consume complete envelopes at its head. */
+        internal fun splitLeading(text: String, singleReport: Boolean = false): Prefix? {
+            if (!isCallbackText(text)) return null
+            // A stored programmatic prompt has one independent frame. Its body is
+            // legacy, unescaped text, so parse/serialise equality must never choose
+            // the cut point (a body can contain summary/footer-looking markup).
+            if (singleReport) {
+                val frame = frameStart.matchAt(text, 0)
+                if (frame != null) {
+                    val bodyTag = frame.groupValues[1]
+                    var end: Int? = null
+                    for (boundary in frameBoundary.findAll(text, frame.range.last)) {
+                        if (boundary.groups[1]?.value != bodyTag) continue
+                        val next = boundary.range.last + 1
+                        if (next == text.length || text.startsWith("\n\n", next)) end = next
+                    }
+                    if (end != null) {
+                        val xml = text.substring(0, end)
+                        val report = parse(xml)?.takeIf { it.jobId.isNotBlank() }
+                        if (report != null) {
+                            return Prefix(listOf(Envelope(xml, report)), text.substring(end).removePrefix("\n\n"))
+                        }
+                    }
+                }
+            }
+            val envelopes = mutableListOf<Envelope>()
+            var start = 0
+            while (text.startsWith("<$TAG ", start)) {
+                val end = envelopeEnd(text, start) ?: break
+                val xml = text.substring(start, end)
+                val callback = parse(xml)?.takeIf { it.jobId.isNotBlank() } ?: break
+                envelopes += Envelope(xml, callback)
+                // Remove the queue separator, not indentation or markup in the next prompt.
+                start = if (text.startsWith("\n\n", end)) end + 2 else end
+            }
+            if (envelopes.isEmpty()) return null
+            return Prefix(envelopes, text.substring(start))
+        }
+
+        // Only the exact line framing written by xml and the blank line written by
+        // queuedTurn are structural. Markdown can quote any of the individual tags.
+        private val frameStart = Regex(
+            """<$TAG [^<>\r\n]+>\n(?:<summary>[^<]*</summary>\n)?(?:<other_sub_agents>[^<]*</other_sub_agents>\n)?<(result|last_message)>\n""",
+        )
+        private val frameBoundary = Regex(
+            """\n</(result|last_message)>\n(?:<options>[^<]*</options>\n)?</$TAG>(?=\n|\z)|\n(?=<$TAG )""",
+        )
+        // Legacy single-line forms have no framing: accept only an entire, unambiguous field.
+        private val compact = Regex(
+            """<$TAG [^<>\r\n]+>(?:<(result|last_message)>[^<\r\n]*</\1>|[^<\r\n]*)</$TAG>(?=\n\n|\z)""",
+        )
+
+        private fun envelopeEnd(text: String, start: Int): Int? {
+            val frame = frameStart.matchAt(text, start)
+                ?: return compact.matchAt(text, start)?.range?.last?.plus(1)
+            var nested = 0
+            for (boundary in frameBoundary.findAll(text, frame.range.last)) {
+                val next = boundary.range.last + 1
+                val tag = boundary.groups[1]?.value
+                if (tag == null) {
+                    // A truncated outer frame must not borrow a quoted frame’s footer.
+                    if (frameStart.matchesAt(text, next)) nested++
+                } else if (nested > 0) {
+                    nested--
+                } else if (tag == frame.groupValues[1] && (next == text.length || text.startsWith("\n\n", next))) {
+                    // Legacy bodies are unescaped. Never extend a complete frame into
+                    // a follow-up just because that user quoted the same footer.
+                    return next
+                }
+            }
+            return null
+        }
 
         fun parse(text: String): AgentCallback? {
             if (!isCallbackText(text)) return null

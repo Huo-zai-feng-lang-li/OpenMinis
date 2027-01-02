@@ -158,8 +158,9 @@ object VoiceOutputState {
     fun isActivePlayer(player: ReadAloudPlayer): Boolean =
         synchronized(players) { players.lastOrNull() === player }
 
-    /** Effective gate for producing reply audio: enabled AND not muted. */
-    val canPlay: Boolean get() = _isEnabled.value && !_isMuted.value
+    /** Process-wide, including players created or stopped after the pause snapshot. */
+    internal val capturing: Boolean get() = MicLease.busyReason != null
+    val canPlay: Boolean get() = _isEnabled.value && !_isMuted.value && !capturing
 
     /**
      * [T-android-tts-stop-on-capture] Silence EVERY live player because the mic
@@ -178,7 +179,8 @@ object VoiceOutputState {
      */
     fun suspendAllForCapture() {
         val live = synchronized(players) { players.toList() }
-        live.forEach { runCatching { it.suspendForCapture() } }
+        // Fail closed if a player cannot stop. The lease rolls back already parked players.
+        live.forEach { it.suspendForCapture() }
     }
 
     /** Resume every player parked by [suspendAllForCapture]. */

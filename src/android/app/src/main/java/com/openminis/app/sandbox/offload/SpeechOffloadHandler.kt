@@ -7,12 +7,12 @@ import com.openminis.app.offload.OffloadPermissionManager
 import com.openminis.app.sandbox.NativeOffloadHandler
 import com.openminis.app.sandbox.NativeOffloadRequest
 import com.openminis.app.sandbox.NativeOffloadResult
+import com.openminis.app.speech.MicLease
 import com.openminis.app.speech.RecognizerErrorCodes
 import com.openminis.app.speech.RecognizerFallback
 import com.openminis.app.speech.RecognizerLocales
 import org.json.JSONArray
 import org.json.JSONObject
-import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * android-speech — speech recognition (audio → text).
@@ -91,7 +91,11 @@ class SpeechOffloadHandler internal constructor(
     // ── Subcommands ──────────────────────────────────────────────────────────
 
     private fun cmdStatus(args: OffloadArgs): NativeOffloadResult {
-        val probe = if (args.hasFlag("probe")) system.probe(PROBE_TIMEOUT_MS) else null
+        val probe = if (args.hasFlag("probe")) {
+            withMic({ why -> JSONObject().put("ok", false).put("result", "busy").put("message", why) }) {
+                system.probe(PROBE_TIMEOUT_MS)
+            }
+        } else null
         val env = system.environment()
         val data = SpeechCli.status(env, probe)
             .put("recognizer_order", JSONArray(plan(false, env).map { it.label }))
@@ -153,14 +157,14 @@ class SpeechOffloadHandler internal constructor(
 
         permissionGate(args)?.let { return it }
 
-        return withMic(args) {
+        return withMic({ busy(args, it) }) { release ->
             if (providerFirst) {
                 val from = if (engine == SpeechEngines.Engine.AUTO) {
                     JSONObject().put("engine", "system").put("reason", SpeechCli.assess(env).second ?: "system recognizer not usable")
                 } else {
                     null
                 }
-                return@withMic providerFromMic(args, engine, durationSec, language, from, callerGone)
+                return@withMic providerFromMic(args, engine, durationSec, language, from, callerGone, release)
             }
             val order = plan(onDeviceRequested, env)
             val failed = mutableListOf<RecognizeOutcome.Failure>()
@@ -191,7 +195,7 @@ class SpeechOffloadHandler internal constructor(
                     from.put("error_code", it.code).put("error_name", RecognizerErrorCodes.name(it.code))
                         .put("recognizer", it.recognizer)
                 }
-                return@withMic providerFromMic(args, engine, durationSec, language, from, callerGone)
+                return@withMic providerFromMic(args, engine, durationSec, language, from, callerGone, release)
             }
             transcribeResult(args, outcome, language, durationSec, env, attempts, listOf(providerHint(models)))
         }
@@ -238,7 +242,8 @@ class SpeechOffloadHandler internal constructor(
         language: String?,
         fallbackFrom: JSONObject?,
         callerGone: () -> Boolean,
-    ): NativeOffloadResult = when (val capture = system.recordMic(durationSec, callerGone)) {
+        release: () -> Unit,
+    ): NativeOffloadResult = when (val capture = system.recordMic(durationSec, callerGone).also { release() }) {
         is CaptureOutcome.Failed -> emit(
             args,
             SpeechCli.EXIT_ERROR,
@@ -417,20 +422,21 @@ class SpeechOffloadHandler internal constructor(
         }
     }
 
-    /**
-     * One microphone capture at a time, process-wide: two recognizer sessions
-     * fight over the mic and the second one fails or records nothing. The chat
-     * voice input owns the mic while it records, as it does for its own taps.
-     */
-    private fun withMic(args: OffloadArgs, body: () -> NativeOffloadResult): NativeOffloadResult {
-        system.micBusyReason()?.let { return busy(args, it) }
-        if (!micInUse.compareAndSet(false, true)) {
-            return busy(args, "Another android-speech transcribe is already using the microphone.")
+    /** Keep a single lease through fallback, but never hold it during provider upload. */
+    private fun <T> withMic(busy: (String) -> T, body: (release: () -> Unit) -> T): T {
+        system.micBusyReason()?.let { return busy(it) }
+        val lease = system.onMicMain { MicLease.tryAcquireForCommand() }
+            ?: return busy(MicLease.busyReason ?: "The microphone is busy.")
+        var released = false
+        fun release() {
+            if (released) return
+            system.onMicMain { lease.close() }
+            released = true
         }
         try {
-            return body()
+            return body(::release)
         } finally {
-            micInUse.set(false)
+            release()
         }
     }
 
@@ -569,9 +575,6 @@ class SpeechOffloadHandler internal constructor(
         private const val PROBE_TIMEOUT_MS = 3_000L
         private const val LANGUAGES_TIMEOUT_MS = 3_000L
         private val BOOLEAN_FLAGS = setOf("h", "help", "probe", "on-device")
-
-        /** Process-wide: one android-speech microphone capture at a time. */
-        private val micInUse = AtomicBoolean(false)
 
         private const val HELP = """android-speech — speech recognition (audio → text)
 

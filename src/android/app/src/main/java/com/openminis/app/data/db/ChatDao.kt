@@ -6,6 +6,7 @@ import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.RawQuery
+import androidx.room.Transaction
 import androidx.room.Update
 import androidx.sqlite.db.SupportSQLiteQuery
 import kotlinx.coroutines.flow.Flow
@@ -88,6 +89,16 @@ data class WidgetSessionRow(
 
 @Dao
 interface ChatDao {
+    fun interface BranchWrite {
+        suspend fun run()
+    }
+
+    /** All branch rows become visible together, including errors and compact markers. */
+    @Transaction
+    suspend fun writeBranch(write: BranchWrite) {
+        write.run()
+    }
+
     // Sessions
     /**
      * [FEAT-WIDGET-V1-ANDROID] The newest sessions for the home-screen widget.
@@ -441,6 +452,17 @@ interface ChatDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertMessage(message: MessageEntity)
 
+    /** Allocate the position and publish the session preview in the same commit as the row. */
+    @Transaction
+    suspend fun appendAndTouch(message: MessageEntity, preview: String?, replaceFrom: Int?): MessageEntity {
+        if (replaceFrom != null) deleteMessagesAfter(message.sessionId, replaceFrom)
+        val row = message.copy(sortOrder = nextSortOrder(message.sessionId))
+        insertMessage(row)
+        if (preview == null) touchSession(row.sessionId, row.createdAt)
+        else updateLastMessage(row.sessionId, preview, row.createdAt)
+        return row
+    }
+
     /**
      * [FIX-261105-08] Each message of [sessionId] with the time it last
      * changed (`updated_at`, or `created_at` for rows written before that
@@ -687,6 +709,36 @@ interface ChatDao {
     /** Delete a single compact marker by id (for revert-compact). */
     @Query("DELETE FROM compact_markers WHERE id = :id")
     suspend fun deleteCompactMarker(id: String): Int
+
+    /**
+     * Markers a truncation invalidated.
+     *
+     * v2: the authoritative anchor is last_compacted_message_id; it is dead when
+     * that message row is gone. (first_kept_sort_order is an Int.MAX_VALUE
+     * sentinel in v2, so it must not be compared.)
+     * v1: the authoritative start is first_kept_sort_order; ui_boundary_sort_order
+     * may sit EARLIER (the divider row), so it must never win the comparison.
+     * A v1 marker is dead when its first-kept start is at or after the cut, or
+     * when the id it named as first-kept no longer exists.
+     */
+    @Query(
+        "DELETE FROM compact_markers WHERE session_id = :sessionId AND (" +
+            "(version >= 2 AND last_compacted_message_id IS NOT NULL AND last_compacted_message_id NOT IN " +
+            "(SELECT id FROM messages WHERE session_id = :sessionId)) OR " +
+            // v1 rows may name their start only by an id (first kept, else the
+            // divider boundary, else the last compacted one), and old rows store
+            // "" instead of NULL. Pick the first non-empty id; with no id at all
+            // only the sort order can decide.
+            "(version < 2 AND (first_kept_sort_order >= :keepCount OR " +
+            "(COALESCE(NULLIF(first_kept_message_id, ''), NULLIF(boundary_message_id, ''), " +
+            "NULLIF(last_compacted_message_id, '')) IS NOT NULL AND " +
+            "COALESCE(NULLIF(first_kept_message_id, ''), NULLIF(boundary_message_id, ''), " +
+            "NULLIF(last_compacted_message_id, '')) NOT IN " +
+            "(SELECT id FROM messages WHERE session_id = :sessionId)))) OR " +
+            "(version >= 2 AND last_compacted_message_id IS NULL AND " +
+            "first_kept_sort_order >= :keepCount))",
+    )
+    suspend fun deleteCompactMarkersFrom(sessionId: String, keepCount: Int): Int
 
     // ─── T188: minis-sessions-cli backing queries ─────────────────────────────
 

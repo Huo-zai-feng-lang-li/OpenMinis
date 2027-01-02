@@ -84,6 +84,8 @@ data class ChatShareCell(
     val blockId: String?,
     /** The unit the cell belongs to; selected cells of one unit render together. */
     val unitId: String,
+    /** Only for a shared row: the exact envelope or follow-up this cell displays. */
+    val displayContent: String? = null,
 ) {
     enum class Kind { USER, CALLBACK, TEXT, TOOL, THINKING, NOTE }
 
@@ -91,6 +93,7 @@ data class ChatShareCell(
         get() = when {
             blockId != null -> "$messageId/$blockId"
             kind == Kind.NOTE -> "$messageId/error"
+            kind == Kind.CALLBACK -> unitId
             else -> messageId
         }
 }

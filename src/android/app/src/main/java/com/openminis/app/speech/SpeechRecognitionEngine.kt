@@ -1,21 +1,18 @@
 package com.openminis.app.speech
 
+import android.content.Context
+import android.content.Intent
+import android.os.Bundle
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import java.io.Closeable
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Adapter for a single speech-to-text backend.
- *
- * Implementations exist for:
- *  - [SystemSpeechRecognitionEngine]: wraps android.speech.SpeechRecognizer,
- *    smooths over OEM fragmentation (Pixel/Samsung/Xiaomi … AOSP / HarmonyOS).
- *  - [ProviderSpeechRecognitionEngine]: captures PCM via AudioRecord and
- *    dispatches it to the resolved cloud provider's transcription endpoint
- *    through the VoiceProvider stack. One-shot on stop — it reports
- *    `supportsPartialResults = false`, so the System engine remains the
- *    streaming/live-transcript option.
- *
- * Engines are stateless w.r.t. other engines: the [SpeechRecognitionManager]
- * owns selection and state aggregation.
+ * Chat uses [SystemSpeechRecognitionEngine] for one utterance at a time.
  */
 interface SpeechRecognitionEngine {
 
@@ -125,6 +122,9 @@ interface SpeechRecognitionEngine {
         /** Fires when the engine starts actually listening (after warmup). */
         fun onReadyForSpeech() {}
 
+        /** Capture ended automatically; still waiting for the final result. */
+        fun onEndOfSpeech() {}
+
         /**
          * [T-voice-asr-failure-retry-prompt] Called immediately BEFORE a
          * terminal [onError] when the engine still holds the audio of the
@@ -134,6 +134,144 @@ interface SpeechRecognitionEngine {
          * dropped — long dictation is hard to repeat.
          */
         fun onRetainedAudio(wav: ByteArray) {}
+    }
+}
+
+/** One live mic per process. Acquire and close on main, alongside the read-aloud queues. */
+internal class MicLease private constructor(private val reason: String) : Closeable {
+    companion object {
+        private val current = AtomicReference<MicLease?>(null)
+        val busyReason: String? get() = current.get()?.reason
+
+        fun tryAcquireForChat() = tryAcquire("The chat voice input is using the microphone.")
+        fun tryAcquireForCommand() = tryAcquire("Another android-speech command is using the microphone.")
+
+        private fun tryAcquire(reason: String): MicLease? {
+            val lease = MicLease(reason)
+            if (!current.compareAndSet(null, lease)) return null
+            // Close the queue gate BEFORE stopping any player: stopping can wake its worker.
+            try {
+                VoiceOutputState.suspendAllForCapture()
+            } catch (t: Throwable) {
+                lease.close()
+                throw t
+            }
+            return lease
+        }
+    }
+
+    override fun close() {
+        // A late cleanup from a previous take must never resume a newer take’s audio.
+        if (current.compareAndSet(this, null)) VoiceOutputState.resumeAllAfterCapture()
+    }
+}
+
+/** Main-thread only. Each take gets its own listener, including after cancel/restart. */
+internal class SystemSpeechRecognitionEngine(private val context: Context) : SpeechRecognitionEngine {
+    override val id = "system"
+    override val displayName = "System"
+    override val supportsPartialResults = true
+    override val supportedLocales get() = RecognizerLocales.BUILTIN_TAGS.map { Locale.forLanguageTag(it) }
+    override val isAvailable get() = runCatching {
+        SpeechRecognizer.isRecognitionAvailable(context)
+    }.getOrDefault(false)
+    private var current: Take? = null
+    override val isCapturing get() = current?.finishing == false
+
+    override fun start(locale: Locale, listener: SpeechRecognitionEngine.Listener) {
+        cancel()
+        if (!isAvailable) return listener.onError(RecognitionError.OEM_NO_SERVICE)
+        val mic = try {
+            MicLease.tryAcquireForChat()
+        } catch (_: RuntimeException) {
+            return listener.onError(RecognitionError.AUDIO_ERROR)
+        } ?: return listener.onError(RecognitionError.MIC_IN_USE)
+        try {
+            val take = Take(SpeechRecognizer.createSpeechRecognizer(context), listener, mic)
+            current = take
+            take.service.setRecognitionListener(take)
+            take.service.startListening(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, RecognizerLocales.recognizerTag(locale))
+                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            })
+        } catch (e: Throwable) {
+            // Creation can fail before a Take exists. Never cancel a newer, reentrant start.
+            current?.takeIf { it.mic === mic }?.release(abort = true) ?: mic.close()
+            if (e !is RuntimeException) throw e
+            listener.onError(if (e is SecurityException) RecognitionError.PERMISSION_DENIED else RecognitionError.OEM_NO_SERVICE)
+        }
+    }
+
+    override fun stop() {
+        val take = current ?: return
+        if (take.finishing) return
+        take.onEndOfSpeech()
+        try {
+            take.service.stopListening()
+        } catch (_: RuntimeException) {
+            take.fail(RecognitionError.AUDIO_ERROR)
+        }
+    }
+
+    override fun cancel() {
+        current?.release(abort = true)
+    }
+
+    private inner class Take(
+        val service: SpeechRecognizer,
+        private val listener: SpeechRecognitionEngine.Listener,
+        val mic: MicLease,
+    ) : RecognitionListener {
+        var finishing = false
+
+        fun release(abort: Boolean = false) {
+            // Invalidate first: even a synchronous error from cancel must be ignored.
+            if (current !== this) return
+            current = null
+            if (abort) runCatching { service.cancel() }
+            runCatching { service.destroy() }
+            mic.close()
+        }
+
+        fun fail(error: RecognitionError, message: String? = null) {
+            if (current !== this) return
+            release(abort = true)
+            listener.onError(error, message)
+        }
+
+        override fun onError(error: Int) =
+            fail(RecognizerErrorCodes.classify(error), RecognizerErrorCodes.describe(error))
+
+        private fun best(results: Bundle?): String? = results
+            ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull { !it.isNullOrBlank() }
+
+        override fun onResults(results: Bundle?) {
+            if (current !== this) return
+            val text = best(results) ?: return fail(RecognitionError.NO_MATCH)
+            release()
+            listener.onFinal(text)
+        }
+
+        override fun onPartialResults(partialResults: Bundle?) {
+            if (current === this) best(partialResults)?.let(listener::onPartial)
+        }
+
+        override fun onReadyForSpeech(params: Bundle?) {
+            if (current === this && !finishing) listener.onReadyForSpeech()
+        }
+
+        override fun onEndOfSpeech() {
+            if (current !== this || finishing) return
+            // stopListening is asynchronous. Keep ownership until result, failure or watchdog cancel.
+            finishing = true
+            listener.onEndOfSpeech()
+        }
+
+        override fun onBeginningOfSpeech() = onReadyForSpeech(null)
+        override fun onRmsChanged(rmsdB: Float) {}
+        override fun onBufferReceived(buffer: ByteArray?) {}
+        override fun onEvent(eventType: Int, params: Bundle?) {}
     }
 }
 

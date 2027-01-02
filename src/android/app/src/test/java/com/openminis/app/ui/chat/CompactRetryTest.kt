@@ -61,7 +61,34 @@ class CompactRetryTest {
     }
 
     @Test fun `the attempt settles the offer when it ends, whatever way it ended`() {
-        assertTrue(vm.contains("withContext(NonCancellable + Dispatchers.Main) {\n                        settleCompactRetryOffer(supersededRetryNotice, compactSucceeded)"))
+        assertTrue(vm.contains("withContext(NonCancellable + Dispatchers.Main) {\n                        if (isCurrent()) settleCompactRetryOffer(supersededRetryNotice, compactSucceeded)"))
+        assertTrue(vm.contains("val isCurrent = { compactEpoch == chatEpoch && sid == activeSessionId }"))
+    }
+
+    @Test fun `clear cancels compaction and the writer checks the original anchor before insert and publish`() {
+        val start = vm.substringAfter("private inline fun compactAllImpl(", "").substringBefore("private suspend fun commitCompactMarker(")
+        val history = start.indexOf("val history = agentHistory.toList()")
+        assertTrue(start.indexOf("val compactEpoch = chatEpoch") in 0 until history)
+        assertTrue(start.indexOf("val sid = activeSessionId") in 0 until history)
+        assertTrue(start.contains("val lastCompactedDbId = history[anchorIdx].dbMessageId ?: return"))
+        assertTrue(start.contains("lastCompactedMessageId = lastCompactedDbId"))
+        assertTrue(start.contains("commitCompactMarker(compactEpoch, marker)"))
+        assertFalse(start.contains("insertCompactMarker("))
+        val commit = vm.substringAfter("private suspend fun commitCompactMarker(", "").substringBefore("fun revertCompact()")
+        val lock = commit.indexOf("chatWriter.withLock {")
+        val check = "ensureCurrentChat(epoch, sid = sid)"
+        val anchor = commit.indexOf("messageStamps(sid).none { it.id == marker.lastCompactedMessageId }")
+        val insert = commit.indexOf("insertCompactMarker(marker)")
+        val main = commit.indexOf("withContext(Dispatchers.Main)")
+        val publish = commit.indexOf("_compactSummary.value = marker.summary")
+        assertTrue(lock >= 0 && commit.indexOf(check) in lock until anchor)
+        assertTrue(commit.indexOf("return@withLock false", anchor) in anchor until insert)
+        assertTrue(commit.indexOf(check, anchor) in anchor until insert && insert < main)
+        assertTrue(commit.indexOf(check, main) in main until publish && publish < commit.indexOf("_messages.value = messages"))
+        assertTrue(commit.contains("deleteCompactMarker(marker.id)"))
+        val clear = vm.substringAfter("fun clearChat() {", "").substringBefore("chatRepository.dao.deleteCompactMarkers(sid)")
+        val cancel = clear.indexOf("compactJob?.cancel()")
+        assertTrue(clear.indexOf("chatEpoch++") in 0 until cancel && cancel < clear.indexOf("chatWriter.withLock {"))
     }
 
     @Test fun `sending a message and loading a chat end the offer`() {

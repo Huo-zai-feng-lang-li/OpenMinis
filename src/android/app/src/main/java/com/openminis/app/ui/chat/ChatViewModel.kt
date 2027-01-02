@@ -73,6 +73,7 @@ import com.openminis.app.offload.OffloadPermissionManager
 import com.openminis.app.service.SessionActivityTracker
 import com.openminis.app.service.SessionConcurrencyManager
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.sync.Semaphore
@@ -471,51 +472,88 @@ class ChatViewModel(
          * case-fold absorbs the difference for every realistic group name.
          */
         /**
-         * [T-user-ask-deferred] A user bubble never shows a <system-reminder>
-         * note meant for the model (the deferred answer ends with one), the
-         * same rule the reload path applies. A text that is ONLY such a note
-         * stays as it is, so the rows that hide it keep recognising it.
+         * The visible text of a user bubble.
+         *
+         * [deferredAnswer] says this row IS the app's own user_ask answer, not
+         * a user who typed the same sentence. It cannot be inferred from
+         * [queuedOrigin]: a deferred answer is delivered as USER while streaming
+         * and with a null origin on the idle path. Only the app's appended note
+         * is stripped, and only for that row.
          */
-        internal fun userBubbleText(raw: String): String {
-            if (!raw.contains("<system-reminder>", ignoreCase = true)) return raw
-            return com.openminis.app.data.repository.InternalTags.stripSystemReminders(raw).ifBlank { raw }
+        internal fun userBubbleText(
+            raw: String,
+            queuedOrigin: QueuedPromptOrigin? = null,
+            deferredAnswer: Boolean = false,
+        ): String {
+            if (queuedOrigin == QueuedPromptOrigin.PROGRAMMATIC && raw.contains("<system-reminder", ignoreCase = true)) {
+                return com.openminis.app.data.repository.InternalTags.stripSystemReminders(raw).ifBlank { raw }
+            }
+            if (deferredAnswer) {
+                return raw.removeSuffix("\n${com.openminis.app.agent.userask.UserAskDeferred.ANSWER_REMINDER}")
+            }
+            return raw
         }
 
-        private fun queuedUserBubble(rowId: String, userText: String, prepared: PreparedAttachments) = ChatMessage(
+        /** Old rows have no origin. Recognise only explicit runtime notes and tool-result rows. */
+        internal fun legacyUserBubbleText(raw: String, hasToolResult: Boolean): String {
+            val visible = com.openminis.app.data.repository.InternalTags.legacyUserVisibleText(
+                raw,
+                hasToolResult = hasToolResult,
+                isKnownInternalNudge = ChatMessage.isInternalUserNudgeText(raw.trim()),
+            )
+            return if (visible === raw) userBubbleText(raw) else visible
+        }
+
+        // The screen clears the composer before calling send. A retry after compaction
+        // may arrive later; a newer draft, even one starting with spaces, wins.
+        internal fun restoreRejectedComposerText(input: MutableStateFlow<String>, text: String, headless: Boolean) {
+            if (!headless) input.compareAndSet("", text)
+        }
+
+        /** Canonical order, not just display order: delete/retry also walk _messages. */
+        internal fun beforeQueued(messages: List<ChatMessage>, committed: List<ChatMessage>): List<ChatMessage> {
+            if (messages.none { it.isQueued }) return messages + committed
+            val (pending, sent) = messages.partition { it.isQueued }
+            return sent + committed + pending
+        }
+
+        private fun queuedUserBubble(
+            rowId: String, prompt: QueuedPrompt, prepared: PreparedAttachments, paste: PastedParts?,
+            boundary: QueuedPromptBoundary,
+        ) = ChatMessage(
             id = rowId,
             role = "user",
-            content = userBubbleText(userText),
+            content = boundary.bubbleText(0),
+            queuedOrigin = prompt.origin,
+            sourceDbIds = listOf(rowId),
             imageUris = prepared.imageUris,
             imageOriginalUris = prepared.imageOriginalUris,
-            attachmentNames = prepared.attachmentNames,
-            attachmentUris = prepared.nonImageUris,
+            attachmentNames = prepared.attachmentNames + paste?.uiNames.orEmpty(),
+            attachmentUris = prepared.nonImageUris + paste?.uiUris.orEmpty(),
         )
 
         internal fun drainedMessages(
             messages: List<ChatMessage>,
-            queuedIds: Set<String>,
+            queued: List<QueuedPrompt>,
             sourceDbIds: List<String>,
-            userText: String,
             prepared: PreparedAttachments,
-            inputAttachmentCount: Int,
+            paste: PastedParts? = null,
+            boundary: QueuedPromptBoundary = QueuedPromptBoundary.of(queued, prepared, paste),
+            existingMessages: List<ChatMessage> = messages,
         ): List<ChatMessage> {
-            // Only the merged row knows which attachments actually made it through ingest.
-            val dropped = prepared.attachmentNames.size < inputAttachmentCount
-            // Merging distinct prompts would re-parse callback cards and literal reminder text
-            // as one message; only a single-prompt batch can be corrected without changing its text.
-            val replaceBatch = dropped && queuedIds.size == 1
-            var replaced = false
-            return messages.mapNotNull { message ->
-                when {
-                    message.queuedPromptId !in queuedIds -> message
-                    !replaceBatch -> message.copy(isQueued = false, queuedPromptId = null, sourceDbIds = sourceDbIds)
-                    replaced -> null
-                    else -> {
-                        replaced = true
-                        queuedUserBubble(sourceDbIds.single(), userText, prepared)
-                    }
-                }
-            }
+            val ids = queued.mapTo(mutableSetOf()) { it.id }
+            val (placeholders, remaining) = messages.partition { it.queuedPromptId in ids }
+            val liveIds = placeholders.associate { it.queuedPromptId to it.id }
+            val existingMessageIds = existingMessages.flatMapTo(mutableSetOf()) { it.sourceDbIds + it.id }
+            existingMessageIds.addAll(sourceDbIds)
+            val row = queuedUserBubble(sourceDbIds.single(), queued.first(), prepared, paste, boundary)
+            val replaceSingle = queued.size == 1 && prepared.attachmentNames.size < queued.single().attachments.size
+            val sent = if (replaceSingle) listOf(row) else boundary.expand(
+                row, prepared.imageUris.indices.toList(), paste?.uiUris.orEmpty().indices.toList(),
+                queued.map { liveIds[it.id] },
+                existingMessageIds,
+            )
+            return beforeQueued(remaining, sent)
         }
 
         internal fun promptSafe(raw: String, max: Int): String =
@@ -1076,9 +1114,11 @@ class ChatViewModel(
      */
     internal fun onUserAskRecovered(resume: Boolean) {
         if (_isStreaming.value) return
+        val epoch = chatEpoch
         val job = loadSession()
         viewModelScope.launch {
             job?.join()
+            ensureCurrentChat(epoch)
             if (resume && !_isStreaming.value && _canResume.value) {
                 AppLogger.info(TAG, "[UserAsk] RECOVER resuming run sid=${activeSessionId.take(8)}")
                 resume()
@@ -1554,6 +1594,8 @@ class ChatViewModel(
      */
     private val _pastedTexts = MutableStateFlow<List<PastedText>>(emptyList())
     val pastedTexts: StateFlow<List<PastedText>> = _pastedTexts.asStateFlow()
+    private val queuedPastes = QueuedPasteSnapshots()
+    private var editPastes = EditPasteIndex()
 
     /**
      * Next placeholder number. Monotonic for the session's lifetime and never
@@ -1568,6 +1610,10 @@ class ChatViewModel(
      * in the composer in its place.
      */
     fun stashPastedText(text: String): String {
+        _editingMessageId.value?.let { editing ->
+            val target = _messages.value.firstOrNull { it.id == editing }
+            nextPasteId = QueuedPromptBatching.nextEditPasteId(target, nextPasteId)
+        }
         val entry = PastedText(id = nextPasteId++, text = text)
         _pastedTexts.value = _pastedTexts.value + entry
         AppLogger.info(TAG, "[Paste] stashed #${entry.id} (${text.length} chars)")
@@ -1654,16 +1700,10 @@ class ChatViewModel(
         _pastedTexts.value = _pastedTexts.value.filterNot { it.id == id }
     }
 
-    /**
-     * One-shot composer-side image-budget events (T-imgsize). Emitted by
-     * [prepareUserAttachments] when [ImageBudget.applyMessageBudget] either
-     * re-encodes oversize local attachments or drops images that would push
-     * the message over the cumulative cap. ChatScreen collects this flow
-     * and surfaces a localized Snackbar — provider-boundary compression
-     * (history images) does not emit here to keep history-replay silent.
-     */
-    private val _imageBudgetEvent = MutableSharedFlow<ImageBudget.BudgetResult>(extraBufferCapacity = 4)
-    val imageBudgetEvent: SharedFlow<ImageBudget.BudgetResult> = _imageBudgetEvent.asSharedFlow()
+    /** Only counts stay pending while off-screen; never retain the budget’s image byte arrays. */
+    data class ImageBudgetNotice(val droppedCount: Int)
+    private val _imageBudgetEvent = PendingAttachmentNotices()
+    val imageBudgetEvent = _imageBudgetEvent.events.map { ImageBudgetNotice(it) }
 
     /**
      * [PAR-261112-01] How many attachments of the message just sent could not
@@ -1937,6 +1977,13 @@ class ChatViewModel(
     /** Prompts enqueued while the agent loop is running. Drained after the loop finishes. */
     private val _promptQueue = MutableStateFlow<List<QueuedPrompt>>(emptyList())
     val promptQueue: StateFlow<List<QueuedPrompt>> = _promptQueue.asStateFlow()
+    // Clear invalidates acknowledgements immediately; its Room wipe follows any in-flight write.
+    @Volatile private var chatEpoch = 0L
+    // Unlike chatEpoch, this invalidates a pending reload without cancelling the current send.
+    private var historyRevision = 0L // guarded by chatWriter
+    private val chatWriter = Mutex()
+    private val queuedCommit = QueuedBatchCommit(promptQueue, writer = chatWriter)
+    val lockedQueuedPromptIds: StateFlow<Set<String>> = queuedCommit.lockedIds
 
     /**
      * Input-token count reported by the most recent API call, used by
@@ -2664,11 +2711,14 @@ class ChatViewModel(
      * user-cancelled compaction leaves no state behind.
      */
     private var compactJob: Job? = null
+    // A pre-send compact releases the streaming flag, so its Stop outlives the ingest flag.
+    private val stopGeneration = java.util.concurrent.atomic.AtomicLong()
 
     /** Cancel an in-flight compaction. No-op when nothing is running. */
     fun cancelCompact() {
         val job = compactJob ?: return
         if (!job.isActive) return
+        stopGeneration.incrementAndGet()
         AppLogger.info(TAG, "[Compact] cancelled by user")
         job.cancel(CancellationException("compact cancelled by user"))
     }
@@ -4764,6 +4814,7 @@ class ChatViewModel(
         if (!started) onFinished?.invoke(false)
     }
 
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     private inline fun compactAllImpl(
         anchorIdxOverride: Int?,
         allowDuringProcessing: Boolean,
@@ -4791,6 +4842,9 @@ class ChatViewModel(
             appendSystemInfo("No provider configured. Cannot compact.", "compact")
             return
         }
+        val compactEpoch = chatEpoch
+        val sid = activeSessionId
+        val isCurrent = { compactEpoch == chatEpoch && sid == activeSessionId }
         val history = agentHistory.toList()
         if (history.isEmpty()) {
             appendSystemInfo("Nothing to compact — the session is empty.", "compact")
@@ -4809,16 +4863,8 @@ class ChatViewModel(
         // "auto-keep tail" baked into the compacted range — that's a
         // read-side decoration done by effectiveAgentHistory.
         //
-        // anchor must be a persisted entry (have a non-null dbMessageId).
-        // The strict iOS check also requires id ∈ rawMessages DB, but DAO
-        // is suspend and we'd have to relocate range calculation into the
-        // launch below. As a compromise we do the dbMessageId-non-empty
-        // pre-check here (catches most stale-id cases at this stage), and
-        // do the rawDbIds-membership check inside the launch before the
-        // marker is written. Mirrors iOS AIChatViewModel+Compaction.swift:
-        // 644-657 "walk back through agentHistory looking for dbMessageId
-        // AND allRaw.contains" — split across two phases to honor suspend
-        // boundaries.
+        // Verify this exact anchor in the same writer section as the marker insert.
+        // A shorter surviving prefix cannot anchor a summary of the removed tail.
         val anchorIdx: Int = if (anchorIdxOverride != null) {
             // compactBefore() supplied a specific anchor — walk back from
             // there to the closest entry with a dbMessageId (mirrors the
@@ -4839,6 +4885,7 @@ class ChatViewModel(
             appendSystemInfo("Cannot compact: no persisted messages yet.", "compact")
             return
         }
+        val lastCompactedDbId = history[anchorIdx].dbMessageId ?: return
 
         // Slice to compact = (prev marker's anchor + 1) … anchorIdx inclusive.
         // For v2 prev markers, lastCompactedMessageId IS the prev anchor —
@@ -4901,20 +4948,18 @@ class ChatViewModel(
                 "idleTimeout=${COMPACT_IDLE_TIMEOUT_MS / 1000}s, " +
                 "maxTotal=${timeoutMs / 1000}s, callBudget=$MAX_COMPACT_LLM_CALLS",
         )
-        compactJob = viewModelScope.launch(Dispatchers.IO) {
+        // Even a Clear before IO is dispatched must enter finally and resume the waiter.
+        compactJob = viewModelScope.launch(Dispatchers.IO, start = kotlinx.coroutines.CoroutineStart.ATOMIC) {
             // [T-android-compact-queued-drain] Only a SUCCESSFUL compact kicks
             // the queued-prompt drain below; failure/cancel/empty-summary paths
             // keep today's behavior (queued bubbles stay pending + cancellable).
             var compactSucceeded = false
-            // [T-android-compact-failed-marker-rollback] Undo state for a
-            // compaction that persists its marker and then fails.
-            var rollbackMarkerId: String? = null
-            var previousMarker: CompactMarkerEntity? = null
-            val priorMarkerBeforeCompact: CompactMarkerEntity? = _cachedLatestMarker
             // Distinguishes "we gave up on time" from other failures so the
             // user-facing message can say so and invite a retry.
             var timedOut = false
             try {
+                ensureCurrentChat(compactEpoch, sid = sid)
+                coroutineContext.ensureActive()
                 val existing = _compactSummary.value
                 // Mirrors iOS `generateCompactSummaryWithSplitting` — when the
                 // joined transcript exceeds the model's context window, halve
@@ -4981,6 +5026,7 @@ class ChatViewModel(
                             tried.add(next.entryId)
                             val from = currentModel?.displayName ?: "?"
                             withContext(Dispatchers.Main) {
+                                ensureCurrentChat(compactEpoch, sid = sid)
                                 adoptFallbackCandidate(next)
                                 _compactProgress.value = _compactProgress.value
                                     ?.copy(modelName = next.provider.model.displayName)
@@ -5000,65 +5046,12 @@ class ChatViewModel(
                 }
                 if (summary.isEmpty()) {
                     withContext(Dispatchers.Main) {
+                        ensureCurrentChat(compactEpoch, sid = sid)
                         appendSystemInfo("Compaction produced no output — try again later.", "compact")
                     }
                     return@launch
                 }
 
-                val sid = realSessionId.ifEmpty { sessionId }
-                // v2 marker: lastCompactedMessageId IS the anchor — single
-                // source of truth. The anchor we resolved above is guaranteed
-                // to have a persisted dbMessageId. Legacy fields (firstKept /
-                // boundary / sortOrder) stay null/MAX so a downgraded reader
-                // sees "everything compacted, nothing kept" as a graceful
-                // fallback rather than a stale boundary.
-                // Re-resolve anchor: now that we're inside an IO coroutine
-                // we can read the messages DB to verify the dbMessageId is
-                // actually persisted, not just set on the in-memory
-                // LLMMessage. iOS does this belt-and-suspenders check
-                // (AIChatViewModel+Compaction.swift:644-657). Walk back from
-                // the original anchorIdx until we find an entry whose id is
-                // both non-empty AND present in rawDbIds.
-                val rawDbIds: Set<String> = try {
-                    chatRepository.dao.loadMessages(sid).map { it.id }.toSet()
-                } catch (e: Exception) {
-                    Log.w(TAG, "[Compact] loadMessages for raw-id verify failed: ${e.message}")
-                    emptySet()
-                }
-                val verifiedAnchorIdx: Int = if (rawDbIds.isEmpty()) {
-                    // DB read failed; trust the in-memory walk-back result.
-                    anchorIdx
-                } else {
-                    var i = anchorIdx
-                    while (i >= 0) {
-                        val id = history[i].dbMessageId
-                        if (!id.isNullOrEmpty() && id in rawDbIds) break
-                        i -= 1
-                    }
-                    i
-                }
-                if (verifiedAnchorIdx < 0) {
-                    Log.w(TAG, "[Compact] No agentHistory entry has a DB-persisted dbMessageId; aborting")
-                    withContext(Dispatchers.Main) {
-                        appendSystemInfo("Compact failed: could not anchor to a persisted message.", "compact")
-                    }
-                    return@launch
-                }
-                if (verifiedAnchorIdx != anchorIdx) {
-                    AppLogger.warning(
-                        TAG,
-                        "[Compact] anchor walked back from idx=$anchorIdx to idx=$verifiedAnchorIdx " +
-                            "(closest with id in rawDbIds). Unsynced tail entries will fall on the active side of the divider.",
-                    )
-                }
-                val lastCompactedDbId = history[verifiedAnchorIdx].dbMessageId
-                    ?: run {
-                        Log.w(TAG, "[Compact] verified anchor at idx=$verifiedAnchorIdx lost dbMessageId; aborting")
-                        withContext(Dispatchers.Main) {
-                            appendSystemInfo("Compact failed: anchor message id unavailable.", "compact")
-                        }
-                        return@launch
-                    }
                 val marker = CompactMarkerEntity(
                     id = java.util.UUID.randomUUID().toString(),
                     sessionId = sid,
@@ -5072,31 +5065,7 @@ class ChatViewModel(
                     lastCompactedMessageId = lastCompactedDbId,
                     version = 2,
                 )
-                // [T-android-compact-failed-marker-rollback] Remember what to
-                // undo. The marker is persisted HERE, but `compactSucceeded`
-                // is only set at the end of the block — everything in between
-                // (the main-thread UI rebuild, the cutoff scan) can still
-                // throw. When it did, the user was told "Compaction failed"
-                // while a "compacted to here" marker stayed in the DB: the
-                // next reload grayed the range and the divider reappeared, so
-                // pressing Compact again reported the range as already
-                // compacted. Recording the previous marker lets the catch
-                // below restore the exact prior state.
-                val markerPersisted = runCatching {
-                    chatRepository.dao.insertCompactMarker(marker)
-                }.onFailure {
-                    Log.w(TAG, "Failed to persist compact marker: ${it.message}")
-                }.isSuccess
-                if (markerPersisted) {
-                    rollbackMarkerId = marker.id
-                    previousMarker = priorMarkerBeforeCompact
-                }
-                _compactSummary.value = summary
-                // Keep the marker in memory so effectiveAgentHistory() can
-                // resolve the boundary on the very next outgoing turn.
-                // Mirrors iOS `cachedLatestMarker = marker`.
-                _cachedLatestMarker = marker
-                withContext(Dispatchers.Main) {
+                compactSucceeded = commitCompactMarker(compactEpoch, marker) {
                     // Gray out everything in the compacted range; the kept
                     // tail (last N user turns + tool/assistant follow-ups)
                     // stays full opacity. Determined by walking _messages
@@ -5186,19 +5155,15 @@ class ChatViewModel(
                     val withDivider = cleaned.toMutableList()
                     val dividerAt = if (cutoffIdx < 0) withDivider.size else cutoffIdx + 1
                     withDivider.add(dividerAt.coerceIn(0, withDivider.size), dividerRow)
-                    _messages.value = withDivider
                     AppLogger.info(
                         TAG,
                         "[Compact] divider: $compactedUICount UI bubbles compacted " +
                             "(history entries: ${toCompact.size}) inserted at row $dividerAt " +
                             "of ${withDivider.size} (cutoffIdx=$cutoffIdx)",
                     )
+                    withDivider
                 }
-                compactSucceeded = true
             } catch (e: TimeoutCancellationException) {
-                // [T-android-compact-failed-marker-rollback] A timeout is a
-                // failure like any other — the marker must not survive it.
-                rollbackFailedCompactMarker(rollbackMarkerId, previousMarker)
                 // [T-android-compact-runaway] MUST precede the CancellationException
                 // arm — TimeoutCancellationException extends it, so the generic
                 // re-throw would otherwise swallow our own timeout and surface it
@@ -5212,6 +5177,7 @@ class ChatViewModel(
                 val calls = compactCallsIssued.get()
                 Log.w(TAG, "[Compact] hit the ${elapsed}s total ceiling ($calls model call(s) issued)")
                 withContext(Dispatchers.Main) {
+                    ensureCurrentChat(compactEpoch, sid = sid)
                     _compactRetryOffer.value = CompactRetryOffer(appendSystemInfo(
                         text = "Compaction stopped after ${elapsed / 60} minutes " +
                             "($calls model call(s) attempted) — the model kept producing " +
@@ -5229,6 +5195,7 @@ class ChatViewModel(
                 val calls = compactCallsIssued.get()
                 Log.w(TAG, "[Compact] idle timeout: ${e.message} ($calls model call(s) issued)")
                 withContext(Dispatchers.Main) {
+                    ensureCurrentChat(compactEpoch, sid = sid)
                     _compactRetryOffer.value = CompactRetryOffer(appendSystemInfo(
                         text = "Compaction stalled — no response from the model for " +
                             "${COMPACT_IDLE_TIMEOUT_MS / 1000}s " +
@@ -5244,15 +5211,15 @@ class ChatViewModel(
                 if (compactJob?.isCancelled == true) {
                     runCatching {
                         withContext(NonCancellable + Dispatchers.Main) {
-                            appendSystemInfo("Compaction cancelled.", "compact")
+                            if (isCurrent()) appendSystemInfo("Compaction cancelled.", "compact")
                         }
                     }
                 }
                 throw e
             } catch (e: Exception) {
                 Log.w(TAG, "Compact failed", e)
-                rollbackFailedCompactMarker(rollbackMarkerId, previousMarker)
                 withContext(Dispatchers.Main) {
+                    ensureCurrentChat(compactEpoch, sid = sid)
                     _compactRetryOffer.value = CompactRetryOffer(appendSystemInfo(
                         text = "Compaction failed: ${e.message ?: e.javaClass.simpleName}",
                         iconKind = "compact",
@@ -5264,7 +5231,7 @@ class ChatViewModel(
                 // [FEAT-261121-05] The notice this attempt was a retry of.
                 runCatching {
                     withContext(NonCancellable + Dispatchers.Main) {
-                        settleCompactRetryOffer(supersededRetryNotice, compactSucceeded)
+                        if (isCurrent()) settleCompactRetryOffer(supersededRetryNotice, compactSucceeded)
                     }
                 }
                 AppLogger.info(
@@ -5274,7 +5241,7 @@ class ChatViewModel(
                 )
                 // [T-ctx-measure-outbound] The glow still shows the last report —
                 // the size of the context just replaced.
-                if (compactSucceeded) runCatching {
+                if (compactSucceeded && isCurrent()) runCatching {
                     publishMeasuredContextUsage()
                     // [T-ctx-usage-after-compact] …and replace the placeholder
                     // line, which still carried the pre-compaction figure.
@@ -5284,8 +5251,9 @@ class ChatViewModel(
                 // [T-android-auto-compact-inloop] Signal the awaiting in-loop
                 // caller. In `finally` so a thrown/cancelled compaction can
                 // never strand the agent loop waiting on a callback.
-                onFinished?.invoke(compactSucceeded)
+                onFinished?.invoke(compactSucceeded && isCurrent())
             }
+            if (!isCurrent()) return@launch
             // [T-android-compact-queued-drain] A successful compact must let
             // any queued prompts proceed — previously nothing re-triggered the
             // drain after compact (loop-end / cancel / tool-boundary are the
@@ -5313,38 +5281,60 @@ class ChatViewModel(
         }
     }
 
+    /** Generate outside the writer. Commit only against the exact persisted history we summarized. */
+    private suspend fun commitCompactMarker(
+        epoch: Long,
+        marker: CompactMarkerEntity,
+        buildMessages: () -> List<ChatMessage>,
+    ): Boolean = chatWriter.withLock {
+        val sid = marker.sessionId
+        ensureCurrentChat(epoch, sid = sid)
+        if (chatRepository.dao.messageStamps(sid).none { it.id == marker.lastCompactedMessageId }) {
+            Log.w(TAG, "[Compact] anchor no longer persisted; discarding summary")
+            return@withLock false
+        }
+        val attempt = kotlinx.coroutines.currentCoroutineContext()
+        // Do not lose the insert acknowledgement to cancellation. A failed publication
+        // removes only this marker, never restores an old cache over a cleared chat.
+        withContext(NonCancellable) {
+            attempt.ensureActive()
+            ensureCurrentChat(epoch, sid = sid)
+            chatRepository.dao.insertCompactMarker(marker)
+            try {
+                withContext(Dispatchers.Main) {
+                    attempt.ensureActive()
+                    ensureCurrentChat(epoch, sid = sid)
+                    val messages = buildMessages()
+                    historyRevision++
+                    _cachedLatestMarker = marker
+                    _compactSummary.value = marker.summary
+                    _messages.value = messages
+                }
+            } catch (failure: Throwable) {
+                runCatching { chatRepository.dao.deleteCompactMarker(marker.id) }
+                    .onFailure { Log.w(TAG, "[Compact] rollback failed", it) }
+                throw failure
+            }
+        }
+        true
+    }
+
     /**
-     * [T-android-compact-failed-marker-rollback] Undo a compact marker that was
-     * persisted by an attempt which then failed.
+     * After a truncation removed messages a summary covered, drop the in-memory
+     * copy too: the next compact would otherwise still send the deleted rows'
+     * summary. Reads the newest surviving marker so an older still-valid one wins.
      *
-     * `compactAllImpl` writes the `CompactMarkerEntity` before it rebuilds the
-     * UI and sets `compactSucceeded`, so a throw in between left the DB
-     * claiming a compaction the user was told had FAILED. On the next reload
-     * that marker grayed the range and re-inserted the divider, and pressing
-     * Compact again reported the messages as already compacted — the reported
-     * "retry 后再点 compact 误显示已 compact 到此处".
-     *
-     * Restores the in-memory cache to the marker that was current BEFORE this
-     * attempt (usually null), so `effectiveAgentHistory()` keeps sending the
-     * full history rather than silently folding turns away behind a summary
-     * that was never produced. Best-effort by design: a failed rollback must
-     * never mask the original compaction error, so it only logs.
+     * [epoch] is the caller's snapshot, NOT [chatEpoch] read here: reading the
+     * current value after the suspend would always pass, and a Clear that ran
+     * during the query would then be repopulated with the old summary.
      */
-    private suspend fun rollbackFailedCompactMarker(
-        markerId: String?,
-        previousMarker: CompactMarkerEntity?,
-    ) {
-        if (markerId == null) return
-        val removed = runCatching { chatRepository.dao.deleteCompactMarker(markerId) }
-            .onFailure { Log.w(TAG, "[Compact] rollback: delete failed: ${it.message}") }
-            .getOrNull() ?: 0
-        _cachedLatestMarker = previousMarker
-        _compactSummary.value = previousMarker?.summary
-        AppLogger.info(
-            TAG,
-            "[Compact] rolled back failed marker ${markerId.take(8)} (rows=$removed) — " +
-                "restored previous=${previousMarker?.id?.take(8) ?: "none"}",
-        )
+    private suspend fun refreshCompactCacheAfterCut(sessionId: String, epoch: Long = chatEpoch) {
+        val next = chatRepository.dao.latestCompactMarker(sessionId)
+        withContext(Dispatchers.Main) {
+            ensureCurrentChat(epoch, sid = sessionId)
+            _cachedLatestMarker = next
+            _compactSummary.value = next?.summary
+        }
     }
 
     /**
@@ -5376,43 +5366,37 @@ class ChatViewModel(
         }
         val sid = realSessionId.ifEmpty { sessionId }
         if (sid.isEmpty()) return
+        val epoch = chatEpoch
 
         viewModelScope.launch(Dispatchers.IO) {
             AppLogger.info(TAG, "[Compact] ━━━ REVERT ━━━ session=${sid.take(8)} markerId=${current.id.take(8)} v=${current.version}")
-            val removed = runCatching { chatRepository.dao.deleteCompactMarker(current.id) }.getOrNull() ?: 0
-            if (removed <= 0) {
-                Log.w(TAG, "[Compact] revert: deleteCompactMarker returned 0 rows for id=${current.id.take(8)}")
+            val next = chatWriter.withLock {
+                ensureCurrentChat(epoch, sid = sid)
+                val removed = runCatching { chatRepository.dao.deleteCompactMarker(current.id) }.getOrNull() ?: 0
+                if (removed <= 0) {
+                    Log.w(TAG, "[Compact] revert: deleteCompactMarker returned 0 rows for id=${current.id.take(8)}")
+                    withContext(Dispatchers.Main) {
+                        ensureCurrentChat(epoch, sid = sid)
+                        appendSystemInfo("Revert failed: marker not found in DB.", "compact")
+                    }
+                    return@launch
+                }
+                historyRevision++
+                // Refresh cache to next-most-recent marker (or null).
+                val next = chatRepository.dao.latestCompactMarker(sid)
                 withContext(Dispatchers.Main) {
-                    appendSystemInfo("Revert failed: marker not found in DB.", "compact")
+                    ensureCurrentChat(epoch, sid = sid)
+                    _cachedLatestMarker = next
+                    _compactSummary.value = next?.summary
+                    // The reload reinserts a divider only if the previous marker needs one.
+                    _messages.value = _messages.value.filterNot { msg ->
+                        msg.role == "system" &&
+                            msg.toolBlocks.firstOrNull()?.toolName == "compact"
+                    }
+                    pendingRevertLogMarker = current.id.take(8)
+                    reloadSessionFromDb()
                 }
-                return@launch
-            }
-
-            // Refresh cache to next-most-recent marker (or null).
-            val next = chatRepository.dao.latestCompactMarker(sid)
-            _cachedLatestMarker = next
-            _compactSummary.value = next?.summary
-
-            // Rebuild UI from DB so the previous marker's divider re-emerges
-            // (or all dividers vanish if there are no remaining markers).
-            // Drop any stale compact-divider system rows first; the reload
-            // path will re-insert one only if the new latest marker calls
-            // for it.
-            withContext(Dispatchers.Main) {
-                _messages.value = _messages.value.filterNot { msg ->
-                    msg.role == "system" &&
-                        msg.toolBlocks.firstOrNull()?.toolName == "compact"
-                }
-            }
-
-            // Reload session messages — the existing path runs Phase 2.5
-            // graying via applyCompactMarkerGraying() with the new cached
-            // marker, so divider position falls back to the previous one
-            // (or disappears entirely). loadSession() launches its own
-            // viewModelScope job, so call from the Main thread.
-            pendingRevertLogMarker = current.id.take(8)
-            withContext(Dispatchers.Main) {
-                reloadSessionFromDb()
+                next
             }
 
             if (next != null) {
@@ -6333,8 +6317,26 @@ class ChatViewModel(
         pendingSendHeadless = false
         val ownFiles = pendingSendAttachments
         pendingSendAttachments = emptyList()
+        val epoch = chatEpoch
+        val sid = activeSessionId
+        val stopAtStart = stopGeneration.get()
+        val draftAtStart = sentDraftGeneration
+        val editAtStart = _editingMessageId.value
         viewModelScope.launch {
+            fun stopped(): Boolean {
+                ensureCurrentChat(epoch, sid = sid)
+                if (stopGeneration.get() == stopAtStart) return false
+                // The original files and edit mode stayed in the composer during compaction.
+                if (!headless && draftAtStart == sentDraftGeneration &&
+                    _editingMessageId.value == editAtStart && _inputText.value.isEmpty()
+                ) {
+                    _inputText.value = text
+                }
+                return true
+            }
+            if (stopped()) return@launch
             val ok = awaitCompaction()
+            if (stopped()) return@launch
             if (!ok) {
                 AppLogger.warning(TAG, "[Context] pre-send compaction failed — sending anyway")
             }
@@ -7172,6 +7174,7 @@ class ChatViewModel(
             )
             return null
         }
+        val loadEpoch = chatEpoch
         return viewModelScope.launch {
             // [T-HANG-DIAG] timing markers to localise where session entry
             // stalls. Sentinel-tagged so a single grep -v can strip them
@@ -7335,9 +7338,16 @@ class ChatViewModel(
             // answerable (its assistant row written so the card shows), and one
             // answered or expired meanwhile gets its result written now.
             ensureUserAskRecovery()
-            val resumeAfterUserAskRecovery = withContext(Dispatchers.IO) {
-                com.openminis.app.agent.userask.UserAskRecoveryCoordinator.restoreForSession(sessionId)
+            // Recovery can write rows. Wait for any pending wipe, then keep the expensive
+            // transcript transform outside the writer lock and reject stale results on Main.
+            val (resumeAfterUserAskRecovery, loadRevision) = chatWriter.withLock {
+                ensureCurrentChat(loadEpoch, sid = sessionId)
+                withContext(Dispatchers.IO) {
+                    com.openminis.app.agent.userask.UserAskRecoveryCoordinator.restoreForSession(sessionId)
+                } to historyRevision
             }
+            ensureCurrentChat(loadEpoch, sid = sessionId)
+            val reloadedPastes = EditPasteIndex()
             val loaded = withContext(Dispatchers.IO) {
                 val tIoBeforeLoad = System.currentTimeMillis()
                 val rows = chatRepository.loadMessages(sessionId)
@@ -7367,7 +7377,10 @@ class ChatViewModel(
                     // [T-android-error-persist-current-turn] An error carrier is
                     // UI-only; an empty assistant message must not reach the model.
                     if (ChatRepository.isEmptyAssistantCarrier(entity.role, entity.partsJson)) continue
-                    llm.add(entity.toLLMMessage())
+                    llm.add(ChatHistoryRebuild.toLLMMessage(
+                        entity, mediaStore.mediaBaseDir, java.io.File(context.filesDir, "minis-sessions"),
+                        reloadedPastes, ::visionPlaceholderFor,
+                    ))
                 }
                 com.openminis.app.diagnostics.PerfLongCtx.step(
                     sessionId,
@@ -7464,60 +7477,49 @@ class ChatViewModel(
                 }
             }
 
-            // Rebuild agentHistory from persisted messages.
-            // Pre-built off-Main inside the withContext(Dispatchers.IO) block
-            // above to avoid re-parsing partsJson on the UI thread.
-            //
-            // [T-android-revert-history-duplication] REPLACE, don't append.
-            // This used to be a bare addAll, justified by "loadSession runs
-            // once at init before any sender writes into agentHistory". That
-            // stopped being true when revertCompact() started calling
-            // reloadSessionFromDb() -> loadSession() on a session that is
-            // already open and whose agentHistory is fully populated: the
-            // addAll then stacked a SECOND copy of every persisted message
-            // onto the first. Measured on device — same session, same 20 DB
-            // rows: after a revert the next request carried 31 rows with the
-            // first 12 duplicated, while a cold restart of the same session
-            // sent 21. The DB was never wrong; only the in-memory list was.
-            //
-            // The model saw the user say everything twice, and the duplicate
-            // prefix also guarantees a prompt-cache miss for the whole
-            // request. Clearing first makes the rebuild idempotent, so any
-            // future re-entry into loadSession() is safe by construction
-            // rather than by a comment nobody can enforce.
-            agentHistory.clear()
-            agentHistory.addAll(loaded.llmHistory)
-            // Restore the most-recent compact summary, if any, so the first
-            // outgoing turn after reopening a compacted session still sees
-            // the folded-away context via [effectiveAgentHistory].
-            //
-            // [T-ctx-reopen-compacted-glow] This must happen BEFORE
-            // publishMeasuredContextUsage() below. It used to come after it,
-            // so reopening a compacted session measured the whole uncompacted
-            // history: on device a 49% context (31047/64000) showed the amber
-            // 76% glow until the next response's usage replaced it (Alice Q3).
-            // iOS restores cachedLatestMarker first for the same reason.
-            val marker = runCatching { chatRepository.dao.latestCompactMarker(sessionId) }
+            // An empty transcript cannot own a summary, even if an older build left a marker behind.
+            val marker = if (messages.isEmpty()) null else runCatching { chatRepository.dao.latestCompactMarker(sessionId) }
                 .onFailure { Log.w(TAG, "latestCompactMarker failed: ${it.message}") }
                 .getOrNull()
-            _compactSummary.value = marker?.summary
-            _cachedLatestMarker = marker
-            // [T-ctx-measure-outbound] Re-seed the size meter from this session's
-            // usage rows — the calibration RATIO only, never a raw size, so a
-            // compaction or revert done since the last response cannot leave the
-            // next decision judging a context that no longer exists. revertCompact
-            // reloads through here, which is what lets the restored history be
-            // measured at its full size.
-            runCatching {
-                seedContextCalibration(chatRepository.sessionTokenUsages(realSessionId.ifEmpty { sessionId }))
+            val usage = runCatching { chatRepository.sessionTokenUsages(sessionId) }.getOrNull()
+            chatWriter.withLock {
+                ensureCurrentChat(loadEpoch, sid = sessionId)
+                // Revert reloads an already-open session. A user write during conversion wins.
+                if (loadRevision != historyRevision) return@launch
+                val (restoredMessages, restoredMarker) = if (marker == null) {
+                    ordered to null
+                } else {
+                    // Phase 2.5: build the historyDbIds set used by the
+                    // createdAt self-heal to filter to anchors that are
+                    // actually represented in agentHistory. Mirrors iOS
+                    // AIChatViewModel+Persistence.swift:406-408.
+                    val historyDbIds: Set<String> = buildSet {
+                        for (m in loaded.llmHistory) {
+                            m.dbMessageId?.takeIf { it.isNotEmpty() }?.let { add(it) }
+                        }
+                    }
+                    applyCompactMarkerGraying(ordered, marker, loaded.messages, historyDbIds)
+                }
+                // Self-healing can suspend. Publish history, marker and UI together on Main.
+                ensureCurrentChat(loadEpoch, sid = sessionId)
+                agentHistory.clear()
+                agentHistory.addAll(loaded.llmHistory)
+                _compactSummary.value = restoredMarker?.summary
+                _cachedLatestMarker = restoredMarker
+                com.openminis.app.diagnostics.PerfLongCtx.step(
+                    sessionId,
+                    "stateflow.emit.begin",
+                    "count=${ordered.size}",
+                )
+                // Each session load starts with the initial visible tail window.
+                _visibleMessageCap.value = INITIAL_VISIBLE_MESSAGE_CAP
+                editPastes = reloadedPastes
+                _messages.value = restoredMessages
             }
-            // [T-android-context-usage-hint] Adopt this session's pressure
-            // WITHOUT announcing it. Opening an already-long conversation must
-            // not fire a line for a threshold crossed hours ago in a different
-            // one; only a crossing that happens while the user is here counts.
-            // The glow still paints from `contextUsage`, so a heavy session
-            // looks heavy on open — it just does not interrupt.
+            // Calibrate and measure only after restoring the final (possibly healed) marker.
+            if (usage != null) runCatching { seedContextCalibration(usage) }
             withContext(Dispatchers.Main) {
+                ensureCurrentChat(loadEpoch, sid = sessionId)
                 _contextUsageHint.value = null
                 // [T-ctx-measure-outbound] The glow's source was never reset on
                 // load, so it could show the previous state's number (or, after
@@ -7540,51 +7542,6 @@ class ChatViewModel(
             println(
                 "[T-HANG-DIAG] agentHistory rebuilt session=$sessionId tookMs=${tHangDiagAfterAgentHistory - tHangDiagAfterTransform}",
             )
-
-            // Gray out every UI message that falls before the restored
-            // marker's boundary — mirrors iOS Phase 2.5 restore
-            // (AIChatViewModel.swift:3360+). The marker itself is restored
-            // above, before the context is measured.
-
-            com.openminis.app.diagnostics.PerfLongCtx.step(
-                sessionId,
-                "stateflow.emit.begin",
-                "count=${ordered.size}",
-            )
-            // [T-android-larky-longsession-followup] Reset the tail
-            // window to its initial cap on every session (re)load. Without
-            // this a freshly opened session would inherit the previous
-            // session's enlarged cap (set via loadOlderMessages), defeating
-            // the windowing intent on the first paint of every new session.
-            _visibleMessageCap.value = INITIAL_VISIBLE_MESSAGE_CAP
-            _messages.value = if (marker == null) {
-                ordered
-            } else {
-                // Phase 2.5: build the historyDbIds set used by the
-                // createdAt self-heal to filter to anchors that are
-                // actually represented in agentHistory. Mirrors iOS
-                // AIChatViewModel+Persistence.swift:406-408.
-                val historyDbIds: Set<String> = buildSet {
-                    for (m in loaded.llmHistory) {
-                        m.dbMessageId?.takeIf { it.isNotEmpty() }?.let { add(it) }
-                    }
-                }
-                applyCompactMarkerGraying(ordered, marker, loaded.messages, historyDbIds)
-            }
-            // [T-ctx-reopen-compacted-glow] A v1 marker whose boundary row is
-            // gone is healed inside applyCompactMarkerGraying, and only the
-            // healed marker resolves an anchor; the measurement above saw the
-            // unhealed one and therefore the full history. Measure again.
-            if (marker != null && _cachedLatestMarker !== marker) {
-                withContext(Dispatchers.Main) {
-                    runCatching { publishMeasuredContextUsage() }
-                    val healed = ContextUsage.from(
-                        usedTokens = _lastTurnContextTokens.value,
-                        windowTokens = effectiveContextWindowTokens(),
-                    )
-                    contextTierTracker.reset(healed?.tier ?: ContextUsage.Tier.NORMAL)
-                }
-            }
             // [T-android-stop-late-write] The DB rebuild itself never yields an
             // in-flight status, but a reload into a reused view model keeps its
             // overlay; heal both before the first frame of the reopened chat.
@@ -7722,7 +7679,7 @@ class ChatViewModel(
         marker: com.openminis.app.data.db.CompactMarkerEntity,
         rawMessages: List<com.openminis.app.data.db.MessageEntity>,
         historyDbIds: Set<String>,
-    ): List<ChatMessage> {
+    ): Pair<List<ChatMessage>, CompactMarkerEntity> {
         // Some legacy rows have empty-string boundaries instead of NULL —
         // treat both as "no boundary" so the compactAll path below kicks in.
         val firstKeptId = (marker.firstKeptMessageId?.takeIf { it.isNotEmpty() })
@@ -7826,12 +7783,6 @@ class ChatViewModel(
         if (healedMarker != null) {
             runCatching { chatRepository.dao.updateCompactMarker(healedMarker) }
                 .onFailure { Log.w(TAG, "updateCompactMarker (self-heal) failed: ${it.message}") }
-            // Refresh in-memory cache so effectiveAgentHistory and the
-            // next compact pass see the upgraded marker. The caller
-            // (loadSession) sets _cachedLatestMarker = marker BEFORE
-            // calling us, so overwrite with the healed one now.
-            _cachedLatestMarker = healedMarker
-            _compactSummary.value = healedMarker.summary
         }
 
         // ─── Apply graying ────────────────────────────────────────────
@@ -7873,7 +7824,7 @@ class ChatViewModel(
         )
         val withDivider = grayed.toMutableList()
         withDivider.add(insertIdx.coerceIn(0, withDivider.size), dividerMsg)
-        return withDivider
+        return withDivider to markerForDivider
     }
 
     /**
@@ -8705,7 +8656,10 @@ class ChatViewModel(
      * Cancels any in-flight stream first so the UI doesn't race the wipe.
      */
     fun clearChat() {
+        chatEpoch++
+        compactJob?.cancel()
         if (_isStreaming.value) cancelStream()
+        val pendingCleanup = cleanupPersistJob
         val sid = activeSessionId
         // [FEAT-261111-08] A cleared chat loses its floating items (iOS clearChat).
         com.openminis.app.ui.floating.FloatingStore.post {
@@ -8723,9 +8677,17 @@ class ChatViewModel(
         agentHistory.clear()
         _error.value = null
         _cachedLatestMarker = null
+        _compactSummary.value = null
+        pendingRevertLogMarker = null
         toolLoopDetector.reset()
         _canResume.value = false
+        _editingMessageId.value = null
+        pendingSendText = null
+        _showCompactBeforeSendPrompt.value = false
         _attachments.value = emptyList()
+        _pastedTexts.value = emptyList()
+        queuedPastes.clear()
+        editPastes = EditPasteIndex()
         _promptQueue.value = emptyList()
         _hasInjectedShareContent.value = false
         // T261: tool-detail sheet is per-session UI state — clear it so a
@@ -8748,25 +8710,16 @@ class ChatViewModel(
         // Persist: drop messages + compact markers. Files (workspace,
         // attachments, offloads) intentionally retained.
         viewModelScope.launch {
-            chatRepository.dao.deleteMessages(sid)
-            chatRepository.dao.deleteCompactMarkers(sid)
-            // [GH#325] Refresh the row's `updated_at` and drop the now-false
-            // preview, in the one write that owns both columns.
-            //
-            // Clearing a chat is an ACTION ON the session, but it used to leave
-            // `updated_at` pinned to the last message it just deleted. The
-            // session list sorts and date-buckets on that column, so a chat the
-            // user cleared seconds ago stayed filed under "Earlier" (or inside
-            // a group the accordion had collapsed) instead of surfacing at the
-            // top. Users read that as the session having been deleted — the
-            // reported symptom — when every row and file was still on disk.
-            //
-            // `last_message` has to go with it: it still held a preview of a
-            // message that no longer exists, so the row would advertise content
-            // the chat cannot show. Passing null is what `updateLastMessage`
-            // takes for "no preview", and it writes `updated_at` in the same
-            // statement, so the two columns cannot drift apart.
-            chatRepository.dao.updateLastMessage(sid, null, System.currentTimeMillis())
+            withContext(NonCancellable) {
+                chatWriter.withLock {
+                    // Stop may itself be persisting an interrupted assistant/tool result.
+                    pendingCleanup?.join()
+                    chatRepository.dao.deleteMessages(sid)
+                    chatRepository.dao.deleteCompactMarkers(sid)
+                    // [GH#325] Clear the preview and bump updated_at together so the session stays visible.
+                    chatRepository.dao.updateLastMessage(sid, null, System.currentTimeMillis())
+                }
+            }
             Log.i(TAG, "clearChat: session=$sid wiped (files preserved)")
         }
     }
@@ -9092,13 +9045,8 @@ class ChatViewModel(
         // The pane keeps its draft key even after the first send persists the chat.
         val sourceId = activeSessionId
         viewModelScope.launch {
-            val source = try {
-                chatRepository.getSession(sourceId)
-            } catch (e: Exception) {
-                AppLogger.warning(TAG, "forkFromMessage: load session failed: ${e.message}")
-                null
-            } ?: return@launch
             val newId = try {
+                val source = checkNotNull(chatRepository.getSession(sourceId))
                 // Same numbering rule as Duplicate ("Foo (Branch 2)"), so a
                 // session forked repeatedly never stacks suffixes.
                 val existingTitles = chatRepository.observeSessions().first().mapNotNull { it.title }
@@ -9110,11 +9058,18 @@ class ChatViewModel(
                     untitledTitle = context.getString(R.string.chat_title_pill_session_default),
                 )
                 forkManager.branchSession(sourceId, messageId, title)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                AppLogger.warning(TAG, "forkFromMessage: branch failed: ${e.message}")
-                null
+                AppLogger.warning(TAG, "forkFromMessage: branch failed: ${e.javaClass.simpleName}")
+                _error.value = context.getString(
+                    if (e is com.openminis.app.data.BranchAttachmentException) R.string.session_fork_attachment_failed
+                    else R.string.session_fork_failed_generic,
+                )
+                return@launch
             }
             if (newId != null) onCreated(newId)
+            else _error.value = context.getString(R.string.session_fork_failed_generic)
         }
     }
 
@@ -9160,7 +9115,7 @@ class ChatViewModel(
      * and their order are unchanged; only the bare returns now carry a code.
      */
     internal fun startRetryFromMessage(messageId: String): String? {
-        if (_isStreaming.value) return RETRY_BUSY
+        if (_isStreaming.value || lockedQueuedPromptIds.value.isNotEmpty()) return RETRY_BUSY
         // [T-android-mute-reset-on-drain] Retry is new work, as on iOS.
         com.openminis.app.agent.jobs.AgentJobRegistry.clearDelegationMute(activeSessionId)
         _canResume.value = false
@@ -9231,6 +9186,7 @@ class ChatViewModel(
             var streamLaunched = false
             try {
             val sid = realSessionId.takeIf { it.isNotEmpty() } ?: sessionId
+            val refreshEpoch = chatEpoch
 
             // [T-android-bubble-anchor] Keep the retried bubble's own row and
             // cut everything after it. Found by id, not by counting visible
@@ -9240,6 +9196,9 @@ class ChatViewModel(
             val cutoffSortOrder = BubbleRowLocator.cutoffFor(located, keepBubble = true)
             if (cutoffSortOrder >= 0) {
                 chatRepository.deleteMessagesAfter(sid, cutoffSortOrder)
+                historyRevision++
+                chatRepository.dao.deleteCompactMarkersFrom(sid, cutoffSortOrder)
+                refreshCompactCacheAfterCut(sid, refreshEpoch)
             }
 
             // Rebuild agentHistory from remaining DB messages
@@ -9286,7 +9245,7 @@ class ChatViewModel(
      * [agentHistory] describing messages that no longer exist.
      */
     fun deleteFromMessage(messageId: String) {
-        if (_isStreaming.value) return
+        if (_isStreaming.value || lockedQueuedPromptIds.value.isNotEmpty()) return
         _canResume.value = false
         val messages = _messages.value
         val index = messages.indexOfFirst { it.id == messageId }
@@ -9324,11 +9283,20 @@ class ChatViewModel(
         revokeMemoryWritesInDeletedMessages(deletedMessages)
 
         val sid = activeSessionId ?: return
+        val refreshEpoch = chatEpoch
         viewModelScope.launch {
             val target = messages[index]
             val cutoffSortOrder = resolveDeleteCutoffSortOrder(sid, messages, index, target)
             if (cutoffSortOrder >= 0) {
                 chatRepository.deleteMessagesAfter(sid, cutoffSortOrder)
+                // A truncation is a history write: an in-flight reload that began
+                // before it must not republish the deleted rows.
+                historyRevision++
+                // A marker whose kept window began at or after the cut describes
+                // messages that no longer exist; keeping it made reload "self-heal"
+                // the old summary back over the truncated chat.
+                chatRepository.dao.deleteCompactMarkersFrom(sid, cutoffSortOrder)
+                refreshCompactCacheAfterCut(sid, refreshEpoch)
             }
 
             // Rebuild agentHistory from what survived, so the next turn is
@@ -9568,7 +9536,7 @@ class ChatViewModel(
         if (msg.role != "user") return null
         var text = msg.content
         val startIdx = text.indexOf("<user-attached-files>")
-        if (startIdx >= 0) {
+        if (msg.queuedOrigin == null && startIdx >= 0) {
             val endTag = "</user-attached-files>"
             val endIdx = text.indexOf(endTag, startIdx)
             text = if (endIdx >= 0) {
@@ -9633,18 +9601,18 @@ class ChatViewModel(
                 ),
             )
         }
-        // Replace rather than append: edit mode reloads a specific message, so
-        // whatever the composer held was a different draft. Assigning even when
-        // empty keeps that true for a message that genuinely had no files.
-        _attachments.value = restored
+        // Restore saved paste cards as fresh composer markers, never as uploads. The marker
+        // numbers must not alias literal examples already present in the old caption.
+        val draft = editPastes.restore(msg, text, restored, nextPasteId)
+        setComposerDraft(draft)
 
         _editingMessageId.value = messageId
         AppLogger.info(
             TAG_STREAM,
-            "✏️ editMessage id=${messageId.take(8)} text=${text.length}ch " +
-                "attachments=${restored.size}",
+            "✏️ editMessage id=${messageId.take(8)} text=${draft.text.length}ch " +
+                "attachments=${draft.attachments.size}",
         )
-        return text
+        return draft.text
     }
 
     /**
@@ -9682,18 +9650,11 @@ class ChatViewModel(
             // Guarded by the same non-null check as the log so a stray call
             // outside edit mode cannot wipe a draft's real attachments.
             _attachments.value = emptyList()
+            _pastedTexts.value = emptyList()
         }
         _editingMessageId.value = null
     }
 
-    /**
-     * T187: drop the message at [messageId] *and* every later message
-     * (in UI, in agentHistory, and on disk) so the new sendMessage()
-     * call below this can persist the edited text as a fresh user
-     * turn at the same position. Reuses the cutoff-search machinery
-     * from retryFromMessage but offsets by `entity.sortOrder` (not
-     * +1) — retry preserves the original turn, edit replaces it.
-     */
     /**
      * [FIX-261122-03] The stored files of the message an edit replaces: its
      * `<user-attached-files>` lines and image parts, from the same row
@@ -9717,59 +9678,58 @@ class ChatViewModel(
         null
     }
 
-    private suspend fun truncateBeforeEdit(messageId: String) {
+    private data class EditCut(
+        val from: Int, val sortOrder: Int, val history: List<LLMMessage>,
+        val index: Int, val target: ChatMessage,
+    ) {
+        // New queued bubbles may be appended, but the target and its group must not move.
+        fun matches(messages: List<ChatMessage>): Boolean =
+            from in messages.indices && messages.getOrNull(index) === target &&
+                BubbleRowLocator.groupSpan(messages, index).first == from
+    }
+
+    /** Prepare, but do not publish, the cut. Room deletes and replaces the tail atomically. */
+    private suspend fun truncateBeforeEdit(messageId: String): EditCut? {
         val messages = _messages.value
         val index = messages.indexOfFirst { it.id == messageId }
-        if (index < 0) return
-
-        // [T-android-bubble-anchor-drain] Remove from the FIRST bubble of a
-        // merged queue batch: the edit removes the batch's shared row, so its
-        // sibling bubbles must go with it.
+        if (index < 0 || messages[index].isQueued) return null
         val cutFrom = BubbleRowLocator.groupSpan(messages, index).first
-        val deletedMessages = messages.subList(cutFrom, messages.size).toList()
-        // [T-android-uimessages-sublist-cme] Defensive: without `.toList()` this
-        // stores a live subList VIEW as `_messages.value`.
-        //
-        // Reproduced on device with this `.toList()` reverted (Pixel 4a): the
-        // truncation ran (8 messages → 4) and a further message was sent, and it
-        // did NOT crash — the next `+` copies the view into a plain ArrayList
-        // before anything can invalidate it. So this line is hardening, not the
-        // proven cause of the reported CME. See the long note on `uiMessages`.
-        // (`deletedMessages` above already copies; this line did not.)
-        val kept = messages.subList(0, cutFrom).toList()
+        val sid = realSessionId.takeIf { it.isNotEmpty() } ?: sessionId
+        val rows = chatRepository.loadMessages(sid)
+        val located = BubbleRowLocator.locateUserRow(messages, index, rows)
+        logBubbleAnchor("edit", messageId, located)
+        val cutoff = BubbleRowLocator.cutoffFor(located, keepBubble = false)
+        if (cutoff < 0) return null
+        val history = withContext(Dispatchers.IO) {
+            val kept = ArrayList<LLMMessage>()
+            for (entity in rows) {
+                if (entity.sortOrder >= cutoff) break
+                if (ChatRepository.isEmptyAssistantCarrier(entity.role, entity.partsJson)) continue
+                kept.add(entity.toLLMMessage())
+            }
+            kept
+        }
+        return EditCut(cutFrom, cutoff, history, index, messages[index])
+    }
+
+    private fun publishEditCut(cut: EditCut): Boolean {
+        val messages = _messages.value
+        if (!cut.matches(messages)) return false
+        // A new prompt can arrive while the edit is being prepared or committed.
+        val cutFrom = cut.from
+        val (pending, deleted) = messages.drop(cutFrom).partition { it.isQueued }
+        val kept = messages.subList(0, cutFrom).toList() + pending
         _messages.value = kept
         if (_streamingById.value.isNotEmpty()) {
             val keptIds = kept.mapTo(mutableSetOf()) { it.id }
             retainStreamFlushStates(keptIds)
             _streamingById.value = _streamingById.value.filterKeys { it in keptIds }
         }
-        revokeMemoryWritesInDeletedMessages(deletedMessages)
-
-        val sid = realSessionId.takeIf { it.isNotEmpty() } ?: sessionId
-        // [T-android-bubble-anchor] Edit = delete from here + an ordinary
-        // send, so the edited row itself goes: cut AT it. Found by id, not by
-        // counting visible user rows. Counting could run off the end (an
-        // image-only turn earlier in the chat is a bubble with no text part),
-        // leave the pre-edit row in place, and send the edited text after it,
-        // so the model still read the old message. See BubbleRowLocator.
-        val located = BubbleRowLocator.locateUserRow(messages, index, chatRepository.loadMessages(sid))
-        logBubbleAnchor("edit", messageId, located)
-        val cutoffSortOrder = BubbleRowLocator.cutoffFor(located, keepBubble = false)
-        if (cutoffSortOrder >= 0) {
-            chatRepository.deleteMessagesAfter(sid, cutoffSortOrder)
-        }
+        revokeMemoryWritesInDeletedMessages(deleted)
         agentHistory.clear()
         toolLoopDetector.reset()
-        val remaining = chatRepository.loadMessages(sid)
-        for (entity in remaining) {
-            // [T-android-error-persist-current-turn] Carriers never reach the model.
-            if (ChatRepository.isEmptyAssistantCarrier(entity.role, entity.partsJson)) continue
-            agentHistory.add(entity.toLLMMessage())
-        }
-        AppLogger.info(
-            TAG_STREAM,
-            "✏️ truncateBeforeEdit cutoffSortOrder=$cutoffSortOrder remaining=${remaining.size}"
-        )
+        agentHistory.addAll(cut.history)
+        return true
     }
 
     /**
@@ -9791,7 +9751,10 @@ class ChatViewModel(
         // [T-headless-own-attachments] A prompt that does not own the composer
         // brings its own files (a CLI / RPC prompt with attachments).
         ownAttachments: List<InputAttachment> = emptyList(),
-    ) {
+        // [T-user-ask-deferred] App-answer row: its trailing ANSWER_REMINDER is
+        // app-authored and must be hidden, unlike a user tying the same sentence.
+        deferredAnswer: Boolean = false,
+    ): Boolean {
         val trimmed = text.trim()
         // [T-p2-gentle-injection] Only a USER prompt owns the composer's staged
         // attachments. A programmatic prompt arriving while the user has files
@@ -9800,7 +9763,7 @@ class ChatViewModel(
         // [FIX-261127-SUBAGENT-QUEUE-ANDROID] A compaction also takes prompts:
         // sendMessage queues programmatic ones there, and the compaction's end
         // drains them.
-        if ((trimmed.isBlank() && pendingAttachments.isEmpty()) || !(_isStreaming.value || _isCompacting.value)) return
+        if ((trimmed.isBlank() && pendingAttachments.isEmpty()) || !(_isStreaming.value || _isCompacting.value)) return false
         // [T-port-user-ask] A new message from the user while a question waits
         // answers it in their own words: the card closes as replaced, the tool
         // call returns `dismissed`, and this message becomes the next turn.
@@ -9824,16 +9787,24 @@ class ChatViewModel(
             scheduledTaskId = if (origin == QueuedPromptOrigin.PROGRAMMATIC) {
                 com.openminis.app.scheduled.ScheduledTaskMarker.parse(trimmed)?.taskId
             } else null,
+            deferredAnswer = deferredAnswer,
         )
         // [T-scheduled-preemptive-insert] A newer undelivered fire of the same
         // task replaces the older one (queue entry and its dashed bubble).
         prompt.scheduledTaskId?.let { taskId ->
-            val superseded = QueuedPromptBatching.supersededBy(_promptQueue.value, taskId).toSet()
+            val superseded = QueuedPromptBatching.supersededBy(_promptQueue.value, taskId)
+                .filter(queuedCommit::canWithdraw).toSet()
             if (superseded.isNotEmpty()) {
                 _promptQueue.value = _promptQueue.value.filterNot { it.id in superseded }
                 _messages.value = _messages.value.filterNot { it.queuedPromptId in superseded }
                 Log.i(TAG, "Scheduled task $taskId fired again before delivery — replaced ${superseded.size} older queued fire(s)")
             }
+        }
+        if (ownsComposer) {
+            val editing = _editingMessageId.value
+            val target = editing?.let { id -> _messages.value.firstOrNull { it.id == id } }
+            _pastedTexts.value = queuedPastes.take(prompt, _pastedTexts.value, target)
+            if (editing != null) _editingMessageId.compareAndSet(editing, null)
         }
         _promptQueue.value = _promptQueue.value + prompt
 
@@ -9843,39 +9814,57 @@ class ChatViewModel(
         val chatMsg = ChatMessage(
             id = "queued_msg_${prompt.id}",
             role = "user",
-            content = userBubbleText(trimmed),
+            content = userBubbleText(trimmed, origin, deferredAnswer = deferredAnswer),
             imageUris = imageUris,
             attachmentNames = attachmentNames,
             attachmentUris = attachmentUris,
             isQueued = true,
             queuedPromptId = prompt.id,
+            queuedOrigin = origin,
         )
         _messages.value = _messages.value + chatMsg
         if (PromptAttachments.clearsComposer(ownsComposer)) clearAttachments()
         Log.i(TAG, "Enqueued prompt (${trimmed.length}ch, ${pendingAttachments.size} attachments, origin=$origin), queue=${_promptQueue.value.size}")
+        return true
     }
 
     /** Remove a queued prompt and its chat message by prompt id. */
     fun removeQueuedPrompt(promptId: String) {
+        if (!queuedCommit.canWithdraw(promptId)) return
         _promptQueue.value = _promptQueue.value.filterNot { it.id == promptId }
+        queuedPastes.remove(promptId)
         _messages.value = _messages.value.filterNot { it.queuedPromptId == promptId }
     }
 
     /** Withdraw a queued message before it gets injected into the agent loop. */
-    fun withdrawQueuedMessage(messageId: String) {
-        val msg = _messages.value.firstOrNull { it.id == messageId } ?: return
-        if (!msg.isQueued) return
-        val pid = msg.queuedPromptId ?: return
-        _promptQueue.value = _promptQueue.value.filterNot { it.id == pid }
-        _messages.value = _messages.value.filterNot { it.id == messageId }
+    fun withdrawQueuedMessage(messageId: String): Boolean {
+        val msg = _messages.value.firstOrNull { it.id == messageId && it.isQueued } ?: return false
+        val pid = msg.queuedPromptId ?: return false
+        if (!queuedCommit.canWithdraw(pid) || _promptQueue.value.none { it.id == pid }) return false
+        removeQueuedPrompt(pid)
         Log.i(TAG, "Withdrew queued message, queue=${_promptQueue.value.size}")
+        return true
     }
 
     // The queue and its bubbles can grow while attachment IO suspends. Filter both live
     // lists together on Main, where the composer appends new prompts.
-    private suspend fun discardEmptyQueuedBatch(queuedIds: Set<String>) = withContext(Dispatchers.Main) {
-        _promptQueue.update { prompts -> prompts.filterNot { it.id in queuedIds } }
-        _messages.update { messages -> messages.filterNot { it.queuedPromptId in queuedIds } }
+    private suspend fun discardEmptyQueuedBatch(
+        queuedIds: Set<String>,
+        prepared: PreparedAttachments,
+        attachments: List<InputAttachment>,
+    ) {
+        // Even an empty result may belong to a withdrawn snapshot. Re-select it just
+        // like a non-empty batch, without consuming the survivors or their inbox files.
+        val epoch = chatEpoch
+        val committed = queuedCommit.commit(queuedIds) {
+            withContext(Dispatchers.Main) {
+                ensureCurrentChat(epoch, prepared)
+                _promptQueue.update { prompts -> prompts.filterNot { it.id in queuedIds } }
+                _messages.update { messages -> messages.filterNot { it.queuedPromptId in queuedIds } }
+                prepared.publishNotices()
+            }
+        }
+        if (committed) releaseSharedAttachments(attachments) else prepared.discardUnsentCopies()
     }
 
     /**
@@ -9913,6 +9902,12 @@ class ChatViewModel(
         val prefill: List<com.openminis.app.scheduled.PrefilledToolCall> = emptyList(),
     )
 
+    private fun ensureCurrentChat(epoch: Long, unsent: PreparedAttachments? = null, sid: String? = null) {
+        if (epoch == chatEpoch && (sid == null || sid == activeSessionId)) return
+        unsent?.discardUnsentCopies()
+        throw CancellationException("Chat cleared or replaced")
+    }
+
     private suspend fun injectQueuedPromptsAsNewTurn(
         finishedAssistantId: String,
         finishedAccumulatedText: String,
@@ -9928,6 +9923,7 @@ class ChatViewModel(
         // [FIX-261127-SUBAGENT-QUEUE-ANDROID] Not for sub agent results alone:
         // they continue the same turn, so a Stop's mute on it still holds.
         val insertKind = QueuedPromptBatching.insertKind(batch)
+        val epoch = chatEpoch
         if (insertKind != QueuedPromptBatching.InsertKind.CALLBACKS) {
             com.openminis.app.agent.jobs.AgentJobRegistry.clearDelegationMute(activeSessionId)
         }
@@ -9946,23 +9942,14 @@ class ChatViewModel(
         // queue, so resumeQueueAfterCancel never ran and the message was
         // neither sent nor saved (its dashed bubble vanished on reopen).
 
-        // [T-android-queued-message-duplicated-on-inject] REMOVE the queued
-        // placeholder bubbles (the ones enqueuePrompt added with
-        // id="queued_msg_…") for the prompts we're injecting. Step (c) below
-        // appends a single combined user bubble (id=userEntity.id) for the same
-        // text — so flipping isQueued=false and KEEPING the placeholders (the
-        // old behaviour) rendered the message TWICE: once as the un-queued
-        // placeholder, once as the injected bubble. drainQueuedPrompts reuses
-        // its placeholders and never re-appends, so it didn't dupe; this mid-
-        // loop inject path appends a fresh bubble, so the placeholders must go.
+        // Publication replaces only these placeholders, keeping one bubble per prompt.
         val queuedIds = queued.map { it.id }.toSet()
         // [T-android-midtask-msg-vanishes] Only the ID SET is captured here.
         //
         // This used to also snapshot `_messages.value` into `msgsAfterUnqueue`
         // and assign that snapshot back on Main ~100 lines below. Between the
-        // two points this function suspends four times — ensureSession(),
-        // prepareUserAttachments() (which copies attachments), buildPastedParts()
-        // and chatRepository.appendMessage() (a DB write) — and that gap is
+        // two points it can suspend for ensureSession(), attachment copies,
+        // the send-time lookup and chatRepository.appendMessage(). That gap is
         // seconds wide in a real session (measured 4.8s in the reported repro).
         //
         // Anything appended to _messages during that gap was silently
@@ -10001,7 +9988,7 @@ class ChatViewModel(
 
         // Only the actual model parts count; a dropped attachment alone is not an interruption.
         if (combinedParts.isEmpty()) {
-            discardEmptyQueuedBatch(queuedIds)
+            discardEmptyQueuedBatch(queuedIds, prepared, combinedAttachments)
             return null
         }
 
@@ -10018,34 +10005,32 @@ class ChatViewModel(
         // Persist the queued user message as its own DB row + append to
         // agentHistory so the next API call carries it.
         val userText = queuedTurn.text
-        // [T-android-paste-mediaref] Queued prompts carry markers too.
-        //
-        // sendMessage hands off to enqueuePrompt whenever a turn is already
-        // streaming, and it no longer expands markers before doing so — so
-        // without this the queued row would persist a literal `[Pasted#3]` and
-        // the model would receive the marker instead of the text.
-        val queuedPaste = buildPastedParts(userText, sid)
-        if (queuedPaste != null) {
-            _pastedTexts.value = _pastedTexts.value.filterNot { it.id in queuedPaste.consumedIds }
-        }
-        val userPartsJson = buildUserPartsJson(
-            userText,
-            prepared.mediaRefPartsJson,
-            prepared.attachedFilesXml,
-            bodyPartsJson = queuedPaste?.partsJson,
-        )
         val queuedSentTime = userPromptSentTime(sid, userText)  // [FIX-261029-09]
-        val userEntity = chatRepository.appendMessage(sid, "user", userPartsJson, sentTime = queuedSentTime)
-        // [T-queue-dequeue-after-persist] Dequeue only now that the row exists,
-        // with no suspension point in between. Filter by id rather than
-        // emptying: a prompt enqueued during the window above stays queued.
-        _promptQueue.value = _promptQueue.value.filterNot { it.id in queuedIds }
-        agentHistory.add(
-            ChatAttachmentIngest.queuedHistoryMessage(
+        val newAssistantId = "assistant_${System.currentTimeMillis()}"
+        val runContext = kotlinx.coroutines.currentCoroutineContext()
+        val committed = queuedCommit.commit(queuedIds) {
+            // Do not consume a pasted marker from a snapshot withdrawn during attachment IO.
+            ensureCurrentChat(epoch, prepared)
+            val queuedPaste = buildPastedParts(queued, sid)
+            val boundary = QueuedPromptBoundary.of(queued, prepared, queuedPaste)
+            val userPartsJson = ChatPartsJson.buildUserPartsJson(
+                userText,
+                prepared.mediaRefPartsJson,
+                prepared.attachedFilesXml,
+                bodyPartsJson = queuedPaste?.partsJson,
+                boundary = boundary,
+            )
+            ensureCurrentChat(epoch, prepared)
+            val userEntity = chatRepository.appendMessage(sid, "user", userPartsJson, sentTime = queuedSentTime)
+            // A successful row is a history write: an in-flight reload that started
+            // before it must not publish its older snapshot over this turn.
+            historyRevision++
+            val history = ChatAttachmentIngest.queuedHistoryMessage(
                 userText = userText,
                 pastedModelText = queuedPaste?.modelText,
                 imageParts = prepared.imageParts,
                 combinedParts = combinedParts,
+                bodyPartCount = queuedTurn.bodyPartCount,
                 // [T-bridge-to-reminder] The interrupt note, after the text.
                 // [FIX-261127-SUBAGENT-QUEUE-ANDROID] Sub agent results alone get
                 // their own note (resume the task after); a batch with the
@@ -10056,53 +10041,56 @@ class ChatViewModel(
                     else -> ChatMessage.QUEUED_INTERRUPT_REMINDER_TEXT
                 },
                 dbMessageId = userEntity.id,
-            ).let { UserMessageTime.withNote(it, queuedSentTime) },
-        )
+            ).let { UserMessageTime.withNote(it, queuedSentTime) }
 
-        // Finalize the just-finished assistant bubble in the UI on Main:
-        // (a) un-queue the queued chat bubbles, (b) flush the side-channel
-        // delta into the canonical row and clear isStreaming /
-        // isAwaitingModelResponse, then (c) append the freshly-created
-        // queued user ChatMessage + a NEW empty assistant placeholder so
-        // the next iteration's streaming writes target the new bubble.
-        val newAssistantId = "assistant_${System.currentTimeMillis()}"
-        withContext(Dispatchers.Main) {
-            // (a) + (b) one emit: build the post-finalize list.
-            // Filter the LIVE list, not a snapshot taken before the suspends —
-            // see [T-android-midtask-msg-vanishes] above. Any bubble appended
-            // while we were persisting (another enqueue, a system notice) is
-            // preserved; only the placeholders we are replacing are removed.
-            _messages.value = _messages.value.filterNot { m ->
-                m.queuedPromptId != null && queuedIds.contains(m.queuedPromptId)
+            withContext(NonCancellable + Dispatchers.Main) {
+                ensureCurrentChat(epoch)
+                // Remove only this persisted batch. Apply both filters to the live lists.
+                _promptQueue.value = _promptQueue.value.filterNot { it.id in queuedIds }
+                queuedIds.forEach(queuedPastes::remove)
+                editPastes.record(userEntity.id, queuedPaste)
+                prepared.publishNotices()
+                agentHistory.add(history)
+                val userBubbles = if (queued.size == 1) {
+                    listOf(queuedUserBubble(userEntity.id, queued.single(), prepared, queuedPaste, boundary))
+                } else {
+                    drainedMessages(
+                        _messages.value.filter { it.queuedPromptId in queuedIds },
+                        queued, sourceDbIds = listOf(userEntity.id), prepared = prepared,
+                        paste = queuedPaste, boundary = boundary,
+                        existingMessages = _messages.value,
+                    )
+                }
+                _messages.value = _messages.value.filterNot { it.queuedPromptId in queuedIds }
+                if (!runContext.isActive) {
+                    // Stop already finalized the assistant. Publish the row, not a new spinner.
+                    _messages.value = beforeQueued(_messages.value, userBubbles)
+                    return@withContext
+                }
+                updateAssistantMessage(
+                    finishedAssistantId,
+                    finishedAccumulatedText,
+                    false,
+                    finishedAllToolBlocks,
+                    isAwaitingModelResponse = false,
+                )
+                val nextAssistantMsg = ChatMessage(
+                    id = newAssistantId,
+                    role = "assistant",
+                    content = "",
+                    isStreaming = true,
+                    isAwaitingModelResponse = true,
+                    thinkingLevel = _thinkingLevel.value,
+                )
+                _messages.value = beforeQueued(_messages.value, userBubbles + nextAssistantMsg)
             }
-            updateAssistantMessage(
-                finishedAssistantId,
-                finishedAccumulatedText,
-                false,
-                finishedAllToolBlocks,
-                isAwaitingModelResponse = false,
-            )
-            // (c) — append the queued user bubble + the new assistant
-            // placeholder. Mirrors sendMessage's user-bubble append shape so
-            // attachments / images / file chips render the same.
-            val queuedUserMsg = queuedUserBubble(userEntity.id, userText, prepared)
-            val nextAssistantMsg = ChatMessage(
-                id = newAssistantId,
-                role = "assistant",
-                content = "",
-                isStreaming = true,
-                isAwaitingModelResponse = true,
-                thinkingLevel = _thinkingLevel.value,
-            )
-            _messages.value = _messages.value + queuedUserMsg + nextAssistantMsg
-            // Note: ChatScreen's `lastUserAppendMs` (the trailing-row
-            // ScrollPin send-grace window) is updated reactively by
-            // ChatScreen's `LaunchedEffect(messages.size)` user-send hook
-            // when messages.size grows — appending the queuedUserMsg above
-            // bumps the size, so the pin window opens just like a normal
-            // send. No direct write needed from here (and we couldn't —
-            // `lastUserAppendMs` lives in ChatScreen's composition scope).
         }
+        if (!committed) {
+            prepared.discardUnsentCopies()
+            return null
+        }
+        releaseSharedAttachments(combinedAttachments)
+        runContext.ensureActive()
 
         AppLogger.info(
             TAG_STREAM,
@@ -10123,6 +10111,7 @@ class ChatViewModel(
         fallbackProviders: List<FallbackCandidate>,
         fallbackStrategy: com.openminis.app.data.model.FallbackStrategy,
     ) {
+        val epoch = chatEpoch
         while (_promptQueue.value.isNotEmpty()) {
             // [T-android-mute-reset-on-drain] A drained batch is a new turn.
             // Stopping a sub agent mutes the parent's CURRENT turn (a sibling
@@ -10134,6 +10123,7 @@ class ChatViewModel(
             // [T-scheduled-preemptive-insert] One scheduled fire per round,
             // never merged; everything else merges as before.
             val queued = QueuedPromptBatching.nextDrainBatch(_promptQueue.value)
+            if (queued.isEmpty()) break // Last prompt withdrawn since the while check.
             // [T-loop-reminder-scheduled-exempt] A queued fire drained as its
             // own turn (fires travel alone): exempt its poll.
             if (queued.any { it.isScheduledFire }) toolLoopDetector.exemptNextCallForScheduledFire()
@@ -10161,45 +10151,60 @@ class ChatViewModel(
 
             // Size and read failures can still surface during the copy. Skip before any write.
             if (combinedParts.isEmpty()) {
-                discardEmptyQueuedBatch(queuedIds)
+                discardEmptyQueuedBatch(queuedIds, prepared, combinedAttachments)
                 continue
             }
             val userText = queuedTurn.text
-            // [T-android-paste-mediaref] Same marker handling as the mid-loop
-            // inject path above — see the note there for why queued prompts
-            // need it at all.
-            val drainPaste = buildPastedParts(userText, sid)
-            if (drainPaste != null) {
-                _pastedTexts.value =
-                    _pastedTexts.value.filterNot { it.id in drainPaste.consumedIds }
-            }
-            val userPartsJson = buildUserPartsJson(
-                userText,
-                prepared.mediaRefPartsJson,
-                prepared.attachedFilesXml,
-                bodyPartsJson = drainPaste?.partsJson,
-            )
             val drainSentTime = userPromptSentTime(sid, userText)  // [FIX-261029-09]
-            val drainedHistory = ChatAttachmentIngest.queuedHistoryMessage(
-                userText = userText,
-                pastedModelText = drainPaste?.modelText,
-                imageParts = prepared.imageParts,
-                combinedParts = combinedParts,
-                interruptReminder = null,
-                dbMessageId = null,
-            ).let { UserMessageTime.withNote(it, drainSentTime) }
-            val drainedRow = chatRepository.appendMessage(sid, "user", userPartsJson, sentTime = drainSentTime)
-            // After persistence a Stop must not leave the row queued or its bubbles pending.
-            withContext(NonCancellable + Dispatchers.Main) {
-                _promptQueue.value = _promptQueue.value.filterNot { it.id in queuedIds }
-                _messages.update { messages ->
-                    drainedMessages(
-                        messages, queuedIds, sourceDbIds = listOf(drainedRow.id),
-                        userText = userText, prepared = prepared, inputAttachmentCount = combinedAttachments.size,
-                    )
+            val committed = queuedCommit.commit(queuedIds) {
+                ensureCurrentChat(epoch, prepared)
+                val drainPaste = buildPastedParts(queued, sid)
+                val boundary = QueuedPromptBoundary.of(queued, prepared, drainPaste)
+                val userPartsJson = ChatPartsJson.buildUserPartsJson(
+                    userText,
+                    prepared.mediaRefPartsJson,
+                    prepared.attachedFilesXml,
+                    bodyPartsJson = drainPaste?.partsJson,
+                    boundary = boundary,
+                )
+                val drainedHistory = ChatAttachmentIngest.queuedHistoryMessage(
+                    userText = userText,
+                    pastedModelText = drainPaste?.modelText,
+                    imageParts = prepared.imageParts,
+                    combinedParts = combinedParts,
+                    bodyPartCount = queuedTurn.bodyPartCount,
+                    interruptReminder = null,
+                    dbMessageId = null,
+                ).let { UserMessageTime.withNote(it, drainSentTime) }
+                ensureCurrentChat(epoch, prepared)
+                val drainedRow = chatRepository.appendMessage(sid, "user", userPartsJson, sentTime = drainSentTime)
+                // Same rule as the injected batch above: a committed drain is a
+                // history write and must invalidate a reload already in flight.
+                historyRevision++
+                // After persistence a Stop must not leave the row queued or its bubbles pending.
+                withContext(NonCancellable + Dispatchers.Main) {
+                    ensureCurrentChat(epoch)
+                    _promptQueue.value = _promptQueue.value.filterNot { it.id in queuedIds }
+                    queuedIds.forEach(queuedPastes::remove)
+                    editPastes.record(drainedRow.id, drainPaste)
+                    prepared.publishNotices()
+                    _messages.update { messages ->
+                        drainedMessages(
+                            messages, queued, sourceDbIds = listOf(drainedRow.id), prepared = prepared,
+                            paste = drainPaste, boundary = boundary,
+                        )
+                    }
+                    agentHistory.add(drainedHistory)
                 }
-                agentHistory.add(drainedHistory)
             }
+            if (!committed) {
+                // A withdrawn member invalidates the merged text, files and prefills.
+                // Re-select the live queue; do not dequeue the remaining members.
+                prepared.discardUnsentCopies()
+                continue
+            }
+            releaseSharedAttachments(combinedAttachments)
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
 
             try {
                 runAgentLoop(
@@ -10397,32 +10402,26 @@ class ChatViewModel(
         val trimmed = text.trim()
         // While streaming, enqueue instead of silently dropping (iOS: send vs enqueuePrompt).
         if (_isStreaming.value) {
-            // enqueuePrompt has its own blank/attachment guard and returns Unit;
-            // the queue length is the acceptance signal (iOS does the same).
-            val before = _promptQueue.value.size
             // [T-p2-gentle-injection] A headless send is PROGRAMMATIC: it waits
             // for the running loop to finish instead of interrupting it.
             // [T-user-ask-deferred] The user's answer is not gentle: it is
             // queued like their own follow-up, without the composer's files.
-            enqueuePrompt(
+            val accepted = enqueuePrompt(
                 text,
                 if (headless && !userAskAnswer) QueuedPromptOrigin.PROGRAMMATIC else QueuedPromptOrigin.USER,
                 prefill,
                 ownsComposer = !headless,
                 ownAttachments = if (headless) headlessAttachments else emptyList(),
+                deferredAnswer = userAskAnswer,
             )
-            return if (_promptQueue.value.size == before + 1) SubmitOutcome.Queued
-            else SubmitOutcome.Rejected("enqueue_declined")
+            if (accepted) return SubmitOutcome.Queued
+            restoreRejectedComposerText(_inputText, text, headless)
+            return SubmitOutcome.Rejected("enqueue_declined")
         }
         // T180: allow attachments-only sends (no caption). Mirrors iOS, where
         // an empty text + non-empty attachments still produces a valid user
         // message. Without this an image-only "look at this" send dropped.
         if (trimmed.isBlank() && promptAttachments.isEmpty()) return SubmitOutcome.Rejected("empty_prompt")
-        // [T-android-image-input-preflight] Refuse to send images to a model
-        // that does not accept them — the request would only come back as an
-        // upstream 400 (or have its pixels silently swapped for a placeholder).
-        // The composer text is put back because ChatScreen clears it before
-        // calling in; attachments are still in place (cleared further down).
         if (_isCompacting.value) {
             // [FIX-261127-SUBAGENT-QUEUE-ANDROID] A programmatic prompt (a sub
             // agent result, a scheduled fire, a CLI / RPC send) is queued
@@ -10430,15 +10429,14 @@ class ChatViewModel(
             // tail), so its sender no longer polls once a second for up to 5
             // minutes, and nothing is lost. The user's own send keeps the notice.
             if (CompactionQueuePolicy.queuesDuringCompaction(headless = headless, userAskAnswer = userAskAnswer)) {
-                val before = _promptQueue.value.size
-                enqueuePrompt(
+                val accepted = enqueuePrompt(
                     text,
                     QueuedPromptOrigin.PROGRAMMATIC,
                     prefill,
                     ownsComposer = false,
                     ownAttachments = headlessAttachments,
                 )
-                if (_promptQueue.value.size == before + 1) {
+                if (accepted) {
                     AppLogger.info(TAG, "[Compact] programmatic prompt queued during compaction (queue=${_promptQueue.value.size})")
                     return SubmitOutcome.Queued
                 }
@@ -10447,6 +10445,7 @@ class ChatViewModel(
                 text = "Wait for the current compact to finish before sending.",
                 iconKind = "compact",
             )
+            restoreRejectedComposerText(_inputText, text, headless)
             return SubmitOutcome.Rejected("session_compacting")
         }
         // Context pressure check. Unlike before, needsCompact now HOLDS the
@@ -10473,20 +10472,12 @@ class ChatViewModel(
         // [FEAT-261121-05] ...and the Retry on a failed compaction's notice:
         // the conversation has moved on (the notice itself stays as a line).
         _compactRetryOffer.value = null
-        // T185: clear the share-injected flag the moment the user actually
-        // sends. Without this, the "Move to…" capsule (gated on
-        // hasInjectedShareContent) keeps floating over the user-message row
-        // after the share content has been committed — it then visually
-        // collides with the user-attachment chips, which renders as the
-        // "image attachment shows up as Move to" symptom in T185. Mirrors
-        // iOS AIChatView.swift:2255 (`hasInjectedShareContent = false`
-        // inside the send button's tap closure).
-        if (_hasInjectedShareContent.value) _hasInjectedShareContent.value = false
 
         rebuildProviderIfEdited()
         val initialProvider = currentProvider
         if (initialProvider == null) {
             _error.value = "No provider configured"
+            restoreRejectedComposerText(_inputText, text, headless)
             return SubmitOutcome.Rejected("no_provider")
         }
         var provider: LLMProvider = initialProvider
@@ -10508,8 +10499,11 @@ class ChatViewModel(
         ) {
             AppLogger.warning(TAG, "[AttachmentLimit] every attachment of a message with no text is over the limit - nothing sent")
             _attachmentTooLargeEvent.tryEmit(promptAttachments.size)
+            restoreRejectedComposerText(_inputText, text, headless)
             return SubmitOutcome.Rejected("attachments_too_large")
         }
+        // Keep the share action available if the send was refused.
+        if (!headless && _hasInjectedShareContent.value) _hasInjectedShareContent.value = false
         val currentAttachments = promptAttachments
         if (PromptAttachments.clearsComposer(ownsComposer = !headless)) clearAttachments()
 
@@ -10529,7 +10523,11 @@ class ChatViewModel(
         // [PERF-261122-01] Armed here, with the claim, not in the launched
         // setup: a Stop during the deferred context check below must still be
         // seen by this send (it used to be reset after that point).
+        // Capture this setup’s own flag: Stop retires it before another send can re-arm.
+        val sendIngestStopped = this.sendIngestStopped
         sendIngestStopped.set(false)
+        val stopAtStart = stopGeneration.get()
+        fun stopRequested() = sendIngestStopped.get() || stopGeneration.get() != stopAtStart
 
         // [T-android-thinking-indicator-linger] Invariant sweep: a fresh send
         // only reaches here when no turn is streaming (the _isStreaming guard
@@ -10557,8 +10555,19 @@ class ChatViewModel(
         // result, CLI / RPC, a deferred answer) neither consumes it nor
         // truncates the conversation from the message being edited. The user
         // stays in edit mode and their own next send applies the edit.
+        val sendEpoch = chatEpoch
         val editingId = if (headless) null else _editingMessageId.value
+        val sendPastes = if (headless) emptyList() else _pastedTexts.value
+        val sentDraft = if (headless) null else SentDraft(++sentDraftGeneration, text, currentAttachments, editingId)
         if (editingId != null) _editingMessageId.value = null
+
+        fun stoppedBeforeSetup(): Boolean {
+            ensureCurrentChat(sendEpoch)
+            if (!stopRequested()) return false
+            _canResume.value = false
+            restoreDraftAfterStoppedSend(sentDraft)
+            return true
+        }
 
         viewModelScope.launch {
             var streamLaunched = false
@@ -10577,12 +10586,17 @@ class ChatViewModel(
                 AppLogger.info(TAG_STREAM, "send waiting for session load (sid=${this@ChatViewModel.activeSessionId})")
                 sessionLoaded.first { it }
             }
+            if (stoppedBeforeSetup()) return@launch
             if (deferContextCheck) {
                 // [PERF-261122-01] After the frame that shows the send taken.
                 awaitFrameDrawn()
+                if (stoppedBeforeSetup()) return@launch
                 val gateStart = android.os.SystemClock.elapsedRealtime()
                 val action = checkContextBeforeSend()
                 AppLogger.info(TAG_STREAM, "[SendPerf] deferredContextGate ms=${android.os.SystemClock.elapsedRealtime() - gateStart} action=$action history=${agentHistory.size}")
+                // Give taps queued during measurement a chance to stop either branch.
+                kotlinx.coroutines.yield()
+                if (stoppedBeforeSetup()) return@launch
                 if (action != PreSendContextAction.PROCEED) {
                     // Nothing was stored. As when the check ran up front, the
                     // composer keeps the files (a compaction's re-send takes
@@ -10592,25 +10606,18 @@ class ChatViewModel(
                     holdSendForContext(action, text, prefill, headless = false, headlessAttachments = emptyList())
                     return@launch
                 }
-                // Stop was tapped during the wait or the check: taps that came
-                // in while the check held the main thread are handled at this
-                // yield. Nothing was stored, so the draft goes back.
-                kotlinx.coroutines.yield()
-                if (sendIngestStopped.get()) {
-                    AppLogger.info(TAG_STREAM, "send stopped before setup - draft restored")
-                    _canResume.value = false
-                    restoreDraftAfterStoppedSend(text, currentAttachments)
-                    return@launch
-                }
             }
             // Ensure session exists in DB (creates on first message for draft sessions)
             val activeSessionId = ensureSession(SessionCreationReason.SEND)
+            ensureCurrentChat(sendEpoch)
             // [T-port-user-ask-recovery] A question restored after a kill waits
             // with no run behind it: this message answers it in the user's own
             // words. Its result row must land before this message, so it is
             // written now and mirrored into the in-memory history.
             if (!headless) {
-                com.openminis.app.agent.userask.UserAskRecoveryCoordinator.supersedeRecovered(activeSessionId)?.let { parts ->
+                val recovered = com.openminis.app.agent.userask.UserAskRecoveryCoordinator.supersedeRecovered(activeSessionId)
+                ensureCurrentChat(sendEpoch)
+                recovered?.let { parts ->
                     agentHistory.add(LLMMessage(role = LLMMessage.Role.USER, content = "", contentParts = parts))
                 }
                 supersedeDeferredAsks(activeSessionId)
@@ -10622,10 +10629,6 @@ class ChatViewModel(
                 editReuseSource(editingId, activeSessionId)
             } else null
 
-            if (editingId != null) {
-                truncateBeforeEdit(editingId)
-            }
-
             // [FIX-261121-01] Off the main thread now, so the screen stays
             // live while a large file is copied. `_isStreaming` was claimed
             // above, so a second tap on Send queues a new prompt instead of
@@ -10635,61 +10638,102 @@ class ChatViewModel(
             // and attachments go back to the composer.
             val prepared = prepareUserAttachments(currentAttachments, activeSessionId, stopRequested = sendIngestStopped::get, reuseSource = editReuseSource)
                 ?: run {
+                    ensureCurrentChat(sendEpoch)
                     // Stop's clean-up offers Resume for the turn it stopped;
                     // here no turn was started and nothing was stored.
                     _canResume.value = false
-                    if (!headless) restoreDraftAfterStoppedSend(text, currentAttachments)
+                    restoreDraftAfterStoppedSend(sentDraft)
                     return@launch
                 }
 
-            // [FIX-261126-07] A size only found out during the copy (a source
-            // that reported none), or files that could not be read: nothing is
-            // left and there is no text, so nothing is stored or sent. The
-            // left-out notice was already shown by the ingest.
+            // Check again on Main: Stop can land after the last blocking read.
+            ensureCurrentChat(sendEpoch, prepared)
+            if (sendIngestStopped.get()) {
+                prepared.discardUnsentCopies()
+                restoreDraftAfterStoppedSend(sentDraft)
+                return@launch
+            }
+            // An edit whose entire attachment set failed must not erase the original turn,
+            // even if its caption alone would otherwise be sendable.
+            if (editingId != null && prepared.isEmpty && currentAttachments.isNotEmpty()) {
+                prepared.publishNotices()
+                restoreDraftAfterStoppedSend(sentDraft)
+                return@launch
+            }
             if (trimmed.isBlank() && currentAttachments.isNotEmpty() && prepared.isEmpty) {
                 AppLogger.warning(TAG_STREAM, "send: no text and every attachment was left out - nothing sent")
+                prepared.publishNotices()
+                releaseSharedAttachments(currentAttachments)
                 _isStreaming.value = false
                 _canResume.value = false
                 return@launch
             }
 
-            // [T-android-paste-mediaref] Fold `[Pasted#N]` markers out to disk
-            // BEFORE persisting, so the stored message carries a mediaRef per
-            // paste instead of one huge text part.
-            val pasted = buildPastedParts(trimmed, activeSessionId)
-            if (pasted != null) {
-                // Safe to clear now: the content is on disk and the parts JSON
-                // below references it, so nothing depends on the buffer any more.
-                _pastedTexts.value = _pastedTexts.value.filterNot { it.id in pasted.consumedIds }
+            val editCut = if (editingId != null) {
+                truncateBeforeEdit(editingId)
+            } else null
+            val sentTime = userPromptSentTime(activeSessionId, trimmed)
+            ensureCurrentChat(sendEpoch, prepared)
+            if (sendIngestStopped.get() || (editingId != null && editCut == null)) {
+                prepared.discardUnsentCopies()
+                restoreDraftAfterStoppedSend(sentDraft)
+                return@launch
             }
-
-            // Save user message — text + persisted mediaRef parts so images survive
-            // a session reload (T128). Non-image attachments still only contribute
-            // their name (rendered as a file tile) and are not persisted.
+            val pasted = ChatAttachmentIngest.pastedParts(
+                trimmed, { QueuedPromptBatching.editablePastes(editCut?.target, sendPastes) },
+                activeSessionId, mediaStore, Uri::fromFile,
+            )
+            val editBoundary = QueuedPromptBoundary.forEdit(editCut?.target, trimmed, currentAttachments, prepared, pasted)
+                ?: if (headless && !userAskAnswer) null else
+                QueuedPromptBoundary.forComposer(
+                    trimmed, currentAttachments, prepared, pasted, deferredAnswer = userAskAnswer,
+                )
             val userPartsJson = buildUserPartsJson(
                 trimmed,
                 prepared.mediaRefPartsJson,
                 prepared.attachedFilesXml,
                 bodyPartsJson = pasted?.partsJson,
+                boundary = editBoundary,
             )
-            // [FIX-261029-09] The time the model is told, stored with the prompt.
-            val sentTime = userPromptSentTime(activeSessionId, trimmed)
-            val persistedUser = chatRepository.appendMessage(activeSessionId, "user", userPartsJson, sentTime = sentTime)
+            val persistedUser = chatWriter.withLock {
+                ensureCurrentChat(sendEpoch, prepared)
+                if (stopRequested() ||
+                    (editCut != null && !editCut.matches(_messages.value))
+                ) {
+                    prepared.discardUnsentCopies()
+                    restoreDraftAfterStoppedSend(sentDraft)
+                    return@launch
+                }
+                val row = if (editCut == null) {
+                    chatRepository.appendMessage(activeSessionId, "user", userPartsJson, sentTime = sentTime)
+                } else {
+                    chatRepository.appendMessage(activeSessionId, "user", userPartsJson, sentTime = sentTime, replaceFrom = editCut.sortOrder)
+                }
+                historyRevision++
+                // Room suspended: Clear may have removed the entire list, even for a nonzero cut.
+                if (sendEpoch != chatEpoch) return@launch
+                if (editCut != null && !publishEditCut(editCut)) {
+                    restoreDraftAfterStoppedSend(sentDraft)
+                    return@launch
+                }
+                // The cut may have removed the rows a summary covered; refresh the
+                // in-memory marker now, or the next compact would still send them.
+                if (editCut != null) refreshCompactCacheAfterCut(activeSessionId, sendEpoch)
+                row
+            }
+            prepared.publishNotices()
+            releaseSharedAttachments(currentAttachments)
+            if (pasted != null) {
+                editPastes.record(persistedUser.id, pasted)
+                val consumed = pasted.plan.occurrences.associateBy { it.id }
+                _pastedTexts.update { texts -> texts.filterNot { consumed[it.id] === it } }
+            }
 
             val userMsg = ChatMessage(
                 id = persistedUser.id,
                 role = "user",
-                // The bubble shows the SHORT body with markers removed; the
-                // pasted blocks appear beside it as file cards (below).
-                // Strip the consumed markers from the visible caption — the
-                // file cards now stand for them. Only ids that actually
-                // resolved are removed, so a literal the user typed for an
-                // unknown id survives as text, matching how it is persisted.
-                content = userBubbleText(pasted?.let { p ->
-                    p.consumedIds.fold(trimmed) { acc, id ->
-                        acc.replace(PastedText.placeholderFor(id), "")
-                    }.trim()
-                } ?: trimmed),
+                queuedOrigin = editCut?.target?.queuedOrigin ?: editBoundary?.let { QueuedPromptOrigin.USER },
+                content = editBoundary?.bubbleText(0) ?: userBubbleText(trimmed, deferredAnswer = userAskAnswer),
                 imageUris = prepared.imageUris,
                 imageOriginalUris = prepared.imageOriginalUris,
                 // Pasted blocks render exactly like attached documents: append
@@ -10699,7 +10743,11 @@ class ChatViewModel(
                 attachmentNames = prepared.attachmentNames + (pasted?.uiNames ?: emptyList()),
                 attachmentUris = prepared.nonImageUris + (pasted?.uiUris ?: emptyList()),
             )
-            _messages.value = _messages.value + userMsg
+            if (_messages.value.any { it.isQueued }) {
+                _messages.value = beforeQueued(_messages.value, listOf(userMsg))
+            } else {
+                _messages.value = _messages.value + userMsg
+            }
             val imageParts = prepared.imageParts
 
             // T132: build the user contentParts in iOS order — caption first
@@ -10724,6 +10772,7 @@ class ChatViewModel(
                 modelBody, imageParts, prepared.imageUploadPaths, prepared.imageModelNotes,
                 prepared.attachedFilesXml, persistedUser.id, ::visionPlaceholderFor,
             ).let { UserMessageTime.withNote(it, sentTime) })
+            if (stopRequested()) return@launch // Row committed; do not start a stopped turn.
 
             // Refresh OAuth token if needed before sending (mirrors iOS validAccessToken)
             if ((provider as? com.openminis.app.provider.anthropic.AnthropicProvider)?.isOAuth == true) {
@@ -10768,6 +10817,8 @@ class ChatViewModel(
                 else "$prefix\n\n${baseSystemPrompt ?: ""}"
             } else baseSystemPrompt
 
+            ensureCurrentChat(sendEpoch)
+            if (stopRequested()) return@launch
             // Start agent loop with fallback. _isStreaming was set synchronously at top.
             streamLaunched = true
             // [T-new-limits] A sub agent child never takes a session slot;
@@ -10877,9 +10928,11 @@ class ChatViewModel(
                 AppLogger.info(TAG_STREAM, "send streamJob EXIT")
             }
             } finally {
-                if (!streamLaunched) {
-                    AppLogger.info(TAG_STREAM, "send _isStreaming=false (setup aborted)")
-                    _isStreaming.value = false
+                if (!streamLaunched && sendEpoch == chatEpoch) {
+                    if (!stopRequested()) {
+                        AppLogger.info(TAG_STREAM, "send _isStreaming=false (setup aborted)")
+                        _isStreaming.value = false
+                    }
                 }
             }
         }
@@ -12207,11 +12260,12 @@ class ChatViewModel(
         // forced-reasoning model still streams reasoning_content.
         val turnThinkingLevel = _thinkingLevel.value
         withContext(Dispatchers.Main) {
-            _messages.value = _messages.value + ChatMessage(
+            val reply = ChatMessage(
                 id = assistantId, role = "assistant", content = "", isStreaming = true,
                 isAwaitingModelResponse = true,
                 thinkingLevel = turnThinkingLevel,
             )
+            _messages.value = beforeQueued(_messages.value, listOf(reply))
         }
 
         // Tracks whether the loop was exited via a `break` (any reason — no
@@ -12601,7 +12655,7 @@ class ChatViewModel(
                                 "[Compact] in-loop: dropped empty sealed bubble $sealedId",
                             )
                         }
-                        _messages.value = _messages.value + ChatMessage(
+                        val reply = ChatMessage(
                             id = freshAssistantId,
                             role = "assistant",
                             content = "",
@@ -12609,6 +12663,7 @@ class ChatViewModel(
                             isAwaitingModelResponse = true,
                             thinkingLevel = turnThinkingLevel,
                         )
+                        _messages.value = beforeQueued(_messages.value, listOf(reply))
                     }
                     clearStreamFlushState(sealedId)
                     if (_streamingById.value.containsKey(sealedId)) {
@@ -15458,6 +15513,8 @@ class ChatViewModel(
                         finishedAllToolBlocks = allToolBlocks,
                         batch = insertBatch,
                     )
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     Log.e(TAG, "injectQueuedPromptsAsNewTurn failed", e)
                     null
@@ -18698,8 +18755,8 @@ Scheduled tasks: crontab / at / nohup loops will stop when the app is suspended,
      * for a send - and a 1.8 GB file froze the app for 72 s while it was
      * copied twice. Nothing in the ingest touches the message list or any
      * Compose state: it reads the attachment, writes files, and returns the
-     * result; its three callbacks log and tryEmit on a SharedFlow (thread
-     * safe). The caller goes on where it was and assigns `_messages` there
+     * result. A queued batch publishes its notices only once the live queue
+     * accepts it. The caller assigns `_messages` on its own dispatcher
      * from the live list, as before ([T-android-midtask-msg-vanishes]).
      *
      * It stops when the caller's coroutine is cancelled (the chat was left)
@@ -18718,16 +18775,28 @@ Scheduled tasks: crontab / at / nohup loops will stop when the app is suspended,
         stopRequested: () -> Boolean,
         reuseSource: EditResendReuse.Source? = null,
     ): PreparedAttachments? = try {
-        ingestUserAttachments(attachments, sessionId, stopRequested, reuseSource)
+        ingestUserAttachments(attachments, sessionId, stopRequested, reuseSource, queued = false)
     } catch (e: AttachmentIngestStopped) {
         AppLogger.info(TAG_STREAM, "send stopped while storing attachments; its files were removed")
         null
     }
 
-    /** The text and files of a send stopped before it was stored go back to an empty composer. */
-    private fun restoreDraftAfterStoppedSend(text: String, attachments: List<InputAttachment>) {
-        if (_inputText.value.isBlank()) _inputText.value = text
-        if (_attachments.value.isEmpty()) _attachments.value = attachments
+    private var sentDraftGeneration = 0L
+    private class SentDraft(
+        val generation: Long,
+        val text: String,
+        val files: List<InputAttachment>,
+        val editingId: String?,
+    )
+
+    /** Restore the edit only as part of restoring this send, never by comparing a later draft. */
+    private fun restoreDraftAfterStoppedSend(draft: SentDraft?) {
+        if (draft == null || draft.generation != sentDraftGeneration) return
+        if (_inputText.value.isNotEmpty() || _attachments.value.isNotEmpty() || _editingMessageId.value != null) return
+        _attachments.value = draft.files
+        _inputText.value = draft.text
+        val id = draft.editingId ?: return
+        if (_messages.value.any { it.id == id }) _editingMessageId.value = id
     }
 
     private suspend fun ingestUserAttachments(
@@ -18735,12 +18804,14 @@ Scheduled tasks: crontab / at / nohup loops will stop when the app is suspended,
         sessionId: String,
         stopRequested: () -> Boolean,
         reuseSource: EditResendReuse.Source? = null,
+        queued: Boolean = true,
     ): PreparedAttachments = withContext(Dispatchers.IO) {
         val job = coroutineContext[Job]
         ChatAttachmentIngest.prepare(
             attachments = attachments,
             sessionId = sessionId,
             reuseSource = reuseSource,
+            deferNotices = true,
             filesDir = context.filesDir,
             mediaStore = mediaStore,
             openStream = { context.contentResolver.openInputStream(it.uri) },
@@ -18764,7 +18835,7 @@ Scheduled tasks: crontab / at / nohup loops will stop when the app is suspended,
                     TAG,
                     "[ImageBudget] compose: in=${budgetResult.keptBytes.size + budgetResult.droppedCount} kept=${budgetResult.keptBytes.size} compressed=${budgetResult.compressedCount} dropped=${budgetResult.droppedCount} totalBytes=${budgetResult.totalBytes}",
                 )
-                _imageBudgetEvent.tryEmit(budgetResult)
+                if (budgetResult.droppedCount > 0) _imageBudgetEvent.tryEmit(budgetResult.droppedCount)
             },
             fileUri = Uri::fromFile,
             onUnsaved = { names ->
@@ -18775,15 +18846,16 @@ Scheduled tasks: crontab / at / nohup loops will stop when the app is suspended,
                 AppLogger.warning(TAG, "[AttachmentLimit] ${names.size} image(s) could not be decoded and were attached as files")
                 _attachmentImageAsFileEvent.tryEmit(names.size)
             },
-        ).also {
-            // [FIX-261121-09] The ingest ran to its end: every attachment
-            // is either stored with the message or reported and left out,
-            // and none goes back to the composer. A shared file that was
-            // waiting in the inbox is not needed again. A stopped ingest
-            // throws and does not get here - its attachments return to the
-            // composer and must still be readable.
-            com.openminis.app.share.ShareInbox.release(attachments.map { a -> a.uri }, context.filesDir, context.cacheDir)
+        ).also { prepared ->
+            if (!queued && stopRequested()) {
+                prepared.discardUnsentCopies()
+                throw AttachmentIngestStopped()
+            }
         }
+    }
+
+    private fun releaseSharedAttachments(attachments: List<InputAttachment>) {
+        com.openminis.app.share.ShareInbox.release(attachments.map { a -> a.uri }, context.filesDir, context.cacheDir)
     }
 
     /** [FIX-261121-01] The user pressed Stop while a send was still storing its attachments. */
@@ -18795,7 +18867,7 @@ Scheduled tasks: crontab / at / nohup loops will stop when the app is suspended,
      * could not be pressed during it; now it can, and without this the
      * message would still go out after the copy, with nothing showing a run.
      */
-    private val sendIngestStopped = java.util.concurrent.atomic.AtomicBoolean(false)
+    private var sendIngestStopped = java.util.concurrent.atomic.AtomicBoolean(false)
 
     /**
      * Compute a unique-on-disk filename inside [dir] for [original]. Strips
@@ -18818,7 +18890,7 @@ Scheduled tasks: crontab / at / nohup loops will stop when the app is suspended,
      */
 
     /**
-     * [T-android-paste-mediaref] Write each `[Pasted#N]` in [text] to its own
+     * [T-android-paste-mediaref] Write each bound `[Pasted#N]` in [queued] to its own
      * `text/plain` media file and return the pieces the send path needs.
      *
      * This is the crux of the change. Previously the marker was substituted
@@ -18827,18 +18899,19 @@ Scheduled tasks: crontab / at / nohup loops will stop when the app is suspended,
      * so the stored message and its bubble stay small while the file on disk
      * holds the content.
      *
-     * Returns null when [text] contains no live marker, letting every caller
+     * Returns null when [queued] contains no bound marker, letting every caller
      * keep its existing straight-line path untouched.
      */
-    private fun buildPastedParts(text: String, sessionId: String): PastedParts? =
-        ChatAttachmentIngest.pastedParts(text, { _pastedTexts.value }, sessionId, mediaStore, Uri::fromFile)
+    private fun buildPastedParts(queued: List<QueuedPrompt>, sessionId: String): PastedParts? =
+        queuedPastes.plan(queued)?.let { ChatAttachmentIngest.pastedParts(it, sessionId, mediaStore, Uri::fromFile) }
 
     private fun buildUserPartsJson(
         text: String,
         mediaRefPartsJson: List<String>,
         attachedFilesXml: String? = null,
         bodyPartsJson: List<String>? = null,
-    ): String = ChatPartsJson.buildUserPartsJson(text, mediaRefPartsJson, attachedFilesXml, bodyPartsJson)
+        boundary: QueuedPromptBoundary? = null,
+    ): String = ChatPartsJson.buildUserPartsJson(text, mediaRefPartsJson, attachedFilesXml, bodyPartsJson, boundary)
 
     /** LLM-based title + category generation, mirrors iOS generateSessionTitleIfNeeded(). */
     private var titleGenerationAttempts = 0
@@ -19542,6 +19615,7 @@ Scheduled tasks: crontab / at / nohup loops will stop when the app is suspended,
      *   of the shell pool so background processes survive.
      */
     fun cancelStream(keepBackground: Boolean = false) {
+        stopGeneration.incrementAndGet()
         // [PAR-261101-21] Recorded before anything is torn down.
         if (!helperCutByBudget) com.openminis.app.network.StreamTraceRegistry.noteUserStop()
         com.openminis.app.diagnostics.JankDiag.onCancelStreamStart()
@@ -19585,6 +19659,7 @@ Scheduled tasks: crontab / at / nohup loops will stop when the app is suspended,
         // [FIX-261121-01] A send still storing its attachments has no
         // streamJob yet: this is what stops it.
         if (wasStreaming && streamJob?.isActive != true) sendIngestStopped.set(true)
+        if (sendIngestStopped.get()) sendIngestStopped = java.util.concurrent.atomic.AtomicBoolean(false)
         streamJob?.cancel()
         _isStreaming.value = false
         // T-streaming-side-channel: flush any in-flight delta back into the
@@ -19889,15 +19964,12 @@ Scheduled tasks: crontab / at / nohup loops will stop when the app is suspended,
             try {
             val initialProvider = currentProvider
             if (initialProvider == null) {
+                AppLogger.warning(TAG, "resumeQueueAfterCancel($reason): no provider, leaving ${_promptQueue.value.size} prompt(s) queued")
                 if (auto) {
-                    // Never drop prompts on an automatic kick: the next send or
-                    // model pick drains them.
-                    AppLogger.warning(TAG, "resumeQueueAfterCancel($reason): no provider, leaving ${_promptQueue.value.size} prompt(s) queued")
+                    // A later model pick retries this head; automatic kicks stay silent.
                     return@launch
                 }
-                AppLogger.warning(TAG, "resumeQueueAfterCancel: no provider, dropping queue")
-                _promptQueue.value = emptyList()
-                _messages.value = _messages.value.filterNot { it.isQueued }
+                _error.value = "No provider configured"
                 return@launch
             }
             var provider: LLMProvider = initialProvider
@@ -20245,8 +20317,7 @@ Scheduled tasks: crontab / at / nohup loops will stop when the app is suspended,
         val historyEndsWithAssistant =
             agentHistory.lastOrNull()?.role == LLMMessage.Role.ASSISTANT
         if (historyEndsWithAssistant) {
-            val reminder =
-                "<system-reminder>The user stopped the previous response but now wants to continue. Pick up exactly where you left off.</system-reminder>"
+            val reminder = com.openminis.app.data.repository.InternalTags.CONTINUE_REMINDER
             val parts = listOf<AgentContentPart>(AgentContentPart.Text(reminder))
             agentHistory.add(
                 LLMMessage(
@@ -20535,8 +20606,14 @@ Scheduled tasks: crontab / at / nohup loops will stop when the app is suspended,
 
         // Second pass: convert messages, merging tool results into blocks
         // Filter out user messages that only contain toolResult parts (no visible text)
-        return mapNotNull { entity ->
+        val existingMessageIds = mapTo(mutableSetOf()) { it.id }
+        return asSequence().mapNotNull { entity ->
             var text = ""
+            var boundary: QueuedPromptBoundary? = null
+            val imageSlots = mutableListOf<Int>()
+            val pasteSlots = mutableListOf<Int>()
+            var imageOrdinal = 0
+            var pasteOrdinal = 0
             val blocks = mutableListOf<AssistantBlock>()
             // T128: media attachments persisted under user messages as `mediaRef`
             // parts. Restored to file:// URIs (stable across app restarts) and
@@ -20589,38 +20666,34 @@ Scheduled tasks: crontab / at / nohup loops will stop when the app is suspended,
                 // before. A card is kept when its file is gone (the uploads
                 // folder can be changed from the shell); it then shows that.
                 if (entity.role == "user") {
+                    boundary = QueuedPromptBoundary.read(array, entity.partsJson.length)
                     val uploads = UploadedFileRef.uploadsDir(context.filesDir, entity.sessionId)
-                    for (e in com.openminis.app.data.repository.AttachedFilesInventory.uploadedFiles(array)) {
+                    // Only the generated inventory belongs to a framed batch, not XML quoted in a prompt.
+                    val files = com.openminis.app.data.repository.AttachedFilesInventory.uploadedFiles(array)
+                    for (e in boundary?.let { files.takeLast(it.fileCount) } ?: files) {
                         inventoryFileUris.add(Uri.fromFile(java.io.File(uploads, e.name)))
                         inventoryFileNames.add(e.name)
                     }
+                }
+                val hasToolResult = entity.role == "user" && boundary == null && (0 until array.length()).any {
+                    array.optJSONObject(it)?.optString("type") == "toolResult"
                 }
                 var textBlockCounter = 0
                 for (i in 0 until array.length()) {
                     val obj = array.getJSONObject(i)
                     when (obj.optString("type")) {
                         "text" -> {
+                            if (boundary != null) continue // Each bubble has its own original text.
                             val raw = obj.optString("value", "")
                             // [FIX-261127-ANDROID-ALIGN] A hidden nudge (iOS
                             // internalUserNudgeTexts, possibly synced from
                             // another platform) is dropped by exact text, not
                             // only by the reminder strip below.
                             if (entity.role == "user" && ChatMessage.isInternalUserNudgeText(raw)) continue
-                            // Strip <system-reminder>...</system-reminder> blocks
-                            // here only — agentHistory in memory and the DB row
-                            // both keep the raw text, so the LLM still sees the
-                            // reminder on subsequent turns. UI just hides it.
-                            // If a part was *only* a reminder, the cleaned
-                            // string is empty and we skip it so we don't render
-                            // a phantom blank text block.
-                            // [T-android-retry-attachment-loss] Also strip the
-                            // now-persisted <user-attached-files> XML so it
-                            // doesn't render in the user bubble (file chips come
-                            // from mediaRef parts). The DB row + agentHistory
-                            // keep the raw XML so the model still sees paths.
-                            val t = stripAttachedFilesXml(stripSystemReminders(raw)).let {
-                                if (it != raw) it.trim() else it
-                            }
+                            val visible = if (entity.role == "user") {
+                                stripAttachedFilesXml(legacyUserBubbleText(raw, hasToolResult))
+                            } else stripAttachedFilesXml(stripSystemReminders(raw))
+                            val t = if (visible != raw) visible.trim() else visible
                             if (t.isEmpty()) continue
                             text += t
                             // For assistant messages, also push the text as a block so
@@ -20678,6 +20751,8 @@ Scheduled tasks: crontab / at / nohup loops will stop when the app is suspended,
                         "mediaRef" -> {
                             if (entity.role != "user") continue
                             val value = obj.optJSONObject("value") ?: continue
+                            val isImage = value.optString("mimeType").startsWith("image/")
+                            val ordinal = if (isImage) imageOrdinal++ else pasteOrdinal++
                             // [FIX-261121-11] An image stored once: the tile
                             // is the model's copy in this session's folder,
                             // full screen and edit open the original in
@@ -20695,6 +20770,7 @@ Scheduled tasks: crontab / at / nohup loops will stop when the app is suspended,
                                 while (restoredImageOriginals.size < restoredImageUris.size) restoredImageOriginals.add(null)
                                 restoredImageUris.add(Uri.fromFile(tile))
                                 restoredImageOriginals.add(original?.let { Uri.fromFile(it) })
+                                imageSlots.add(ordinal)
                                 restoredImageNames.add(value.optString("originalFileName", "").ifEmpty { tile.name })
                                 continue
                             }
@@ -20731,9 +20807,11 @@ Scheduled tasks: crontab / at / nohup loops will stop when the app is suspended,
                             if (mime.startsWith("image/")) {
                                 restoredImageUris.add(Uri.fromFile(file))
                                 restoredImageNames.add(name)
+                                imageSlots.add(ordinal)
                             } else {
                                 restoredAttachmentUris.add(Uri.fromFile(file))
                                 restoredFileNames.add(name)
+                                pasteSlots.add(ordinal)
                             }
                         }
                         // toolResult in user messages handled in first pass above
@@ -20760,7 +20838,7 @@ Scheduled tasks: crontab / at / nohup loops will stop when the app is suspended,
             }
 
             // Skip user messages with no visible content (toolResult-only internal messages,
-            // or messages that were entirely a system-reminder). A user message that is
+            // or recognised internal nudges). A user message that is
             // *only* an image attachment (no caption) still has visible content and must
             // not be skipped — restoredImageUris carries it.
             // [FIX-261121-10] ...and so does one that is only a file: named
@@ -20771,7 +20849,7 @@ Scheduled tasks: crontab / at / nohup loops will stop when the app is suspended,
             // out as "empty" - seen again on a Pixel 4a while verifying this
             // change. The file column also holds pasted blocks, so a message
             // that is only a pasted block is kept too.
-            if (entity.role == "user" && text.isBlank() && restoredImageUris.isEmpty() &&
+            if (boundary == null && entity.role == "user" && text.isBlank() && restoredImageUris.isEmpty() &&
                 inventoryFileUris.isEmpty() && restoredAttachmentUris.isEmpty()
             ) return@mapNotNull null
             // Skip assistant messages that became empty after stripping system-reminders
@@ -20786,7 +20864,7 @@ Scheduled tasks: crontab / at / nohup loops will stop when the app is suspended,
             if (entity.role == "assistant" && text.isBlank() && blocks.isEmpty() &&
                 entity.errorInfo.isNullOrBlank()
             ) return@mapNotNull null
-            ChatMessage(
+            val row = ChatMessage(
                 id = entity.id,
                 role = entity.role,
                 content = text,
@@ -20817,7 +20895,8 @@ Scheduled tasks: crontab / at / nohup loops will stop when the app is suspended,
                 // legacy/other-writer "" row.
                 error = entity.errorInfo?.takeIf { it.isNotBlank() },
             )
-        }.let { messages ->
+            boundary?.expand(row, imageSlots, pasteSlots, existingIds = existingMessageIds) ?: listOf(row)
+        }.flatten().let { messages ->
             // Merge consecutive assistant messages into one:
             // agent loop persists each turn separately, but UI should show them as a single message.
             val merged = mutableListOf<ChatMessage>()
@@ -21045,6 +21124,7 @@ internal object ChatPartsJson {
          * where the user put it, between the words around it.
          */
         bodyPartsJson: List<String>? = null,
+        boundary: QueuedPromptBoundary? = null,
     ): String {
         val parts = mutableListOf<String>()
         if (bodyPartsJson != null) {
@@ -21052,8 +21132,10 @@ internal object ChatPartsJson {
         } else if (text.isNotEmpty() || mediaRefPartsJson.isEmpty()) {
             parts.add("""{"type":"text","value":${escapeJson(text)}}""")
         }
+        val bodyPartCount = parts.size
         parts.addAll(mediaRefPartsJson)
         attachedFilesXml?.let { parts.add("""{"type":"text","value":${escapeJson(it)}}""") }
+        boundary?.attachTo(parts, bodyPartCount, ChatRepository.MAX_MESSAGE_PARTS_JSON_LENGTH)
         return parts.joinToString(prefix = "[", postfix = "]", separator = ",")
     }
 
@@ -21106,13 +21188,15 @@ internal object ChatHistoryRebuild {
         entity: MessageEntity,
         mediaBaseDir: java.io.File,
         visionPlaceholderFor: (String?) -> String?,
-    ): LLMMessage = toLLMMessage(entity, mediaBaseDir, java.io.File(mediaBaseDir.parentFile, "minis-sessions"), visionPlaceholderFor)
+    ): LLMMessage = toLLMMessage(entity, mediaBaseDir, java.io.File(mediaBaseDir.parentFile, "minis-sessions"),
+        visionPlaceholderFor = visionPlaceholderFor)
 
     /** [sessionsRoot] is `filesDir/minis-sessions`, where the model's copies are ([FIX-261121-11]). */
     fun toLLMMessage(
         entity: MessageEntity,
         mediaBaseDir: java.io.File,
         sessionsRoot: java.io.File,
+        editPastes: EditPasteIndex? = null,
         visionPlaceholderFor: (String?) -> String?,
     ): LLMMessage {
         with(entity) {
@@ -21120,14 +21204,17 @@ internal object ChatHistoryRebuild {
             val contentParts = mutableListOf<AgentContentPart>()
             val imageParts = mutableListOf<LLMMessage.ImagePart>()
             var textContent = ""
+            var captionLength = 0
 
             try {
                 val array = org.json.JSONArray(partsJson)
                 for (i in 0 until array.length()) {
                     val obj = array.getJSONObject(i)
                     when (obj.optString("type")) {
+                        QueuedPromptBoundary.TYPE -> continue // UI only; the model already has the body.
                         "text" -> {
                             val value = obj.optString("value", "")
+                            captionLength += value.length
                             // [T-android-retry-attachment-loss] The persisted
                             // <user-attached-files> XML must reach the model via a
                             // contentPart (provider prefers contentParts), but it
@@ -21244,6 +21331,7 @@ internal object ChatHistoryRebuild {
                                         "[Paste] missing pasted file for $rel — substituting placeholder",
                                     )
                                 }
+                                editPastes?.record(id, Uri.fromFile(pf), captionLength, resolved)
                                 textContent += resolved
                                 contentParts.add(AgentContentPart.Text(resolved))
                                 continue
@@ -21385,15 +21473,15 @@ internal object ChatHistoryRebuild {
  *   from disk via toLLMMessage.)
  * @param uiNames / [uiUris] the pasted blocks as attachment-style entries so
  *   the sent bubble shows a file card, exactly like a picked document.
- * @param consumedIds buffer entries actually referenced, for the caller to
- *   clear once the send is committed.
+ * @param plan the same resolved occurrences for persistence, display and composer cleanup.
  */
 internal data class PastedParts(
     val partsJson: List<String>,
     val modelText: String,
     val uiNames: List<String>,
     val uiUris: List<Uri>,
-    val consumedIds: Set<Int>,
+    val plan: PastePlan,
+    val savedMarkerIndices: List<Int>,
 )
 
 /** A queued send can finish off-screen. Only acknowledge a count after its Snackbar returns. */
@@ -21413,6 +21501,43 @@ internal class PendingAttachmentNotices {
                 emit(count) // Cancellation on leaving the chat keeps this count pending.
                 pending.update { it - count }
             }
+        }
+    }
+}
+
+/** The view model keeps prompts queued until persistence succeeds, including across Stop. */
+internal class QueuedBatchCommit(
+    private val queue: StateFlow<List<QueuedPrompt>>,
+    private val main: CoroutineDispatcher = Dispatchers.Main,
+    private val writer: Mutex = Mutex(),
+) {
+    private val reserved = MutableStateFlow<Set<String>>(emptySet())
+    val lockedIds: StateFlow<Set<String>> = reserved.asStateFlow()
+
+    // Main only, like the withdrawal itself. The files may still be withdrawn during ingest.
+    fun canWithdraw(id: String): Boolean = id !in reserved.value
+
+    suspend fun commit(ids: Set<String>, persist: suspend () -> Unit): Boolean = writer.withLock {
+        // Stop can start another drain while the old one is unwinding. Serialize the check
+        // with the previous publication, and never reserve a subset of a merged payload.
+        try {
+            val live = withContext(main) {
+                if (ids.isEmpty() || !queue.value.mapTo(mutableSetOf()) { it.id }.containsAll(ids)) {
+                    return@withContext false
+                }
+                reserved.value = ids
+                true
+            }
+            if (live) {
+                // Once reserved, finish both the Room commit and its Main acknowledgement.
+                // Cancellation racing the dispatch back from Room must not trigger a second UUID.
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                withContext(NonCancellable) { persist() }
+            }
+            live
+        } finally {
+            // Also runs when cancellation wins the dispatch back from Main.
+            withContext(NonCancellable + main) { reserved.value = emptySet() }
         }
     }
 }
@@ -21449,7 +21574,27 @@ internal data class PreparedAttachments(
     val imageModelNotes: List<String?> = emptyList(),
     /** [FIX-261121-11] Parallel to [imageUris] (the model's copies): each image's original. */
     val imageOriginalUris: List<Uri> = emptyList(),
+    /** Parallel to [attachmentNames], including images that became ordinary files. */
+    val attachmentInputIndices: List<Int> = emptyList(),
+    private val writtenFiles: List<java.io.File> = emptyList(),
 ) {
+    // A speculative queue ingest owns its callbacks until Main accepts or discards it.
+    private var pendingNotices: (() -> Unit)? = null
+
+    fun deferNotices(notices: () -> Unit) { pendingNotices = notices }
+
+    fun publishNotices() {
+        val notify = pendingNotices ?: return
+        pendingNotices = null
+        notify()
+    }
+
+    /** A withdrawn batch must leave neither uploaded originals nor model copies. Never reused files. */
+    fun discardUnsentCopies() {
+        pendingNotices = null
+        writtenFiles.forEach { file -> runCatching { file.delete() } }
+    }
+
     /**
      * [FIX-261126-07] Nothing of the attachments made it into the message:
      * every one was left out (too large, unreadable, not saved).
@@ -21480,14 +21625,45 @@ internal object ChatAttachmentIngest {
      * inventory's `path=` carries the real name and the wire format is
      * unchanged (no extra attribute; already shipped iOS readers parse it).
      */
-    fun uniqueUploadFileName(dir: java.io.File, original: String): String {
+    fun uniqueUploadFileName(dir: java.io.File, original: String): String =
+        uploadTarget(dir, original, reserve = false).name
+
+    private fun uploadTarget(dir: java.io.File, original: String, reserve: Boolean): java.io.File {
         val sanitized = sanitizeUploadName(original)
-        if (!java.io.File(dir, sanitized).exists()) return sanitized
-        var n = 1
+        var n = 0
         while (true) {
-            val candidate = fitUploadName(sanitized, "_$n")
-            if (!java.io.File(dir, candidate).exists()) return candidate
+            val name = if (n == 0) sanitized else fitUploadName(sanitized, "_$n")
+            val file = java.io.File(dir, name)
+            val available = if (reserve) file.createNewFile() else !file.exists()
+            if (available) return file
             n++
+        }
+    }
+
+    /** Open the source first. An abandoned reader can only truncate or remove its own claim. */
+    private fun copyUpload(
+        dir: java.io.File, name: String, source: java.io.InputStream, limit: Long,
+        written: MutableList<java.io.File>, check: () -> Unit,
+    ): java.io.File {
+        var owned: java.io.File? = null
+        try {
+            return source.use { input ->
+                check() // Stop may have arrived inside openInputStream.
+                val file = uploadTarget(dir, name, reserve = true)
+                owned = file
+                written.add(file)
+                file.outputStream().use { output ->
+                    GuardedInputStream(input, limit, check).copyTo(output, 64 * 1024)
+                }
+                check()
+                file
+            }
+        } catch (t: Throwable) {
+            owned?.let { file ->
+                written.remove(file)
+                runCatching { file.delete() }
+            }
+            throw t
         }
     }
 
@@ -21623,15 +21799,13 @@ internal object ChatAttachmentIngest {
         val ref: com.openminis.app.data.model.MediaRef,
         val imagePart: LLMMessage.ImagePart,
         val modelNote: String?,
-        val linuxPath: String?,
+        val linuxPath: String,
         val mediaRefPartJson: String,
         /** [FIX-261121-11] The model's copy: what the bubble shows and a rebuild sends. */
         val modelFile: java.io.File,
         /** [FIX-261121-11] The one original, in the uploads folder: what full screen and edit open. */
         val originalFile: java.io.File,
         val downscaled: ImageBudget.Downscaled?,
-        /** [FIX-261122-03] The model copy is the stored message's, reused: never deleted here. */
-        val reusedModelCopy: Boolean = false,
     )
 
     /**
@@ -21665,7 +21839,6 @@ internal object ChatAttachmentIngest {
             modelFile = modelFile,
             originalFile = plan.original,
             downscaled = downscaled,
-            reusedModelCopy = true,
         )
     }
 
@@ -21764,36 +21937,22 @@ internal object ChatAttachmentIngest {
             original = existingOriginal
             safeName = existingOriginal.name
         } else {
-        val source = open() ?: return ImageIngest.NotRead
-        uploadsHostDir.mkdirs()
-        safeName = uniqueUploadFileName(uploadsHostDir, fileName)
-        original = java.io.File(uploadsHostDir, safeName)
-        written.add(original)
-        var stopped: Throwable? = null
-        try {
-            source.use { input ->
-                original.outputStream().use { output ->
-                    GuardedInputStream(input, limitBytes) {
-                        try { check() } catch (t: Throwable) { stopped = t; throw t }
-                    }.copyTo(output, 64 * 1024)
+            val source = open() ?: return ImageIngest.NotRead
+            uploadsHostDir.mkdirs()
+            var stopped: Throwable? = null
+            original = try {
+                copyUpload(uploadsHostDir, fileName, source, limitBytes, written) {
+                    try { check() } catch (t: Throwable) { stopped = t; throw t }
                 }
+            } catch (e: AttachmentTooLargeException) {
+                return ImageIngest.TooLarge
+            } catch (e: Exception) {
+                stopped?.let { throw it }
+                val free = runCatching { uploadsHostDir.usableSpace }.getOrNull()?.toString() ?: "unknown"
+                AppLogger.error(TAG, "[MediaSave] image upload failed error=${e.javaClass.simpleName} freeBytes=$free ${e.message.orEmpty()}")
+                return ImageIngest.Unsaved
             }
-        } catch (e: AttachmentTooLargeException) {
-            runCatching { original.delete() }
-            written.remove(original)
-            return ImageIngest.TooLarge
-        } catch (e: Exception) {
-            stopped?.let { throw it }
-            // The only copy of the original could not be written (a full
-            // disk): nothing of the image is kept, as when the media store
-            // refused it before.
-            val free = runCatching { uploadsHostDir.usableSpace }.getOrNull()?.toString() ?: "unknown"
-            AppLogger.error(TAG, "[MediaSave] failed path=uploads/$safeName error=${e.javaClass.simpleName} freeBytes=$free ${e.message.orEmpty()}")
-            runCatching { original.delete() }
-            written.remove(original)
-            return ImageIngest.Unsaved
-        }
-        stopped?.let { throw it }
+            safeName = original.name
         }
         val linuxPath = UploadedFileRef.LINUX_DIR + safeName
 
@@ -21916,8 +22075,8 @@ internal object ChatAttachmentIngest {
      * MediaStore original + uploads copy + model image / <user-attached-files>
      * entry. The Android I/O is a parameter — [openStream] (production:
      * contentResolver.openInputStream(uri)), [filesDir], [clockMs], [fileUri]
-     * (Uri.fromFile) — and the budget event + log run in [onBudgetMutated],
-     * at the same point.
+     * (Uri.fromFile). Ordinary sends report the result immediately; a queued
+     * send holds all notices until its batch is committed.
      */
     fun prepare(
         attachments: List<InputAttachment>,
@@ -21952,6 +22111,7 @@ internal object ChatAttachmentIngest {
         // restored by an edit is reused without it too, when its uri is
         // already a file in this session's uploads folder ([EditResendReuse]).
         reuseSource: EditResendReuse.Source? = null,
+        deferNotices: Boolean = false,
     ): PreparedAttachments {
         val unsaved = mutableListOf<String>()
         val tooLarge = mutableListOf<String>()
@@ -21969,30 +22129,12 @@ internal object ChatAttachmentIngest {
         // Raw image bytes still held for the message (an image the decoder
         // could not shrink is kept as it came).
         var imageBytesHeld = 0L
-        val imageParts = mutableListOf<LLMMessage.ImagePart>()
-        val imageUris = mutableListOf<Uri>()
-        // [FIX-261121-11] Parallel to imageUris: each image's original.
-        val imageOriginalUris = mutableListOf<Uri>()
-        val imageIngested = mutableListOf<ChatAttachmentIngest.IngestedImage>()
-        val imageNames = mutableListOf<String>()
+        // Keep each image with its original attachment slot until the byte budget is final.
+        val images = mutableListOf<IndexedValue<IngestedImage>>()
         val nonImageNames = mutableListOf<String>()
+        val nonImageInputIndices = mutableListOf<Int>()
         val nonImageUris = mutableListOf<Uri>()
-        // T150: separate buffers so the persisted mediaRefPartsJson is
-        // image-first, matching the on-screen UserAttachmentList ordering
-        // and `attachmentNames = imageNames + nonImageNames`. On restore,
-        // `loadSessionMessages` walks parts_json in array order — keeping
-        // the persisted order image-first means restoredAttachmentNames
-        // and restoredAttachmentUris also come out image-first/non-image-suffix.
-        val imageMediaRefPartsJson = mutableListOf<String>()
-        val imageUploadPaths = mutableListOf<String>()
-        // [T-android-image-downscale-parity] One entry per imageParts entry: the
-        // "downscaled from W×H" note, or null when the image was sent as-is.
-        val imageModelNotes = mutableListOf<String?>()
-        // T132: also write the resized bytes into the session's iSH-bound
-        // attachments dir (filesDir/minis-sessions/<sid>/attachments/uploads/),
-        // which is mounted at /var/minis/attachments/ inside iSH. This makes
-        // the same image accessible to the agent via shell tools (read_image
-        // / cat / file) and matches the iOS uploads-directory convention.
+        // Originals in uploads are mounted at /var/minis/attachments/uploads/ for the agent.
         val uploadsHostDir = java.io.File(
             filesDir,
             "minis-sessions/$sessionId/attachments/uploads",
@@ -22002,7 +22144,7 @@ internal object ChatAttachmentIngest {
         val reuseClaimed = mutableSetOf<java.io.File>()
         // Metadata captured per attachment for the <user-attached-files> XML.
         data class UploadMeta(val linuxPath: String, val size: Long, val modifiedIso: String)
-        val metas = mutableListOf<UploadMeta>()
+        val metas = linkedMapOf<Int, UploadMeta>()
         val nowMs = clockMs()
         val isoFormatter = java.text.SimpleDateFormat(
             "yyyy-MM-dd'T'HH:mm:ss'Z'",
@@ -22011,7 +22153,7 @@ internal object ChatAttachmentIngest {
         val nowStr = isoFormatter.format(java.util.Date(nowMs))
 
         try {
-        for (attachment in attachments) {
+        for ((inputIndex, attachment) in attachments.withIndex()) {
             if (attachment.isImage) {
                 // T209: the ORIGINAL image is what is stored (media store +
                 // uploads dir); only the LLM inference payload gets the
@@ -22094,30 +22236,18 @@ internal object ChatAttachmentIngest {
                         // part of its own ([FIX-261121-10]).
                         Log.w(TAG, "image cannot be decoded, attached as a file: ${attachment.fileName}")
                         nonImageNames.add(outcome.safeName)
+                        nonImageInputIndices.add(inputIndex)
                         nonImageUris.add(fileUri(outcome.file))
                         val path = UploadedFileRef.LINUX_DIR + outcome.safeName
-                        metas.add(UploadMeta(linuxPath = path, size = outcome.file.length(), modifiedIso = nowStr))
+                        metas[inputIndex] = UploadMeta(linuxPath = path, size = outcome.file.length(), modifiedIso = nowStr)
                         undecodable.add(attachment.fileName)
                         fileNotes.add(AttachmentLimits.undecodableImageNote(path))
                         continue
                     }
                 }
-                // [FIX-261121-11] The original is the uploads file; the tile
-                // shows the model's copy, full screen and edit open the original.
-                val rawSize = ingested.originalFile.length()
                 imageBytesHeld += ingested.imagePart.data.size
-                val linuxPath = ingested.linuxPath
-                if (linuxPath != null) {
-                    imageUploadPaths.add(linuxPath)
-                    metas.add(UploadMeta(linuxPath = linuxPath, size = rawSize, modifiedIso = nowStr))
-                }
-                imageParts.add(ingested.imagePart)
-                imageModelNotes.add(ingested.modelNote)
-                imageUris.add(fileUri(ingested.modelFile))
-                imageOriginalUris.add(fileUri(ingested.originalFile))
-                imageIngested.add(ingested)
-                imageNames.add(attachment.fileName)
-                imageMediaRefPartsJson.add(ingested.mediaRefPartJson)
+                images.add(IndexedValue(inputIndex, ingested))
+                metas[inputIndex] = UploadMeta(ingested.linuxPath, ingested.originalFile.length(), nowStr)
                 continue
             }
 
@@ -22155,34 +22285,29 @@ internal object ChatAttachmentIngest {
             val reused = EditResendReuse.resolve(attachment, uploadsHostDir, sessionsRoot, sessionId, reuseSource, reuseClaimed)
             if (reused != null) {
                 nonImageNames.add(reused.original.name)
+                nonImageInputIndices.add(inputIndex)
                 nonImageUris.add(fileUri(reused.original))
-                metas.add(UploadMeta(linuxPath = UploadedFileRef.LINUX_DIR + reused.original.name, size = reused.original.length(), modifiedIso = nowStr))
+                metas[inputIndex] = UploadMeta(UploadedFileRef.LINUX_DIR + reused.original.name, reused.original.length(), nowStr)
                 continue
             }
-            val safeName = uniqueUploadFileName(uploadsHostDir, attachment.fileName)
-            val dest = java.io.File(uploadsHostDir, safeName)
-            written.add(dest)
-            val uploadOk = try {
-                openStream(attachment)?.use { input ->
-                    dest.outputStream().use { output ->
-                        GuardedInputStream(input, AttachmentLimits.MAX_DOCUMENT_BYTES, check).copyTo(output, 64 * 1024)
-                    }
-                } != null
+            val dest = try {
+                openStream(attachment)?.let { source ->
+                    copyUpload(uploadsHostDir, attachment.fileName, source, AttachmentLimits.MAX_DOCUMENT_BYTES, written, check)
+                }
             } catch (e: AttachmentTooLargeException) {
                 Log.w(TAG, "attachment too large, left out: ${attachment.fileName}")
-                runCatching { dest.delete() }
                 tooLarge.add(attachment.fileName)
                 continue
             } catch (e: Exception) {
                 aborted?.let { throw it }
                 Log.w(TAG, "non-image upload write failed for ${attachment.fileName}: ${e.message}")
-                runCatching { dest.delete() }
-                false
+                null
             }
-            if (!uploadOk) {
+            if (dest == null) {
                 unsaved.add(attachment.fileName)
                 continue
             }
+            val safeName = dest.name
 
             // [FIX-261121-07] (#593) One copy, as on iOS: the uploads file is
             // also what the chat's file card opens. Until then it was copied a
@@ -22195,11 +22320,13 @@ internal object ChatAttachmentIngest {
             // which is what that line carries. Messages stored before keep
             // their mediaRef part and are read as before.
             nonImageNames.add(safeName)
+            nonImageInputIndices.add(inputIndex)
             nonImageUris.add(fileUri(dest))
 
             val linuxPath = "/var/minis/attachments/uploads/$safeName"
-            metas.add(UploadMeta(linuxPath = linuxPath, size = dest.length(), modifiedIso = nowStr))
+            metas[inputIndex] = UploadMeta(linuxPath = linuxPath, size = dest.length(), modifiedIso = nowStr)
         }
+        check() // Includes sources that returned null or failed while Stop was pending.
         } catch (t: Throwable) {
             // [FIX-261121-01] Stopped half way (the chat was left, the user
             // pressed Stop): nothing of this call stays on disk. The message
@@ -22212,62 +22339,34 @@ internal object ChatAttachmentIngest {
             throw t
         }
 
-        // T-imgsize: byte-level budget enforcement. The downscaleForModel pass
-        // above caps *resolution* at 2000px but does nothing for the JPEG byte
-        // size when the source is a 12-megapixel photo — Anthropic 413s once
-        // cumulative inline image payload crosses ~30MB. ImageBudget walks
-        // every image part, re-encodes oversize ones via the quality ladder,
-        // and drops the tail when cumulative bytes would exceed 20MB. Result
-        // is surfaced to the UI through _imageBudgetEvent so the Snackbar can
-        // tell the user we touched their attachments.
-        if (imageParts.isNotEmpty()) {
-            val budgetResult = ImageBudget.applyMessageBudget(imageParts.map { it.data })
-            // budgetResult.keptBytes.size <= imageParts.size; tail-drop the
-            // parallel image-only lists symmetrically. Re-encoded bytes always
-            // come out as JPEG so flip the mimeType on any part whose bytes
-            // changed size (cheap proxy — never a false positive that hurts
-            // semantics because the byte stream itself is the JPEG header).
-            val newImageParts = budgetResult.keptBytes.mapIndexed { idx, kept ->
-                val orig = imageParts[idx]
-                if (kept === orig.data) orig
-                else LLMMessage.ImagePart(kept, "image/jpeg", linuxPath = orig.linuxPath)
-            }
-            val newSize = newImageParts.size
-            // [FIX-261121-11] The stored model copy must be the bytes this
-            // message sends, so a rebuild resends them unchanged: an image the
-            // ladder re-encoded is written again (and its part relabelled),
-            // and the copies of the dropped tail go - the originals stay in
-            // uploads, named in <user-attached-files>, as they always did.
-            newImageParts.forEachIndexed { idx, part ->
-                if (part === imageParts[idx]) return@forEachIndexed
-                val ing = imageIngested[idx]
-                if (ChatAttachmentIngest.writeModelCopy(ing.modelFile, part.data)) {
-                    val ref = com.openminis.app.data.model.MediaRef(
-                        id = ing.ref.id,
-                        relativePath = ing.ref.relativePath,
-                        mimeType = part.mimeType,
-                        originalFileName = ing.ref.originalFileName,
-                    )
-                    imageMediaRefPartsJson[idx] = ChatAttachmentIngest.modelCopyPartJson(ref, ing.linuxPath ?: "", ing.downscaled)
-                } else {
-                    Log.w(TAG, "model copy not rewritten after the byte budget; a rebuild sends the earlier copy")
+        // A smaller image may fit after a larger one was skipped. Project everything,
+        // including model-copy rewrites and queue ownership, through the same positions.
+        val budget = ImageBudget.applyMessageBudget(images.map { it.value.imagePart.data })
+        val kept = budget.keptIndices.map { images[it] }
+        if (budget.droppedCount > 0) {
+            val keptIndices = budget.keptIndices.toSet()
+            images.forEachIndexed { index, (inputIndex, image) ->
+                if (index in keptIndices) return@forEachIndexed
+                metas.remove(inputIndex)
+                // An edit can reuse just the original or both files. Only remove our writes.
+                for (file in listOf(image.originalFile, image.modelFile)) {
+                    if (written.remove(file)) runCatching { file.delete() }
                 }
             }
-            for (idx in newSize until imageIngested.size) {
-                // [FIX-261122-03] A reused copy is not this send's to remove.
-                if (imageIngested[idx].reusedModelCopy) continue
-                runCatching { imageIngested[idx].modelFile.delete() }
-            }
-            imageParts.clear()
-            imageParts.addAll(newImageParts)
-            while (imageUris.size > newSize) imageUris.removeAt(imageUris.size - 1)
-            while (imageOriginalUris.size > newSize) imageOriginalUris.removeAt(imageOriginalUris.size - 1)
-            while (imageNames.size > newSize) imageNames.removeAt(imageNames.size - 1)
-            while (imageMediaRefPartsJson.size > newSize) imageMediaRefPartsJson.removeAt(imageMediaRefPartsJson.size - 1)
-            while (imageUploadPaths.size > newSize) imageUploadPaths.removeAt(imageUploadPaths.size - 1)
-            while (imageModelNotes.size > newSize) imageModelNotes.removeAt(imageModelNotes.size - 1)
-            if (budgetResult.mutated) {
-                onBudgetMutated(budgetResult)
+        }
+        val imageParts = kept.mapIndexed { index, (_, image) ->
+            val bytes = budget.keptBytes[index]
+            if (bytes === image.imagePart.data) image.imagePart
+            else image.imagePart.copy(data = bytes, mimeType = "image/jpeg")
+        }
+        val imageMediaRefPartsJson = kept.mapIndexed { index, (_, image) ->
+            val part = imageParts[index]
+            if (part === image.imagePart) return@mapIndexed image.mediaRefPartJson
+            if (writeModelCopy(image.modelFile, part.data)) {
+                modelCopyPartJson(image.ref.copy(mimeType = part.mimeType), image.linuxPath, image.downscaled)
+            } else {
+                Log.w(TAG, "model copy not rewritten after the byte budget; a rebuild sends the earlier copy")
+                image.mediaRefPartJson
             }
         }
 
@@ -22277,7 +22376,7 @@ internal object ChatAttachmentIngest {
         // it can resolve via shell tools when content is needed.
         val xml = if (metas.isEmpty()) null else buildString {
             append("<user-attached-files>\n")
-            for (m in metas) {
+            for (m in metas.values) {
                 append("  <file path=\"")
                 append(m.linuxPath)
                 append("\" url=\"")
@@ -22298,23 +22397,30 @@ internal object ChatAttachmentIngest {
             append("</user-attached-files>")
         }
 
-        if (unsaved.isNotEmpty()) onUnsaved(unsaved)
-        if (tooLarge.isNotEmpty()) onTooLarge(tooLarge)
-        if (undecodable.isNotEmpty()) onUndecodableImages(undecodable)
+        val notify: () -> Unit = {
+            if (budget.mutated) onBudgetMutated(budget)
+            if (unsaved.isNotEmpty()) onUnsaved(unsaved)
+            if (tooLarge.isNotEmpty()) onTooLarge(tooLarge)
+            if (undecodable.isNotEmpty()) onUndecodableImages(undecodable)
+        }
 
         // Order matches UserAttachmentList convention: images first, then files.
         return PreparedAttachments(
             imageParts = imageParts,
-            imageUris = imageUris,
-            imageOriginalUris = imageOriginalUris,
-            attachmentNames = imageNames + nonImageNames,
+            imageUris = kept.map { fileUri(it.value.modelFile) },
+            imageOriginalUris = kept.map { fileUri(it.value.originalFile) },
+            attachmentNames = kept.map { attachments[it.index].fileName } + nonImageNames,
+            attachmentInputIndices = kept.map { it.index } + nonImageInputIndices,
+            writtenFiles = written,
             // [FIX-261121-10] Images only: a file has no part.
             mediaRefPartsJson = imageMediaRefPartsJson,
-            imageUploadPaths = imageUploadPaths,
-            imageModelNotes = imageModelNotes,
+            imageUploadPaths = kept.map { it.value.linuxPath },
+            imageModelNotes = kept.map { it.value.modelNote },
             attachedFilesXml = xml,
             nonImageUris = nonImageUris,
-        )
+        ).also { prepared ->
+            if (deferNotices) prepared.deferNotices(notify) else notify()
+        }
     }
 
     /**
@@ -22330,22 +22436,34 @@ internal object ChatAttachmentIngest {
         mediaStore: com.openminis.app.data.storage.MediaStore,
         fileUri: (java.io.File) -> Uri,
     ): PastedParts? {
-        val (chunks, consumed) = splitPastePlaceholders(text, buffer())
-        if (consumed.isEmpty()) return null
-        val byId = buffer().associateBy { it.id }
+        val snapshot = buffer()
+        if (snapshot.isEmpty()) return null
+        return pastedParts(PastePlan.split(listOf(text), listOf(snapshot)), sessionId, mediaStore, fileUri)
+    }
+
+    fun pastedParts(
+        plan: PastePlan,
+        sessionId: String,
+        mediaStore: com.openminis.app.data.storage.MediaStore,
+        fileUri: (java.io.File) -> Uri,
+    ): PastedParts? {
+        if (plan.occurrences.isEmpty()) return null
 
         val parts = mutableListOf<String>()
         val model = StringBuilder()
         val names = mutableListOf<String>()
         val uris = mutableListOf<Uri>()
-        for (chunk in chunks) {
+        val savedMarkers = mutableListOf<Int>()
+        var markerIndex = 0
+        for (chunk in plan.chunks) {
             when (chunk) {
                 is PasteChunk.Text -> {
                     parts.add("""{"type":"text","value":${ChatPartsJson.escapeJson(chunk.value)}}""")
                     model.append(chunk.value)
                 }
                 is PasteChunk.Pasted -> {
-                    val entry = byId[chunk.id] ?: continue
+                    val ordinal = markerIndex++
+                    val entry = plan.occurrences[ordinal]
                     val ref = try {
                         mediaStore.saveMedia(
                             data = entry.text.toByteArray(Charsets.UTF_8),
@@ -22367,6 +22485,7 @@ internal object ChatAttachmentIngest {
                         continue
                     }
                     parts.add(ChatPartsJson.buildMediaRefPartJson(ref))
+                    savedMarkers.add(ordinal)
                     model.append(entry.text)
                     names.add(ref.originalFileName ?: PastedMedia.fileNameFor(chunk.id))
                     uris.add(fileUri(java.io.File(mediaStore.mediaBaseDir, ref.relativePath)))
@@ -22375,14 +22494,13 @@ internal object ChatAttachmentIngest {
         }
         AppLogger.info(
             TAG,
-            "[Paste] ${consumed.size} placeholder(s) -> mediaRef: " +
-                "${text.length} chars in bubble, ${model.length} chars to model",
+            "[Paste] ${plan.occurrences.size} placeholder(s), ${model.length} chars to model",
         )
-        return PastedParts(parts, model.toString(), names, uris, consumed)
+        return PastedParts(parts, model.toString(), names, uris, plan, savedMarkers)
     }
 
     /** A queued batch's model parts (texts, then images, then the XML) and its joined text. */
-    class QueuedTurn(val parts: MutableList<AgentContentPart>, val text: String)
+    class QueuedTurn(val parts: MutableList<AgentContentPart>, val text: String, val bodyPartCount: Int)
 
     /**
      * [T-ctx-builder] The combined user turn of a queued batch, moved from
@@ -22400,11 +22518,12 @@ internal object ChatAttachmentIngest {
                 combinedParts.add(AgentContentPart.Text(text))
             }
         }
+        val bodyPartCount = combinedParts.size
         prepared.imageParts.forEachIndexed { idx, part ->
             addModelImage(combinedParts, part, prepared.imageUploadPaths.getOrNull(idx), prepared.imageModelNotes.getOrNull(idx), visionPlaceholderFor)
         }
         prepared.attachedFilesXml?.let { combinedParts.add(AgentContentPart.Text(it)) }
-        return QueuedTurn(combinedParts, combinedText.toString())
+        return QueuedTurn(combinedParts, combinedText.toString(), bodyPartCount)
     }
 
     /**
@@ -22420,18 +22539,12 @@ internal object ChatAttachmentIngest {
         combinedParts: List<AgentContentPart>,
         interruptReminder: String?,
         dbMessageId: String?,
+        bodyPartCount: Int? = null,
     ): LLMMessage {
         val body = pastedModelText?.let { modelText ->
-                    // Replace the whole LEADING RUN of text parts with the one
-                    // expanded body, then keep everything after it.
-                    //
-                    // Not "index 0": each queued prompt contributes its own text
-                    // part, and combinedText joined them with blank lines —
-                    // modelText is the expansion of that join, so it stands
-                    // for all of them. The image and <user-attached-files> parts
-                    // that follow must survive untouched.
-                    val bodyCount = combinedParts.takeWhile { it is AgentContentPart.Text }.size
-                    listOf(AgentContentPart.Text(modelText)) + combinedParts.drop(bodyCount)
+            // XML inventories and image notes are Text parts too. Only expand captions.
+            val count = requireNotNull(bodyPartCount) { "Pasted queue history needs the original body span" }
+            listOf(AgentContentPart.Text(modelText)) + combinedParts.drop(count)
         } ?: combinedParts
         return LLMMessage(
                 role = LLMMessage.Role.USER,

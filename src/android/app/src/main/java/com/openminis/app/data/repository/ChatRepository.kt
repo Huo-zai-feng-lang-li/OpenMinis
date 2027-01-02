@@ -32,13 +32,28 @@ class ChatRepository(internal val dao: ChatDao) {
         // keeps its original's). Ignored for a child session.
         category: String? = null,
         categorySource: String? = null,
+    ): ChatSessionEntity = newSession(
+        modelId, title, memoryEnabled,
+        category = category, categorySource = categorySource,
+        parentSessionId = parentSessionId, parentToolUseId = parentToolUseId,
+    ).also { dao.insertSession(it) }
+
+    /** Reserve an identity for a branch before copying files, without publishing a session. */
+    internal fun newSession(
+        modelId: String,
+        title: String?,
+        memoryEnabled: Boolean,
+        category: String?,
+        categorySource: String?,
+        parentSessionId: String? = null,
+        parentToolUseId: String? = null,
     ): ChatSessionEntity {
         val now = System.currentTimeMillis()
         // [FEAT-261113-06] A sub agent's session is `agent` by rule: decided
         // by the parent link alone, not by the title and with no model call.
         val isChild = parentSessionId != null
         val icon = if (isChild) com.openminis.app.data.SessionCategoryCatalog.AGENT else category?.takeIf { it.isNotEmpty() }
-        val session = ChatSessionEntity(
+        return ChatSessionEntity(
             id = UUID.randomUUID().toString(),
             title = title,
             modelId = modelId,
@@ -56,8 +71,6 @@ class ChatRepository(internal val dao: ChatDao) {
                     .takeIf { it != com.openminis.app.data.CategorySource.RULE }
             },
         )
-        dao.insertSession(session)
-        return session
     }
 
     suspend fun getSession(id: String): ChatSessionEntity? = dao.getSession(id)
@@ -629,8 +642,8 @@ class ChatRepository(internal val dao: ChatDao) {
         modelSnapshot: ModelAttributionSnapshot? = null,
         // [FIX-261029-09] A user prompt's send time (MessageEntity.sentTime).
         sentTime: String? = null,
+        replaceFrom: Int? = null,
     ): MessageEntity {
-        val sortOrder = dao.nextSortOrder(sessionId)
         val now = System.currentTimeMillis()
         // Cap the body so a runaway tool_result (e.g. a 13 MB browser_use
         // dump — Issue #17) cannot land an oversize blob into a Room row
@@ -650,7 +663,7 @@ class ChatRepository(internal val dao: ChatDao) {
             partsJson = capped,
             createdAt = now,
             tokenUsage = tokenUsage,
-            sortOrder = sortOrder,
+            sortOrder = 0, // Assigned by appendAndTouch inside the transaction.
             reasoningContent = reasoningContent,
             modelId = modelSnapshot?.modelId,
             modelDisplayName = modelSnapshot?.displayName,
@@ -658,26 +671,12 @@ class ChatRepository(internal val dao: ChatDao) {
             providerInstanceId = modelSnapshot?.providerInstanceId,
             sentTime = sentTime,
         )
-        dao.insertMessage(message)
-        // [T-android-preview-flicker-toolresult] Only overwrite the preview
-        // when this row actually yields one. A tool-result row is
-        // `[{"type":"toolResult",…}]`, a shape extractTextPreview does not
-        // summarize (it handles text / mediaRef / toolUse), so it returns
-        // null — and writing that null blanked the column, flipping the
-        // session list to "No messages yet" the instant a tool finished. The
-        // live preview pushed before the tool ran had just put the tool title
-        // there, so a multi-tool run visibly oscillated between the title and
-        // the empty state on every tool boundary.
-        //
-        // The row's own timestamp is still worth recording: it is what keeps
-        // the session sorted as recently-active while a long tool chain runs.
-        val preview = extractTextPreview(capped)
-        if (preview != null) {
-            dao.updateLastMessage(sessionId, preview, now)
-        } else {
-            dao.touchSession(sessionId, now)
+        // A tool-result-only row touches the time without erasing the live preview.
+        return dao.appendAndTouch(message, extractTextPreview(capped), replaceFrom).also {
+            // An edit replaces everything from its row on. Any summary whose window
+            // reached into that tail now describes messages that no longer exist.
+            if (replaceFrom != null) dao.deleteCompactMarkersFrom(message.sessionId, replaceFrom)
         }
-        return message
     }
 
     /**
@@ -695,7 +694,12 @@ class ChatRepository(internal val dao: ChatDao) {
      * payload yields no preview (avoids overwriting a good preview with null).
      */
     suspend fun updateSessionPreview(sessionId: String, partsJson: String) {
-        val preview = extractTextPreview(partsJson) ?: return
+        val preview = extractTextPreview(partsJson)
+        // [T-android-delete-last-bubble] An empty remainder means the session has
+        // no messages left. Clearing the preview is the point here; returning on
+        // null kept the deleted text in the session list. A non-empty payload that
+        // yields no text still leaves the previous preview alone.
+        if (preview == null && partsJson != "[]") return
         dao.updateLastMessage(sessionId, preview, System.currentTimeMillis())
     }
 

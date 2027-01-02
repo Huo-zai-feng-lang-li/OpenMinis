@@ -19,6 +19,7 @@ import com.openminis.app.sandbox.NativeOffloadHandler
 import com.openminis.app.sandbox.NativeOffloadRequest
 import com.openminis.app.sandbox.NativeOffloadResult
 import com.openminis.app.sandbox.PRootKernel
+import com.openminis.app.service.SessionActivityTracker
 import com.openminis.app.shizuku.MinisShellClient
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -330,7 +331,7 @@ Common flags: --compact / -q / --quiet.
                     "${IDLE_FRAME_LIMIT_MS / 60_000} min are swept automatically).",
             )
         }
-        return MinisAgentDisplayManager.create(
+        val result = MinisAgentDisplayManager.create(
             context,
             width = args.getInt("w", "width"),
             height = args.getInt("h", "height"),
@@ -342,6 +343,10 @@ Common flags: --compact / -q / --quiet.
             // then auto-closes via the manager's change listener).
             ownerSession = ownerSession,
         )
+        if (ownerSession == null && result is VdCreateResult.Ok) {
+            SessionActivityTracker.onVirtualDisplayCreated()
+        }
+        return result
     }
 
     /**

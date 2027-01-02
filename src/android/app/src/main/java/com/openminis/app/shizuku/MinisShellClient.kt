@@ -40,8 +40,10 @@ import android.content.ComponentName
 import android.content.ServiceConnection
 import android.os.Bundle
 import android.os.IBinder
+import android.os.RemoteException
 import android.view.Surface
 import com.openminis.app.BuildConfig
+import com.openminis.app.display.MinisAgentDisplayManager
 import com.openminis.app.logging.AppLogger
 import com.openminis.app.offload.ShizukuManager
 import rikka.shizuku.Shizuku
@@ -68,9 +70,10 @@ object MinisShellClient {
     private var shell: IMinisShell? = null
     @Volatile
     private var lastError: String? = null
+    // Serialize bind attempts, but never hold the callback lock while waiting for the latch.
+    private val bindLock = Any()
     private val lock = Any()
     private var connection: ServiceConnection? = null
-    private var started = false
 
     /**
      * True when a live [IMinisShell] binder is in hand (or can be reached
@@ -96,7 +99,7 @@ object MinisShellClient {
      * Shizuku's onServiceConnected (first start spawns the helper
      * process: slow). Returns the interface or null (see [lastError]).
      */
-    fun ensureShell(timeoutMs: Long = 10_000): IMinisShell? = synchronized(lock) {
+    fun ensureShell(timeoutMs: Long = 10_000): IMinisShell? = synchronized(bindLock) {
         shell?.let {
             lastError = null
             return@synchronized it
@@ -114,35 +117,47 @@ object MinisShellClient {
         val args = userServiceArgs()
         val latch = CountDownLatch(1)
         val conn = object : ServiceConnection {
-            override fun onServiceConnected(name: ComponentName?, service: IBinder) {
+            private var boundHost: IMinisShell? = null
+
+            private fun disconnected(host: IMinisShell) {
                 synchronized(lock) {
-                    shell = IMinisShell.Stub.asInterface(service)
-                    service.linkToDeath(
-                        object : IBinder.DeathRecipient {
-                            override fun binderDied() {
-                                synchronized(lock) {
-                                    shell = null
-                                    lastError = "shell-host binder died"
-                                }
-                            }
-                        },
-                        0,
-                    )
-                    lastError = null
+                    if (boundHost === host) boundHost = null
+                    // An old death recipient must not clear a newer connection.
+                    if (shell === host) {
+                        shell = null
+                        lastError = "shell-host disconnected"
+                    }
                 }
-                latch.countDown()
+                MinisAgentDisplayManager.onShellDisconnected(host)
+            }
+
+            override fun onServiceConnected(name: ComponentName?, service: IBinder) {
+                try {
+                    val host = IMinisShell.Stub.asInterface(service) ?: return
+                    synchronized(lock) {
+                        if (connection !== this) return
+                        service.linkToDeath(object : IBinder.DeathRecipient {
+                            override fun binderDied() = disconnected(host)
+                        }, 0)
+                        boundHost = host
+                        shell = host
+                        lastError = null
+                    }
+                } catch (e: RemoteException) {
+                    AppLogger.warning(TAG, "shell host died during bind: ${e.message}")
+                } finally {
+                    latch.countDown()
+                }
             }
 
             override fun onServiceDisconnected(name: ComponentName?) {
-                synchronized(lock) { shell = null }
+                synchronized(lock) { boundHost }?.let(::disconnected)
             }
         }
-        connection = conn
-        val ok = runCatching {
-            Shizuku.bindUserService(args, conn)
-        }.isSuccess
-        if (!ok) {
-            lastError = "Shizuku.bindUserService failed: ${runCatching { Shizuku.bindUserService(args, conn) }.exceptionOrNull()?.message}"
+        synchronized(lock) { connection = conn }
+        val failure = runCatching { Shizuku.bindUserService(args, conn) }.exceptionOrNull()
+        if (failure != null) {
+            lastError = "Shizuku.bindUserService failed: ${failure.message}"
             AppLogger.warning(TAG, "bindUserService failed: ${lastError}")
             return@synchronized null
         }
@@ -157,7 +172,6 @@ object MinisShellClient {
             AppLogger.warning(TAG, msg)
             return@synchronized null
         }
-        started = true
         val identity = runCatching { result.identity() }.getOrNull()
         AppLogger.info(
             TAG,
@@ -168,8 +182,9 @@ object MinisShellClient {
 
     // ── display surface (each: -1 / false / null when unreachable) ───────
 
-    fun createDisplay(surface: Surface, width: Int, height: Int, dpi: Int): Int {
-        val s = ensureShell() ?: return -1
+    internal fun isCurrentHost(host: IMinisShell): Boolean = shell === host && host.asBinder().isBinderAlive
+
+    internal fun createDisplay(s: IMinisShell, surface: Surface, width: Int, height: Int, dpi: Int): Int {
         val id = runCatching { s.createDisplay(surface, width, height, dpi) }
             .onFailure { lastError = "createDisplay binder call failed: ${it.message}" }
             .getOrDefault(-1)
@@ -183,10 +198,9 @@ object MinisShellClient {
         return id
     }
 
-    fun releaseDisplay(displayId: Int) {
-        // Release can be called after the UI process outlived a binder death;
-        // a short bind is worth it here (leaking a whole display is worse).
-        val s = ensureShell(timeoutMs = 1_000) ?: return
+    internal fun releaseDisplay(s: IMinisShell, displayId: Int) {
+        // Never rebind on release: another host may already own this recycled id.
+        if (!s.asBinder().isBinderAlive) return
         runCatching { s.releaseDisplay(displayId) }
             .onFailure { AppLogger.warning(TAG, "releaseDisplay($displayId) failed: ${it.message}") }
     }
@@ -331,8 +345,7 @@ object MinisShellClient {
      * Null when the helper is unreachable, the AIDL method is missing
      * (HOST_VERSION < 5) or the ROM hides the field from shell uid too.
      */
-    fun displayGroupId(displayId: Int): Int? {
-        val s = shell ?: return null
+    internal fun displayGroupId(s: IMinisShell, displayId: Int): Int? {
         return runCatching { s.displayGroupId(displayId) }
             .onFailure { AppLogger.warning(TAG, "displayGroupId($displayId) binder call failed: ${it.message}") }
             .getOrNull()
@@ -388,7 +401,6 @@ object MinisShellClient {
             }
             shell = null
             connection = null
-            started = false
         }
     }
 

@@ -1387,6 +1387,13 @@
         <item quantity="one">This message and everything after it will be deleted. %d message in total. This cannot be undone.</item>
         <item quantity="other">This message and everything after it will be deleted. %d messages in total. This cannot be undone.</item>
     </plurals>
+    <string name="chat_delete_group_body">Delete the entire group (%1$d), including “%2$s”, and everything after it? Total messages to delete: %3$d. This cannot be undone.</string>
+    <string name="chat_retry_group_body">Retry the entire group (%1$d), including “%2$s”? There are %3$d messages from the start of the group to the end. The group will be kept. Later messages to delete: %4$d. This cannot be undone.</string>
+    <string name="chat_cut_callback_note">Agent reports and follow-ups in the same group are handled together.</string>
+    <string name="chat_cut_attachment">Attachment</string>
+    <string name="queued_withdraw_message">Withdraw queued message</string>
+    <string name="queued_withdraw_locked">Already sending — can’t withdraw this message.</string>
+    <string name="read_aloud_blocked_by_recording">Stop recording before reading aloud.</string>
     <string name="chat_longpress_compact_above">Compact Above</string>
     <string name="chat_compact_above_dialog_body">Messages above this point will be compacted into a summary. You can undo it later from the info button on the divider.</string>
     <string name="chat_compact_above_confirm">Compact</string>
@@ -2487,6 +2494,8 @@
     <string name="response_idle_timeout_seconds_field">Seconds (30–3600)</string>
     <string name="session_duplicate_suffix">Copy</string>
     <string name="session_fork_suffix">Branch</string>
+    <string name="session_fork_attachment_failed">This chat contains attachments that cannot be safely copied, so the branch was not created. Remove them and try again.</string>
+    <string name="session_fork_failed_generic">Could not create the branch. Nothing was changed.</string>
     <string name="storage_overview_orphaned">Orphaned Session Files</string>
     <string name="storage_orphan_clean_button">Clean Up Orphaned Session Files</string>
     <string name="storage_orphan_confirm_title">Clean Up Orphaned Session Files?</string>

@@ -231,7 +231,6 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.compose.ui.platform.LocalFocusManager
@@ -627,6 +626,7 @@ fun ChatScreen(
     // read; the ViewModel keeps it for the classic renderer only.
     val hasOlderMessages by viewModel.hasOlderMessages.collectAsState()
     val isStreaming by viewModel.isStreaming.collectAsState()
+    val lockedQueuedPromptIds by viewModel.lockedQueuedPromptIds.collectAsState()
     // [T-android-jankdiag] Tag frame summaries with "a reply is streaming".
     LaunchedEffect(isStreaming) { com.openminis.app.diagnostics.JankDiag.setStreaming(isStreaming) }
     // [T-android-jankdiag] A chat opens inside the sessions route on a phone: name it.
@@ -833,12 +833,18 @@ fun ChatScreen(
     // re-binds it — that is the intended "capsule follows the session"
     // behavior.
     val lastVdActiveSession = remember { mutableStateOf<String?>(null) }
-    androidx.compose.runtime.LaunchedEffect(sessionId) {
-        if (lastVdActiveSession.value == sessionId) return@LaunchedEffect
-        lastVdActiveSession.value = sessionId
+    // [T-vd-draft-session] A first send promotes a draft key to the real
+    // session id. The display registry and android-vd-cli already use the
+    // persisted id, so binding the capsule to the draft key never matched:
+    // the first screen of a brand-new chat stayed invisible. rememberPersistedId
+    // re-resolves on promotion and re-runs this effect.
+    val vdSessionId = com.openminis.app.ui.chat.ChatViewModelStore.rememberPersistedId(sessionId)
+    androidx.compose.runtime.LaunchedEffect(vdSessionId) {
+        if (lastVdActiveSession.value == vdSessionId) return@LaunchedEffect
+        lastVdActiveSession.value = vdSessionId
         // setCurrentSession is main-thread safe (it posts the capsule
         // refresh via Handler); no IO hop needed and nothing can throw.
-        com.openminis.app.display.MinisAgentDisplayManager.setCurrentSession(sessionId)
+        com.openminis.app.display.MinisAgentDisplayManager.setCurrentSession(vdSessionId)
     }
 
     // Drain any pending Move-to transfer when entering this session — the
@@ -874,6 +880,14 @@ fun ChatScreen(
     var inputFieldValue by remember {
         mutableStateOf(androidx.compose.ui.text.input.TextFieldValue(""))
     }
+    val dictation = remember(sessionId, viewModel, context) {
+        ComposerDictation(context, viewModel.inputText) { result ->
+            inputFieldValue = result
+            viewModel.setInputText(result.text)
+            viewModel.updateSlashMenuState(result.text)
+            viewModel.updateMentionMenuState(text = result.text, caret = result.selection.end)
+        }
+    }
     // [T-1.77-composer-fullscreen] The full-screen editor shares the very same
     // TextFieldValue as the composer, so there is nothing to sync on open or
     // close — typing in either place IS typing in the other.
@@ -903,6 +917,8 @@ fun ChatScreen(
     var followLastGrowMs by remember { mutableStateOf(0L) }
     androidx.compose.runtime.LaunchedEffect(inputText) {
         if (inputFieldValue.text != inputText) {
+            // Never overwrite an edit made by another surface with a late transcript.
+            dictation.cancel()
             // [T-android-slash-menu-align-ios-prepend] Honor a one-shot caret
             // override from the slash flow (prepend "/ " → caret 1; insert
             // "/<skill> " → caret after the prefix). Read-and-clear so it
@@ -1006,15 +1022,9 @@ fun ChatScreen(
     // backing state without needing fragile scope wiring.
     var showMoveSheet by remember { mutableStateOf(false) }
     var showClearChatDialog by remember { mutableStateOf(false) }
-    // [T-android-delete-from-here] Id of the message a pending "Delete From
-    // Here" would cut at, or null when no confirmation is open. Holding the
-    // id (rather than a boolean plus a separate field) keeps the dialog and
-    // its target impossible to desynchronize.
-    var deleteFromHereTargetId by remember { mutableStateOf<String?>(null) }
-    // [T-android-compact-above] Id of the message a pending "Compact Above"
-    // would summarize up to, or null when no confirmation is open. Same
-    // id-as-state shape as deleteFromHereTargetId above.
-    var compactAboveTargetId by remember { mutableStateOf<String?>(null) }
+    // A confirmation belongs to this session and one immutable, full-list snapshot.
+    var pendingCut by remember(sessionId) { mutableStateOf<UserBubbleCut?>(null) }
+    var compactAboveTargetId by remember(sessionId) { mutableStateOf<String?>(null) }
     // [T-new-chat-menu-entry] Confirmation gate for "New Chat" while the
     // current session is still streaming — stopping the running task needs
     // an explicit confirm; idle sessions skip the dialog entirely.
@@ -1662,32 +1672,7 @@ fun ChatScreen(
         // "back" direction — is what produced the wrong anchor in the previous
         // implementation.
         val topKey = visible.minByOrNull { it.index }?.key as? String
-        // Map the top row back to its position in `messages`. Row keys are
-        // "<kind>:<messageId>[:extra]", and some kinds append their own suffix
-        // after the id (e.g. "mdblock:<id>:text_<id>_0:1"), so the id is the
-        // segment between the FIRST and SECOND colon — not everything after the
-        // first one.
-        val topMessageId = topKey
-            ?.split(':')
-            ?.getOrNull(1)
-            ?.takeIf { it.isNotEmpty() }
-        // `messages` is a TAIL WINDOW (ChatViewModel.uiMessages + loadOlderMessages),
-        // so the visible top row can belong to a message that is not loaded yet.
-        // The top of the viewport is the OLDEST content on screen, so when it
-        // resolves to nothing the user is at/above the start of the window —
-        // anchor on the oldest loaded message (index 0) and let the walk proceed
-        // from there.
-        val topMsgIdx = topMessageId
-            ?.let { id -> messages.indexOfFirst { it.id == id } }
-            ?.takeIf { it >= 0 }
-            ?: 0
-        // The current turn's anchor = nearest user message AT OR ABOVE the top
-        // row (searching backwards through the conversation).
-        // [T-android-fab-up-target] Same predicate as `userIds` above — an
-        // anchor that is not in that list makes `userIds.indexOf(walkFrom)`
-        // return -1, and the walk then starts from the wrong end entirely.
-        val currentAnchor = messages.take(topMsgIdx + 1).lastOrNull { it.rendersAsUserBubble() }?.id
-            ?: userIds.first()
+        val currentAnchor = userAnchorForRowKey(topKey, messages) ?: userIds.first()
         // Decide the target — the rule from iOS `scrollToPreviousUserTurn`: if
         // the viewport is already at the anchor we last jumped to (the user has
         // seen this turn's start), step to the previous turn; otherwise land on
@@ -1979,6 +1964,7 @@ fun ChatScreen(
     }
 
     val performSendOrEnqueueNow: (String) -> Unit = handler@{ rawText ->
+        if (dictation.active) return@handler
         if (viewModel.tryExecuteInputAsSlashCommand(rawText)) {
             viewModel.setInputText("")
             releaseComposerAfterSend()
@@ -4975,6 +4961,19 @@ fun ChatScreen(
                         com.openminis.app.ui.chat.search.ChatSearchRowScope(chatSearch, item.key) {
                         when (item) {
                             is FlatChatItem.UserBubble -> {
+                                // Only a whole, independently persisted bubble can be edited.
+                                // The UI tail window can hide another member of the same row.
+                                val editable = remember(messages, item.message, isStreaming) {
+                                    !isStreaming && canEditUserBubble(item.message, viewModel.messages.value)
+                                }
+                                val canCut = !isStreaming && !item.message.isQueued
+                                val requestCut: (Boolean) -> Unit = { retry ->
+                                    safeMutate {
+                                        if (!viewModel.isStreaming.value) {
+                                            pendingCut = userBubbleCut(item.message, viewModel.messages.value, retry)
+                                        }
+                                    }
+                                }
                                 // User bubbles intentionally don't register
                                 // MinisTextKit shards — long-press on a user
                                 // bubble shows its own action menu (Copy /
@@ -4992,42 +4991,20 @@ fun ChatScreen(
                                     val clipboard = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
                                     clipboard.setPrimaryClip(android.content.ClipData.newPlainText("message", item.message.content))
                                 },
-                                // T119: pass null while a turn is in flight so
-                                // the long-press menu hides Retry; once the
-                                // stream stops (cancel or natural end) the
-                                // option reappears. Gating execution alone
-                                // wasn't enough — users still saw a tappable
-                                // Retry that silently no-op'd.
-                                onRetry = if (isStreaming) null else ({
-                                    coroutineScope.launch {
-                                        tracedScrollToItem("RETRY-FROM-MSG", 0, 0)
+                                // Retry keeps the entire persisted group; Delete removes it.
+                                onRetry = if (!canCut || item.message.content.isBlank()) null else ({ requestCut(true) }),
+                                onDeleteFromHere = if (!canCut) null else ({ requestCut(false) }),
+                                // Never send an unpersisted or partial row id to compactBefore.
+                                onCompactAbove = if (!editable) null else ({
+                                    if (canEditUserBubble(item.message, viewModel.messages.value)) {
+                                        compactAboveTargetId = item.message.sourceDbIds.firstOrNull() ?: item.message.id
                                     }
-                                    safeMutate { viewModel.retryFromMessage(item.message.id) }
                                 }),
-                                // [T-android-delete-from-here] Gated while
-                                // streaming for the same reason as Retry:
-                                // truncating rows under a live agent loop
-                                // leaves agentHistory describing messages that
-                                // no longer exist. Opens a confirmation rather
-                                // than cutting straight away — there is no undo.
-                                onDeleteFromHere = if (isStreaming) null else ({
-                                    deleteFromHereTargetId = item.message.id
-                                }),
-                                // [T-android-compact-above] iOS parity: long-press
-                                // a user bubble to summarize everything above it.
-                                // Gated on isStreaming like the actions above —
-                                // compactAll() refuses mid-turn, so offering the
-                                // entry there would only surface an error notice.
-                                onCompactAbove = if (isStreaming) null else ({
-                                    compactAboveTargetId = item.message.id
-                                }),
-                                // T187: long-press → Edit pulls the user message
-                                // text into the composer; the next send truncates
-                                // from this turn (inclusive) before persisting
-                                // the edited content. Gated on isStreaming the
-                                // same way Retry is.
-                                onEdit = if (isStreaming || item.message.isQueued) null else ({
-                                    val prefill = viewModel.editMessage(item.message.id)
+                                // Recheck the current source before editMessage arms truncation.
+                                onEdit = if (!editable) null else ({
+                                    val prefill = if (canEditUserBubble(item.message, viewModel.messages.value)) {
+                                        viewModel.editMessage(item.message.id)
+                                    } else null
                                     if (prefill != null) {
                                         viewModel.setInputText(prefill)
                                         coroutineScope.launch {
@@ -5045,13 +5022,24 @@ fun ChatScreen(
                                         onForkCreated(newId)
                                     }
                                 }),
-                                onWithdraw = if (item.message.isQueued) {
-                                    { safeMutate { viewModel.withdrawQueuedMessage(item.message.id) } }
-                                } else null,
-                                // [T-multi-select-share] Share Chat… with this round preselected.
-                                // Queued bubbles offer it too, as on iOS; a queued message is
-                                // not selectable, so the picker opens with nothing selected.
-                                onShareChat = { openSharePicker(originalMessageId(item.message.id)) },
+                                onWithdraw = if (!item.message.canWithdraw(lockedQueuedPromptIds)) null else ({
+                                    safeMutate {
+                                        // A commit can win between composition and this tap.
+                                        if (!viewModel.withdrawQueuedMessage(item.message.id)) {
+                                            android.widget.Toast.makeText(
+                                                context, R.string.queued_withdraw_locked, android.widget.Toast.LENGTH_SHORT,
+                                            ).show()
+                                        }
+                                    }
+                                }),
+                                onShareChat = if (item.message.isQueued) null else ({
+                                    val snapshot = viewModel.uiMessages.value
+                                    shareUserBubble(item, snapshot, viewModel.messages.value) { id ->
+                                        shareRequest = com.openminis.app.ui.chat.share.buildChatShareRequest(
+                                            viewModel, id, newChatTitle, context, snapshot,
+                                        )
+                                    }
+                                }),
                                 onPreviewFile = { uri, name ->
                                     // T150: turn the persisted file:// URI back
                                     // into a FileItem and hand off to the host
@@ -6208,6 +6196,7 @@ fun ChatScreen(
                                                     },
                                                 )
                                                 .clickable {
+                                                    dictation.cancel()
                                                     val (newText, newCaret) = viewModel.selectMention(
                                                         entry,
                                                         currentText = inputFieldValue.text,
@@ -6311,6 +6300,7 @@ fun ChatScreen(
                             // hidden composer: a swipe on it must not send the
                             // draft that is still in the (invisible) field.
                             if (chatSearch.isActive) return@awaitEachGesture
+                            if (dictation.active) return@awaitEachGesture
                             var totalDx = 0f
                             var totalDy = 0f
                             var claimed = false
@@ -6553,6 +6543,7 @@ fun ChatScreen(
                                         // other ids are untouched — deleting
                                         // #2 cannot disturb #20, because the
                                         // trailing ']' makes the match exact.
+                                        dictation.cancel()
                                         val marker = pasted.placeholder
                                         val cur = inputFieldValue.text
                                         val at = cur.indexOf(marker)
@@ -6722,6 +6713,9 @@ fun ChatScreen(
                     }
 
                     // Text field (iOS: placeholder "Message Minis", no border)
+                    if (!chatSearch.isActive && !showFullscreenComposer && !showMediaGallery) {
+                        ComposerDictationEffects(dictation, inputFieldValue)
+                    }
                     run {
                         val interactionSource = remember { MutableInteractionSource() }
                         // [T-android-composer-placeholder-rotation] Which entry
@@ -6856,8 +6850,10 @@ fun ChatScreen(
                             true
                         }
                         BasicTextField(
-                            value = inputFieldValue,
+                            value = dictation.preview ?: inputFieldValue,
+                            enabled = !dictation.active,
                             onValueChange = { tfv ->
+                                if (dictation.active) return@BasicTextField
                                 // T217-2: drop IME residue commits in 300ms post-send window.
                                 // finishComposingText (fired by clearFocus on send) makes
                                 // voice/Pinyin IMEs replay their pending candidate through
@@ -7140,7 +7136,7 @@ fun ChatScreen(
                             interactionSource = interactionSource,
                             decorationBox = { innerTextField ->
                                 OutlinedTextFieldDefaults.DecorationBox(
-                                    value = inputText,
+                                    value = dictation.preview?.text ?: inputText,
                                     innerTextField = innerTextField,
                                     enabled = true,
                                     singleLine = false,
@@ -7250,6 +7246,7 @@ fun ChatScreen(
                                     trailingIcon = {
                                         IconButton(
                                             onClick = { showFullscreenComposer = true },
+                                            enabled = !dictation.active,
                                             modifier = Modifier.size(28.dp),
                                         ) {
                                             Icon(
@@ -7336,7 +7333,11 @@ fun ChatScreen(
                             // attachment row + textfield + Move-to popup.
                             .padding(horizontal = 12.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                    ) {
+                    ) controls@{
+                        if (dictation.active) {
+                            DictationControls(dictation)
+                            return@controls
+                        }
                         // Left: + button (iOS: 34×34 circle, secondary bg)
                         Box {
                             InputCircleButton(
@@ -7395,6 +7396,11 @@ fun ChatScreen(
 
                         Spacer(modifier = Modifier.weight(1f))
 
+                        MicButton(
+                            isRecording = false,
+                            localeBadge = null,
+                            onClick = dictation::requestStart,
+                        )
                         Spacer(modifier = Modifier.width(8.dp))
 
                         // Right: 3-state Send / Enqueue / Stop button (mirrors iOS sendButton).
@@ -7641,30 +7647,37 @@ fun ChatScreen(
                     },
                 )
             }
-            // [T-android-delete-from-here] Confirm before truncating. The cut
-            // removes the tapped message AND everything after it with no undo,
-            // so the body states how many messages that actually is — "delete
-            // from here" alone doesn't convey whether it's one message or
-            // forty. Counting from the live list keeps it accurate even if the
-            // conversation grew while the menu was open.
-            deleteFromHereTargetId?.let { targetId ->
-                val affected = remember(targetId, messages) {
-                    val idx = messages.indexOfFirst { it.id == targetId }
-                    if (idx < 0) 0 else messages.size - idx
+            pendingCut?.let { cut ->
+                val preview = when {
+                    cut.firstPreview.isNotBlank() -> cut.firstPreview
+                    cut.startsWithCallback -> stringResource(R.string.agent_callback_result)
+                    else -> stringResource(R.string.chat_cut_attachment)
+                }
+                val body = if (cut.retry) {
+                    stringResource(R.string.chat_retry_group_body, cut.groupCount, preview, cut.totalCount, cut.deleteCount)
+                } else {
+                    stringResource(R.string.chat_delete_group_body, cut.groupCount, preview, cut.totalCount)
                 }
                 MinisAlertDialog(
-                    onDismissRequest = { deleteFromHereTargetId = null },
-                    title = stringResource(R.string.chat_longpress_delete_from_here),
-                    text = pluralStringResource(
-                        R.plurals.chat_delete_from_here_dialog_body,
-                        affected,
-                        affected,
-                    ),
-                    confirmText = stringResource(R.string.chat_delete_from_here_confirm),
+                    onDismissRequest = { pendingCut = null },
+                    title = stringResource(if (cut.retry) R.string.chat_longpress_retry else R.string.chat_longpress_delete_from_here),
+                    text = if (cut.hasCallback) body + "\n" + stringResource(R.string.chat_cut_callback_note) else body,
+                    confirmText = stringResource(if (cut.retry) R.string.chat_longpress_retry else R.string.chat_delete_from_here_confirm),
                     isDestructive = true,
                     onConfirm = {
-                        viewModel.deleteFromMessage(targetId)
-                        deleteFromHereTargetId = null
+                        pendingCut = null
+                        val latest = viewModel.messages.value
+                        // Never extend a confirmation to messages that arrived behind it.
+                        if (!viewModel.isStreaming.value) {
+                            if (!cut.isCurrent(latest)) {
+                                pendingCut = userBubbleCut(cut.bubble, latest, cut.retry)
+                            } else if (cut.retry) {
+                                coroutineScope.launch { tracedScrollToItem("RETRY-FROM-MSG", 0, 0) }
+                                viewModel.retryFromMessage(cut.bubble.id)
+                            } else {
+                                viewModel.deleteFromMessage(cut.bubble.id)
+                            }
+                        }
                     },
                 )
             }
@@ -8275,6 +8288,118 @@ private fun SpeedTierNavBadge(tier: com.openminis.app.data.SpeedTier, textSize: 
         modifier = Modifier.size(boxDp),
     )
 }
+
+internal fun messageIndexForRowKey(key: String?, messages: List<ChatMessage>): Int {
+    if (key == null) return 0
+    val rowId = key.substringAfter(':', "").takeIf { it.isNotEmpty() } ?: return 0
+    // Only block rows append fields after the id. Match the longest real id first:
+    // both imported ids and restored siblings (row:queued:1) can contain colons.
+    val id = when (key.substringBefore(':')) {
+        "mdblock", "text", "thinking", "tool", "toolgroup", "info" -> messages.asSequence()
+            .map { it.id }
+            .filter { rowId.startsWith(it) && rowId.getOrNull(it.length) == ':' }
+            .maxByOrNull { it.length } ?: rowId.substringBefore(':')
+        else -> rowId
+    }
+    val exact = messages.indexOfFirst { it.id == id }
+    val original = originalMessageId(id)
+    if (original == id) return exact.coerceAtLeast(0)
+    val owner = messages.indexOfFirst { it.id == original }
+    // A real imported id ending in #2 usually wins. But a plain bubble cannot own
+    // a callback key emitted for the second report of a different message.
+    if (owner >= 0 && key.startsWith("callback:") && messages.getOrNull(exact)?.callbackPrefix() == null &&
+        (messages[owner].callbackPrefix()?.envelopes?.size ?: 0) > 1
+    ) return owner
+    return if (exact >= 0) exact else owner.coerceAtLeast(0)
+}
+
+internal fun userAnchorForRowKey(key: String?, messages: List<ChatMessage>): String? {
+    val index = messageIndexForRowKey(key, messages)
+    val row = messages.getOrNull(index) ?: return null
+    // A leading callback may be a sibling of the follow-up after a reload.
+    if (key?.startsWith("callback:") == true && !row.rendersAsUserBubble()) {
+        val end = BubbleRowLocator.groupSpan(messages, index).last
+        for (i in index + 1..end) {
+            if (messages[i].rendersAsUserBubble()) return messages[i].id
+        }
+    }
+    for (i in index downTo 0) if (messages[i].rendersAsUserBubble()) return messages[i].id
+    return null
+}
+
+private fun currentUserBubbleIndex(bubble: ChatMessage, messages: List<ChatMessage>): Int? {
+    if (bubble.role != "user" || bubble.isQueued) return null
+    val index = messages.indexOfFirst { it.id == bubble.id }
+    if (index < 0 || index != messages.indexOfLast { it.id == bubble.id }) return null
+    return index.takeIf { messages[it].displayedUserBubble() == bubble }
+}
+
+internal fun canEditUserBubble(bubble: ChatMessage, messages: List<ChatMessage>): Boolean {
+    val index = currentUserBubbleIndex(bubble, messages) ?: return false
+    // editMessage reloads the source and arms a DB cut; a display copy is not editable.
+    if (messages[index] != bubble || bubble.sourceDbIds.size > 1) return false
+    if (bubble.queuedOrigin == QueuedPromptOrigin.PROGRAMMATIC ||
+        bubble.callbackPrefix()?.envelopes?.isNotEmpty() == true
+    ) return false
+    val span = BubbleRowLocator.groupSpan(messages, index)
+    return span.first == span.last
+}
+
+/** The full, unwindowed range that retryFromMessage/deleteFromMessage will cut. */
+internal class UserBubbleCut(
+    val bubble: ChatMessage,
+    val retry: Boolean,
+    private val snapshot: List<ChatMessage>,
+    span: IntRange,
+) {
+    val groupCount = span.last - span.first + 1
+    val totalCount = snapshot.size - span.first
+    val deleteCount = if (retry) totalCount - groupCount else totalCount
+    val firstPreview: String
+    val startsWithCallback: Boolean
+    val hasCallback: Boolean
+
+    init {
+        val first = snapshot[span.first]
+        val callback = first.callbackPrefix()?.envelopes?.first()?.callback
+        startsWithCallback = callback != null
+        hasCallback = startsWithCallback || (span.first + 1..span.last).any { snapshot[it].callbackPrefix() != null }
+        val text = callback?.let { it.title.ifBlank { it.body } }
+            ?: first.scheduledMarker()?.let { it.label.ifBlank { it.prompt } }
+            ?: first.content.ifBlank { first.attachmentNames.firstOrNull().orEmpty() }
+        firstPreview = com.openminis.app.ui.chat.share.takeGraphemes(text.trimStart(), 20)
+            .replace('\n', ' ').replace('\r', ' ')
+    }
+
+    fun isCurrent(messages: List<ChatMessage>): Boolean = snapshot == messages
+}
+
+internal fun userBubbleCut(bubble: ChatMessage, messages: List<ChatMessage>, retry: Boolean): UserBubbleCut? {
+    if (retry && bubble.content.isBlank()) return null
+    val index = currentUserBubbleIndex(bubble, messages) ?: return null
+    return UserBubbleCut(bubble, retry, messages.toList(), BubbleRowLocator.groupSpan(messages, index))
+}
+
+/** Revalidate the exact display copy *and* the source used for the share snapshot. */
+internal fun shareUserBubble(
+    item: FlatChatItem.UserBubble,
+    snapshot: List<ChatMessage>,
+    current: List<ChatMessage>,
+    openSharePicker: (String) -> Unit,
+) {
+    val bubble = item.message
+    // Never strip a real imported suffix. A deduped alias needs a matching DB link.
+    val alias = bubble.sourceDbIds.isNotEmpty() && current.none { it.id == bubble.id } &&
+        snapshot.none { it.id == bubble.id }
+    val displayed = if (alias) bubble.copy(id = originalMessageId(bubble.id)) else bubble
+    val index = currentUserBubbleIndex(displayed, current) ?: return
+    if (snapshot.singleOrNull { it.id == displayed.id } != current[index]) return
+    if (alias) openSharePicker(originalMessageId(item.message.id))
+    else openSharePicker(item.message.id)
+}
+
+internal fun ChatMessage.canWithdraw(lockedPromptIds: Set<String>): Boolean =
+    isQueued && queuedPromptId != null && queuedPromptId !in lockedPromptIds
 
 private fun originalMessageId(id: String): String {
     val suffix = id.substringAfterLast('#', "").toIntOrNull() ?: return id

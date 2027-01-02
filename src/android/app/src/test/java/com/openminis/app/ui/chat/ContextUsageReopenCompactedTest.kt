@@ -33,8 +33,8 @@ class ContextUsageReopenCompactedTest {
     }
 
     @Test fun `loadSession restores the marker before it measures the context`() {
-        val restoreMarker = loadBody.indexOf("_cachedLatestMarker = marker")
-        val restoreSummary = loadBody.indexOf("_compactSummary.value = marker?.summary")
+        val restoreMarker = loadBody.indexOf("_cachedLatestMarker = restoredMarker")
+        val restoreSummary = loadBody.indexOf("_compactSummary.value = restoredMarker?.summary")
         // The call, not a comment that mentions it.
         val measure = loadBody.indexOf("runCatching { publishMeasuredContextUsage() }")
         assertTrue("marker restore not found", restoreMarker >= 0)
@@ -44,16 +44,28 @@ class ContextUsageReopenCompactedTest {
         assertTrue("summary must be restored before the first measurement", restoreSummary < measure)
     }
 
-    @Test fun `loadSession measures again when the marker was healed`() {
+    @Test fun `loadSession measures and resets the tracker only after marker healing`() {
         val graying = loadBody.indexOf("applyCompactMarkerGraying(ordered, marker")
-        assertTrue(graying >= 0)
-        val after = loadBody.substring(graying)
-        val heal = after.indexOf("_cachedLatestMarker !== marker")
-        assertTrue("re-measure after a heal", heal >= 0)
-        val republish = after.indexOf("runCatching { publishMeasuredContextUsage() }", heal)
-        val reset = after.indexOf("contextTierTracker.reset(", heal)
-        assertTrue(republish > heal)
-        assertTrue(reset > republish)
+        val publish = loadBody.indexOf("_cachedLatestMarker = restoredMarker")
+        val measure = loadBody.indexOf("runCatching { publishMeasuredContextUsage() }")
+        val reset = loadBody.indexOf("contextTierTracker.reset(")
+        assertTrue(graying in 0 until publish && publish < measure && measure < reset)
+        assertTrue(loadBody.contains("val marker = if (messages.isEmpty()) null else"))
+    }
+
+    @Test fun `a reload that raced with an edit cannot publish old history or bubbles`() {
+        val revision = loadBody.indexOf("} to historyRevision")
+        val read = loadBody.indexOf("val rows = chatRepository.loadMessages(sessionId)")
+        val lock = loadBody.indexOf("chatWriter.withLock {", read)
+        val stale = loadBody.indexOf("if (loadRevision != historyRevision) return@launch")
+        val history = loadBody.indexOf("agentHistory.clear()")
+        val ui = loadBody.indexOf("_messages.value = restoredMessages")
+        assertTrue(revision in 0 until read && read < lock && lock < stale)
+        assertTrue(stale < history && history < ui)
+        val commit = vm.substringAfter("val persistedUser = chatWriter.withLock {", "").substringBefore("prepared.publishNotices()")
+        val replace = commit.indexOf("replaceFrom = editCut.sortOrder")
+        val advance = commit.indexOf("historyRevision++")
+        assertTrue(replace in 0 until advance && advance < commit.indexOf("publishEditCut(editCut)"))
     }
 
     @Test fun `the measurement goes through the restored compaction`() {

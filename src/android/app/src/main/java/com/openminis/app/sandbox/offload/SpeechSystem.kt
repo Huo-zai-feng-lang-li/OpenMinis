@@ -16,15 +16,18 @@ import android.speech.RecognitionSupportCallback
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import androidx.core.content.ContextCompat
+import com.openminis.app.R
 import com.openminis.app.logging.AppLogger
 import com.openminis.app.offload.OffloadPermissionManager
 import com.openminis.app.sandbox.PRootKernel
+import com.openminis.app.speech.MicLease
 import com.openminis.app.speech.RecognizerErrorCodes
 import com.openminis.app.speech.RecognizerLocales
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
@@ -46,14 +49,11 @@ internal interface SpeechSystem {
     /** Open and cancel one session, to see whether Android connects at all. */
     fun probe(timeoutMs: Long): JSONObject
     fun resolveSourcePath(source: String): File?
-    /**
-     * Non-null while something else in the app owns the microphone.
-     *
-     * Chat voice input is gone (1.95), so this is always null now; kept so the
-     * speech tool's "mic busy" story stays a single seam if a future capture
-     * path returns.
-     */
+    /** Diagnostic only; the lease acquisition decides who actually owns the mic. */
     fun micBusyReason(): String?
+
+    /** Marshal only lease transitions and recognizer cleanup, never recording or uploads. */
+    fun <T> onMicMain(block: () -> T): T = block()
 
     /**
      * [T-431-cancel] Whether the guest process that invoked the CLI is still
@@ -321,11 +321,11 @@ internal class AndroidSpeechSystem(private val context: Context) : SpeechSystem 
             r = OffloadPermissionManager.requestSettingsGate(
                 OffloadPermissionManager.SettingsGateRequest(
                     id = Manifest.permission.RECORD_AUDIO,
-                    title = "Microphone permission needed",
-                    message = "Minis needs microphone permission to transcribe speech. Open Settings to allow it.",
+                    title = context.getString(R.string.mic_permission_title),
+                    message = context.getString(R.string.mic_permission_message),
                     settingsAction = Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
                     requiresPackageUri = true,
-                    positiveLabel = "Open Settings",
+                    positiveLabel = context.getString(R.string.mic_permission_open_settings),
                 ),
                 check = { hasMicPermission() },
             )
@@ -341,7 +341,13 @@ internal class AndroidSpeechSystem(private val context: Context) : SpeechSystem 
     override fun recognize(request: RecognizeRequest): RecognizeOutcome =
         session(request, request.onDevice && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
 
-    override fun micBusyReason(): String? = null
+    override fun micBusyReason(): String? = MicLease.busyReason
+
+    override fun <T> onMicMain(block: () -> T): T {
+        if (Looper.myLooper() == mainHandler.looper) return block()
+        // join is not interruptible: an interrupted worker must not orphan a queued acquisition.
+        return CompletableFuture.supplyAsync({ block() }, Executor { check(mainHandler.post(it)) }).join()
+    }
 
     /**
      * [T-android-speech-error10] Every exit path destroys the recognizer
@@ -353,9 +359,8 @@ internal class AndroidSpeechSystem(private val context: Context) : SpeechSystem 
         val latch = CountDownLatch(1)
         val outcome = AtomicReference<RecognizeOutcome?>(null)
         val recognizerRef = AtomicReference<SpeechRecognizer?>(null)
-        val destroyed = AtomicBoolean(false)
+        val abandoned = AtomicBoolean(false)
         fun destroyOnce() {
-            if (!destroyed.compareAndSet(false, true)) return
             val r = recognizerRef.getAndSet(null) ?: return
             try {
                 r.destroy()
@@ -364,11 +369,13 @@ internal class AndroidSpeechSystem(private val context: Context) : SpeechSystem 
             }
         }
         fun finish(o: RecognizeOutcome) {
-            if (outcome.compareAndSet(null, o)) latch.countDown()
+            if (!outcome.compareAndSet(null, o)) return
             destroyOnce()
+            latch.countDown()
         }
 
         mainHandler.post {
+            if (abandoned.get()) return@post
             val recognizer = try {
                 if (onDevice) {
                     try {
@@ -390,7 +397,7 @@ internal class AndroidSpeechSystem(private val context: Context) : SpeechSystem 
                 request.language?.let { putExtra(RecognizerIntent.EXTRA_LANGUAGE, it) }
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
             }
-            recognizer.setRecognitionListener(object : RecognitionListener {
+            val listener = object : RecognitionListener {
                 override fun onResults(results: Bundle?) {
                     val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
                     val confs = results?.getFloatArray(SpeechRecognizer.CONFIDENCE_SCORES)?.toList()
@@ -405,50 +412,35 @@ internal class AndroidSpeechSystem(private val context: Context) : SpeechSystem 
                 override fun onEndOfSpeech() {}
                 override fun onPartialResults(partialResults: Bundle?) {}
                 override fun onEvent(eventType: Int, params: Bundle?) {}
-            })
+            }
             try {
+                recognizer.setRecognitionListener(listener)
                 recognizer.startListening(intent)
             } catch (e: Throwable) {
                 finish(RecognizeOutcome.CreationFailed("startListening threw: ${e.message}", label))
             }
         }
 
-        // [T-431-cancel] A caller that went away cancels the session now,
-        // freeing the microphone, instead of at the end of --duration.
-        fun cancelled(): RecognizeOutcome {
-            mainHandler.post {
+        try {
+            var wait = awaitOrCancel(latch, request.durationSec * 1000, request.isCancelled)
+            if (wait == Wait.TIME_UP) {
+                // --duration is the recording length; allow a grace period for the final result.
+                mainHandler.post { runCatching { recognizerRef.get()?.stopListening() } }
+                wait = awaitOrCancel(latch, RESULT_GRACE_SEC * 1000, request.isCancelled)
+            }
+            return when (wait) {
+                Wait.DONE -> checkNotNull(outcome.get())
+                Wait.CANCELLED -> RecognizeOutcome.Cancelled(label)
+                Wait.TIME_UP -> RecognizeOutcome.Timeout(request.durationSec + RESULT_GRACE_SEC, label)
+            }
+        } finally {
+            // Cancellation, timeout and worker interruption must finish teardown BEFORE handoff.
+            abandoned.set(true)
+            if (outcome.get() == null) onMicMain {
                 runCatching { recognizerRef.get()?.cancel() }
-                finish(RecognizeOutcome.Cancelled(label))
-            }
-            return RecognizeOutcome.Cancelled(label)
-        }
-
-        // [T-431] --duration is the recording length, as on iOS: stop
-        // listening when it is up and give the recognizer a grace period to
-        // deliver the final result. Pre-#431 the duration was only a timeout,
-        // so a quiet room always ended as "timed out".
-        when (awaitOrCancel(latch, request.durationSec * 1000, request.isCancelled)) {
-            Wait.DONE -> Unit
-            Wait.CANCELLED -> return cancelled()
-            Wait.TIME_UP -> {
-                mainHandler.post {
-                    if (!destroyed.get()) runCatching { recognizerRef.get()?.stopListening() }
-                }
-                when (awaitOrCancel(latch, RESULT_GRACE_SEC * 1000, request.isCancelled)) {
-                    Wait.DONE -> Unit
-                    Wait.CANCELLED -> return cancelled()
-                    Wait.TIME_UP -> {
-                        // [T-android-speech-error10] Never leave the session behind.
-                        mainHandler.post {
-                            runCatching { recognizerRef.get()?.cancel() }
-                            finish(RecognizeOutcome.Timeout(request.durationSec + RESULT_GRACE_SEC, label))
-                        }
-                        return RecognizeOutcome.Timeout(request.durationSec + RESULT_GRACE_SEC, label)
-                    }
-                }
+                destroyOnce()
             }
         }
-        return outcome.get() ?: RecognizeOutcome.Timeout(request.durationSec, label)
     }
 
     private enum class Wait { DONE, TIME_UP, CANCELLED }
@@ -469,7 +461,9 @@ internal class AndroidSpeechSystem(private val context: Context) : SpeechSystem 
         val ready = CountDownLatch(1)
         val result = AtomicReference(JSONObject().put("ok", false).put("result", "no_callback"))
         val recognizerRef = AtomicReference<SpeechRecognizer?>(null)
+        val abandoned = AtomicBoolean(false)
         mainHandler.post {
+            if (abandoned.get()) return@post
             try {
                 val r = SpeechRecognizer.createSpeechRecognizer(context)
                 recognizerRef.set(r)
@@ -501,13 +495,17 @@ internal class AndroidSpeechSystem(private val context: Context) : SpeechSystem 
                 ready.countDown()
             }
         }
-        if (!ready.await(timeoutMs, TimeUnit.MILLISECONDS)) {
-            result.set(JSONObject().put("ok", false).put("result", "no_callback_within_${timeoutMs}ms"))
-        }
-        mainHandler.post {
-            recognizerRef.getAndSet(null)?.let {
-                runCatching { it.cancel() }
-                runCatching { it.destroy() }
+        try {
+            if (!ready.await(timeoutMs, TimeUnit.MILLISECONDS)) {
+                result.set(JSONObject().put("ok", false).put("result", "no_callback_within_${timeoutMs}ms"))
+            }
+        } finally {
+            abandoned.set(true)
+            onMicMain {
+                recognizerRef.getAndSet(null)?.let {
+                    runCatching { it.cancel() }
+                    runCatching { it.destroy() }
+                }
             }
         }
         return result.get().put("recognizer", Recognizers.REGULAR).put("ms", System.currentTimeMillis() - started)

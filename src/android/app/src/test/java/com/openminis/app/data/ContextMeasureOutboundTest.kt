@@ -354,7 +354,11 @@ class ContextMeasureOutboundTest {
         assertTrue("model id travels with the pair", vm.contains("\"calibrationModelId\":"))
         assertEquals("both usage-row writers carry the pair",
             2, vm.split("\${calibrationJsonFields()}}\"\"\"").size - 1)
-        assertTrue(vm.contains("seedContextCalibration(chatRepository.sessionTokenUsages(realSessionId.ifEmpty { sessionId }))"))
+        val load = vm.substringAfter("private fun loadSession(): kotlinx.coroutines.Job?", "").substringBefore("private suspend fun applyCompactMarkerGraying(")
+        val usageRead = load.indexOf("val usage = runCatching { chatRepository.sessionTokenUsages(sessionId) }")
+        val current = load.indexOf("if (loadRevision != historyRevision) return@launch")
+        val seed = load.indexOf("if (usage != null) runCatching { seedContextCalibration(usage) }")
+        assertTrue(usageRead in 0 until current && current < seed && seed < load.indexOf("runCatching { publishMeasuredContextUsage() }"))
         // Seeding replays the rows through the smoothing in order, so they must
         // come back in conversation order, not storage order.
         val dao = ProductionSources.read("data/db/ChatDao.kt")
@@ -390,7 +394,7 @@ class ContextMeasureOutboundTest {
         assertTrue(vm.contains("if (ContextSizeMeter.estimateTokens(warmUp) + restTokens < budget) return WarmUpTrim(warmUp, decided = true)"))
 
         // The glow follows the measurement after a compaction and on (re)load.
-        assertTrue(vm.contains("if (compactSucceeded) runCatching {\n                    publishMeasuredContextUsage()"))
+        assertTrue(vm.contains("if (compactSucceeded && isCurrent()) runCatching {\n                    publishMeasuredContextUsage()"))
         assertTrue(vm.contains("runCatching { publishMeasuredContextUsage() }"))
     }
 

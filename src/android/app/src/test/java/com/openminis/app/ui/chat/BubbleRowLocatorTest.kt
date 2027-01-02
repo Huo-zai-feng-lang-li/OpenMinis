@@ -110,6 +110,56 @@ class BubbleRowLocatorTest {
     }
 
     @Test
+    fun `confirming from a windowed second bubble starts at the whole group and retries keep it`() {
+        val head = "a".repeat(19) + "😀"
+        val first = user("queued_msg_a", head + "tail").copy(sourceDbIds = listOf("row"))
+        val second = user("queued_msg_b", "B").copy(sourceDbIds = listOf("row"))
+        val full = listOf(user("earlier"), first, second, assistant("C"))
+        val window = full.takeLast(2)
+        val delete = userBubbleCut(window.first(), full, retry = false)!!
+        assertEquals(head, delete.firstPreview)
+        assertEquals(2, delete.groupCount)
+        assertEquals(3, delete.totalCount)
+        assertEquals(3, delete.deleteCount)
+        for (bubble in listOf(first, second)) {
+            val retry = userBubbleCut(bubble, full, retry = true)!!
+            assertEquals(head, retry.firstPreview)
+            assertEquals(2, retry.groupCount)
+            assertEquals(3, retry.totalCount)
+            assertEquals(1, retry.deleteCount)
+        }
+        assertTrue(delete.isCurrent(full))
+        assertFalse(delete.isCurrent(full + user("D")))
+        assertFalse(delete.isCurrent(full.dropLast(1) + assistant("replaced")))
+        assertNull(userBubbleCut(second.copy(content = "changed"), full, retry = false))
+        assertNull(userBubbleCut(second, full + second, retry = false))
+    }
+
+    @Test
+    fun `a direct row and restored aliases resolve the same cut in both directions`() {
+        val first = user("row", "").copy(attachmentNames = listOf("notes.pdf"))
+        val sibling = user("row:queued:1", "follow-up").copy(sourceDbIds = listOf("row"))
+        val messages = listOf(first, sibling)
+        assertEquals(0..1, BubbleRowLocator.groupSpan(messages, 0))
+        assertEquals(0..1, BubbleRowLocator.groupSpan(messages, 1))
+        assertEquals("notes.pdf", userBubbleCut(sibling, messages, false)!!.firstPreview)
+        assertEquals(0, userBubbleCut(sibling, messages, true)!!.deleteCount)
+        assertNull(userBubbleCut(first, messages, true))
+    }
+
+    @Test
+    fun `a generated id collision never overrides an explicit source or becomes an ordinal cut`() {
+        val imported = row("row:queued:1", "user", text("older"))
+        val shared = row("row", "user", text("A\n\nB"))
+        val bubble = user(imported.id, "B").copy(sourceDbIds = listOf(shared.id))
+        val found = BubbleRowLocator.locateUserRow(listOf(bubble), 0, listOf(imported, shared))
+        assertEquals(shared, found.row)
+        val missing = BubbleRowLocator.locateUserRow(listOf(bubble), 0, listOf(imported))
+        assertEquals(BubbleRowLocator.Via.NONE, missing.via)
+        assertEquals(-1, BubbleRowLocator.cutoffFor(missing, keepBubble = false))
+    }
+
+    @Test
     fun `a drain links its bubbles, and retry, delete and edit cut the chat by group`() {
         val vm = ProductionSources.read("ui/chat/ChatViewModel.kt")
         val drain = vm.substring(vm.indexOf("private suspend fun drainQueuedPrompts"))

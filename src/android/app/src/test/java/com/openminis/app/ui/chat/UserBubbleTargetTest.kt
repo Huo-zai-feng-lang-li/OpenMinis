@@ -1,6 +1,8 @@
 package com.openminis.app.ui.chat
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -43,7 +45,109 @@ class UserBubbleTargetTest {
             msg("user", "<agent_callback kind=\"finished\" job=\"j1\">done</agent_callback>")
                 .rendersAsUserBubble(),
         )
-        assertFalse(msg("user", "<agent_callback>bare</agent_callback>").rendersAsUserBubble())
+    }
+
+    @Test
+    fun `plain callback marker mention remains editable`() {
+        val mention = msg("user", "what does <agent_callback> mean?")
+        assertTrue(canEditUserBubble(mention, listOf(mention)))
+    }
+
+    @Test
+    fun `programmatic row remains non editable even without callback markup`() {
+        val row = msg("user", "plain queued text").copy(queuedOrigin = QueuedPromptOrigin.PROGRAMMATIC)
+        assertFalse(canEditUserBubble(row, listOf(row)))
+    }
+
+    @Test
+    fun `an invalid callback remains a navigable literal bubble`() {
+        assertTrue(msg("user", "<agent_callback>bare</agent_callback>").rendersAsUserBubble())
+        assertTrue(msg("user", "<agent_callback kind=\"finished\" job=\"unfinished\">").rendersAsUserBubble())
+    }
+
+    @Test
+    fun `navigation resolves deduped callback keys without losing real imported ids`() {
+        val older = msg("user", "first")
+        val row = msg("user", "second").copy(id = "row")
+        val messages = listOf(older, row)
+        assertEquals(1, messageIndexForRowKey("callback:row#2", messages))
+        assertEquals(1, messageIndexForRowKey("callback:row#3", messages))
+        assertEquals(1, messageIndexForRowKey("mdblock:row:text_1:2", messages))
+        assertEquals(2, messageIndexForRowKey("callback:row#2", messages + row.copy(id = "row#2")))
+        assertEquals(0, messageIndexForRowKey("callback:missing#2", messages))
+    }
+
+    @Test
+    fun `only a whole standalone persisted prompt can be edited`() {
+        val first = msg("user", "one").copy(id = "queued_msg_a", sourceDbIds = listOf("db"))
+        val second = first.copy(id = "queued_msg_b", content = "two")
+        val all = listOf(first, msg("assistant", "reply"), second)
+        assertFalse(canEditUserBubble(first, all))
+        assertFalse(canEditUserBubble(second, all))
+        assertTrue(canEditUserBubble(first, listOf(first)))
+        assertTrue(canEditUserBubble(second, listOf(first.copy(sourceDbIds = listOf("other")), second)))
+        val direct = first.copy(id = "db", sourceDbIds = emptyList())
+        assertTrue(canEditUserBubble(direct, listOf(direct)))
+        assertFalse(canEditUserBubble(direct, listOf(direct, second)))
+        assertFalse(canEditUserBubble(second, listOf(direct, second)))
+        val queued = first.copy(isQueued = true)
+        assertFalse(canEditUserBubble(queued, listOf(queued)))
+        assertFalse(canEditUserBubble(first, listOf(first.copy(content = "changed"))))
+        assertFalse(canEditUserBubble(first, emptyList()))
+    }
+
+    @Test
+    fun `restored ids keep colons and navigation never skips a grouped follow-up`() {
+        val older = msg("user", "older")
+        val callback = msg("user", """<agent_callback kind="finished" job="J">done</agent_callback>""")
+            .copy(id = "row", sourceDbIds = listOf("row"))
+        val another = callback.copy(id = "row:queued:1")
+        val followUp = callback.copy(id = "row:queued:2", content = "question")
+        val all = listOf(older, callback, another, followUp)
+        assertEquals(3, messageIndexForRowKey("user:row:queued:2", all))
+        assertEquals(2, messageIndexForRowKey("callback:row:queued:1#2", all))
+        for (key in listOf("callback:row", "callback:row:queued:1", "user:row:queued:2")) {
+            assertEquals(followUp.id, userAnchorForRowKey(key, all))
+        }
+        val withReply = all + msg("assistant", "answer").copy(id = "m1:reply")
+        assertEquals(followUp.id, userAnchorForRowKey("mdblock:m1:reply:text_1:2", withReply))
+        assertEquals(followUp.id, userAnchorForRowKey("header:m1:reply", withReply))
+        val mixed = callback.copy(content = "${callback.content}\n\n${callback.content}\n\nnext")
+        val collision = listOf(older.copy(id = "row#2"), mixed)
+        assertEquals(mixed.id, userAnchorForRowKey("callback:row#2", collision))
+        assertFalse(canEditUserBubble(followUp, all))
+        assertFalse(canEditUserBubble(callback, listOf(callback)))
+        assertFalse(canEditUserBubble(older, listOf(older, older)))
+    }
+
+    @Test
+    fun `attachment-only queue withdraws by prompt id and cannot cut unpersisted rows`() {
+        val queued = msg("user", "").copy(
+            id = "queued_msg_p", queuedPromptId = "p", isQueued = true, attachmentNames = listOf("report.pdf"),
+        )
+        assertTrue(queued.canWithdraw(emptySet()))
+        assertTrue(queued.canWithdraw(setOf(queued.id)))
+        assertFalse(queued.canWithdraw(setOf("p")))
+        assertFalse(queued.copy(isQueued = false).canWithdraw(emptySet()))
+        assertFalse(queued.copy(queuedPromptId = null).canWithdraw(emptySet()))
+        assertFalse(canEditUserBubble(queued, listOf(queued)))
+        assertNull(userBubbleCut(queued, listOf(queued), retry = false))
+    }
+
+    @Test
+    fun `direct mention and paste edits cancel the preview before mutating either draft`() {
+        val screen = com.openminis.app.ProductionSources.read("ui/chat/ChatScreen.kt")
+        val mention = screen.substringBefore("viewModel.selectMention(", "").substringAfterLast(".clickable {", "")
+        val remove = screen.substringBefore("val marker = pasted.placeholder", "").substringAfterLast("onRemove = {", "")
+        assertTrue(mention.contains("dictation.cancel()"))
+        assertTrue(remove.contains("dictation.cancel()"))
+    }
+
+    @Test
+    fun `an attachment-only queue item uses the same withdraw action outside the text row`() {
+        val ui = com.openminis.app.ProductionSources.read("ui/chat/ChatUserMessageUI.kt")
+        val attachmentOnly = ui.substringAfter("} else if (isQueued && onWithdraw != null) {", "").substringBefore("}")
+        assertTrue(attachmentOnly.contains("WithdrawQueuedMessageButton(onWithdraw)"))
     }
 
     @Test
@@ -54,16 +158,7 @@ class UserBubbleTargetTest {
         )
     }
 
-    /**
-     * A marker with no `id` is NOT a scheduled card — `ScheduledTaskMarker.parse`
-     * requires the id and returns null without it, so `buildFlatChatItems` falls
-     * through and emits a plain bubble. The predicate has to agree, or the walk
-     * would skip a row that really is on screen.
-     *
-     * Asserted rather than assumed: the first version of this test expected the
-     * opposite and failed, which is how the asymmetry with the callback tag
-     * (whose check is a bare `startsWith`) came to light.
-     */
+    /** An id-less marker is a literal user message, just like an invalid callback. */
     @Test
     fun `an id-less scheduled marker still renders as a bubble`() {
         assertTrue(msg("user", "<scheduled_task>bare</scheduled_task>").rendersAsUserBubble())

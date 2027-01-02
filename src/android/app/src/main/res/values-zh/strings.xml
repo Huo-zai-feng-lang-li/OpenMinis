@@ -1379,6 +1379,13 @@
     <plurals name="chat_delete_from_here_dialog_body">
         <item quantity="other">将删除本条消息及其之后的全部内容，共 %d 条消息。此操作无法撤销。</item>
     </plurals>
+    <string name="chat_delete_group_body">将删除整组 %1$d 条，包含“%2$s”，以及此组之后的全部消息，共 %3$d 条。此操作无法撤销。</string>
+    <string name="chat_retry_group_body">重试整组 %1$d 条，包含“%2$s”。从组首到末尾共 %3$d 条，将保留本组并删除其后的 %4$d 条消息。此操作无法撤销。</string>
+    <string name="chat_cut_callback_note">同组的回调卡和追问将一起处理。</string>
+    <string name="chat_cut_attachment">附件</string>
+    <string name="queued_withdraw_message">撤回排队消息</string>
+    <string name="queued_withdraw_locked">已开始发送，无法撤回。</string>
+    <string name="read_aloud_blocked_by_recording">请先停止录音再朗读。</string>
     <string name="chat_longpress_compact_above">从此处压缩</string>
     <string name="chat_compact_above_dialog_body">此消息之前的内容将被压缩为摘要。之后可通过分割线上的信息图标撤销。</string>
     <string name="chat_compact_above_confirm">压缩</string>
@@ -2474,6 +2481,8 @@
     <string name="response_idle_timeout_seconds_field">秒数（30–3600）</string>
     <string name="session_duplicate_suffix">副本</string>
     <string name="session_fork_suffix">分支</string>
+    <string name="session_fork_attachment_failed">该会话含有无法安全复制的附件，未创建分支。请移除后重试。</string>
+    <string name="session_fork_failed_generic">未能创建分支，原会话未改动。</string>
     <string name="storage_overview_orphaned">孤立会话文件</string>
     <string name="storage_orphan_clean_button">清理孤立会话文件</string>
     <string name="storage_orphan_confirm_title">清理孤立会话文件？</string>

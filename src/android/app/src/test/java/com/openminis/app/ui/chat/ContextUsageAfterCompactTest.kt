@@ -30,11 +30,11 @@ class ContextUsageAfterCompactTest {
 
     @Test
     fun `a successful compaction measures, then announces`() {
-        val tail = vm.substringAfter("if (compactSucceeded) runCatching {")
-            .substringBefore("onFinished?.invoke(compactSucceeded)")
+        val tail = vm.substringAfter("if (compactSucceeded && isCurrent()) runCatching {", "")
+        val finish = tail.indexOf("onFinished?.invoke(compactSucceeded && isCurrent())")
         val measure = tail.indexOf("publishMeasuredContextUsage()")
         val announce = tail.indexOf("announceContextUsageAfterCompaction()")
-        assertTrue("measure before announce", measure in 0 until announce)
+        assertTrue("measure before announce and callback", measure in 0 until announce && announce < finish)
     }
 
     @Test

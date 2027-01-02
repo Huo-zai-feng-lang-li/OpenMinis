@@ -46,11 +46,11 @@ internal object BubbleRowLocator {
     /** The persisted user row behind the user bubble at [index] in [messages]. */
     fun locateUserRow(messages: List<ChatMessage>, index: Int, rows: List<MessageEntity>): Located {
         val bubble = messages[index]
-        val ids = HashSet<String>(bubble.sourceDbIds.size + 1).apply {
-            add(bubble.id)
-            addAll(bubble.sourceDbIds)
-        }
+        // A generated bubble id can coincide with an older imported row. An explicit
+        // link is authoritative; a missing link is not permission to cut by ordinal.
+        val ids = bubble.sourceDbIds.ifEmpty { listOf(bubble.id) }
         rows.firstOrNull { it.role == "user" && it.id in ids }?.let { return Located(it, Via.LINKED) }
+        if (bubble.sourceDbIds.isNotEmpty()) return Located(null, Via.NONE)
 
         // Unlinked: the ordinal rule, counting the same rows the chat renders.
         val ordinal = messages.subList(0, index).count { it.role == "user" }
@@ -76,17 +76,19 @@ internal object BubbleRowLocator {
      *  - delete / edit remove from the group's FIRST bubble;
      *  - retry keeps through its LAST bubble.
      *
-     * A bubble with no [ChatMessage.sourceDbIds] (live send, mid-loop inject,
-     * steer, unpersisted placeholder) is a group of one.
+     * A live bubble can refer to the row by id while a restored sibling carries
+     * the same id only in sourceDbIds. Group membership must work both ways.
      */
     fun groupSpan(messages: List<ChatMessage>, index: Int): IntRange {
         val target = messages[index]
-        if (target.role != "user" || target.sourceDbIds.isEmpty()) return index..index
-        val rows = target.sourceDbIds.toSet()
+        if (target.role != "user") return index..index
+        val rows = target.sourceDbIds.ifEmpty { listOf(target.id) }
         var first = index
         var last = index
         messages.forEachIndexed { i, m ->
-            if (m.role == "user" && (m.id in rows || m.sourceDbIds.any { it in rows })) {
+            if (m.role != "user") return@forEachIndexed
+            val linked = if (m.sourceDbIds.isEmpty()) m.id in rows else m.sourceDbIds.any { it in rows }
+            if (linked) {
                 if (i < first) first = i
                 if (i > last) last = i
             }

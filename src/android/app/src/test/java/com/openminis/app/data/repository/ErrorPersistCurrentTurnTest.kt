@@ -240,7 +240,13 @@ class ErrorPersistCurrentTurnTest {
 
     @Test
     fun `every agentHistory rebuild from rows skips carriers`() {
-        val rebuilds = Regex("\\.add\\(entity\\.toLLMMessage\\(\\)\\)").findAll(vm).count()
+        // Two live spellings of the same rebuild: the older direct extension and
+        // the extracted ChatHistoryRebuild object. Both must carry the guard.
+        val rebuilds = Regex(
+            // Match the call PREFIX only: the helper call spans several arguments and
+            // naive bracket matching stops at the first inner ")".
+            "\\.add\\((?:entity\\.toLLMMessage\\(\\)|ChatHistoryRebuild\\.toLLMMessage\\(\\s*entity,)",
+        ).findAll(vm).count()
         val guards = Regex("if \\(ChatRepository\\.isEmptyAssistantCarrier\\(entity\\.role, entity\\.partsJson\\)\\) continue")
             .findAll(vm).count()
         assertTrue("expected rebuild sites", rebuilds >= 5)

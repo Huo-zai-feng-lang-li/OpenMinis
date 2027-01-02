@@ -1,9 +1,12 @@
 package com.openminis.app.sandbox.offload
 
 import android.speech.SpeechRecognizer
+import com.openminis.app.ProductionSources
 import com.openminis.app.offload.OffloadPermissionManager
 import com.openminis.app.sandbox.NativeOffloadRequest
 import com.openminis.app.sandbox.NativeOffloadResult
+import com.openminis.app.speech.MicLease
+import com.openminis.app.speech.VoiceOutputState
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -125,6 +128,7 @@ class SpeechOffloadHandlerTest {
         val err = out.getJSONObject("error")
         assertEquals("client_error", err.getString("code"))
         assertEquals(5, err.getInt("android_error"))
+        assertNull(MicLease.busyReason)
         assertEquals("ERROR_CLIENT", err.getString("android_error_name"))
         assertTrue(err.getString("message").contains("could not connect"))
         assertEquals(SpeechRecognizer.ERROR_CLIENT to Recognizers.REGULAR, sys.lastErrorRecorded)
@@ -163,6 +167,7 @@ class SpeechOffloadHandlerTest {
         val r = run(sys, "transcribe", "--duration", "3")
         assertEquals(SpeechCli.EXIT_ERROR, r.exitCode)
         assertEquals("timeout", json(r).getJSONObject("error").getString("code"))
+        assertNull(MicLease.busyReason)
     }
 
     @Test
@@ -329,6 +334,60 @@ class SpeechOffloadHandlerTest {
     }
 
     @Test
+    fun `chat brackets actual capture and cancels pending playback`() {
+        val engine = ProductionSources.read("speech/SpeechRecognitionEngine.kt").substringAfter("internal class SystemSpeechRecognitionEngine")
+        assertTrue(engine.indexOf("MicLease.tryAcquireForChat()") in 0 until engine.indexOf("take.service.startListening("))
+        val release = engine.substringAfter("fun release(abort:")
+        assertTrue(release.indexOf("service.destroy()") in 0 until release.indexOf("mic.close()"))
+        val player = ProductionSources.read("speech/ReadAloudPlayer.kt")
+        assertTrue(player.contains("playback?.cancel()") && player.contains("!VoiceOutputState.canPlay"))
+    }
+
+    @Test
+    fun `a chat lease beats stale idle checks for all mic commands including probe`() {
+        val sys = FakeSpeechSystem().apply { models = listOf(mock) } // micBusyReason still returns null
+        checkNotNull(MicLease.tryAcquireForChat()).use {
+            for (engine in listOf("system", "provider", "auto")) {
+                val r = run(sys, "transcribe", "--engine", engine)
+                assertEquals("busy", json(r).getJSONObject("error").getString("code"))
+            }
+            val probe = json(run(sys, "status", "--probe")).getJSONObject("data").getJSONObject("probe")
+            assertEquals("busy", probe.getString("result"))
+            assertTrue(sys.requests.isEmpty())
+            assertNull(sys.recordedSeconds)
+        }
+        assertNull(MicLease.busyReason)
+    }
+
+    @Test
+    fun `capture blocks new audio and a stale close cannot reopen the gate`() {
+        val enabled = VoiceOutputState.isEnabled.value
+        val muted = VoiceOutputState.isMuted.value
+        try {
+            VoiceOutputState.setEnabled(true)
+            VoiceOutputState.setMuted(false)
+            assertTrue(VoiceOutputState.canPlay)
+            val first = checkNotNull(MicLease.tryAcquireForChat())
+            first.use {
+                assertFalse(VoiceOutputState.canPlay)
+                VoiceOutputState.setMuted(true)
+                VoiceOutputState.activateForExplicitReadAloud() // A menu toggle cannot bypass capture.
+                assertFalse(VoiceOutputState.canPlay)
+            }
+            assertTrue(VoiceOutputState.canPlay)
+            checkNotNull(MicLease.tryAcquireForCommand()).use {
+                first.close()
+                assertFalse(VoiceOutputState.canPlay)
+                MicLease.tryAcquireForChat().use { assertNull(it) }
+            }
+            assertTrue(VoiceOutputState.canPlay)
+        } finally {
+            VoiceOutputState.setEnabled(enabled)
+            VoiceOutputState.setMuted(muted)
+        }
+    }
+
+    @Test
     fun `a second concurrent transcribe is busy`() {
         val entered = java.util.concurrent.CountDownLatch(1)
         val release = java.util.concurrent.CountDownLatch(1)
@@ -341,6 +400,7 @@ class SpeechOffloadHandlerTest {
         }
         val first = Thread { run(sys, "transcribe") }.apply { start() }
         assertTrue(entered.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        MicLease.tryAcquireForChat().use { assertNull(it) }
         val second = run(sys, "transcribe")
         release.countDown()
         first.join(5_000)
@@ -390,7 +450,17 @@ class SpeechOffloadHandlerTest {
 
     @Test
     fun `the provider engine records, uploads and says where the audio went`() {
-        val sys = FakeSpeechSystem().apply { models = listOf(mock) }
+        val sys = object : FakeSpeechSystem() {
+            override fun recordMic(seconds: Int, isCancelled: () -> Boolean): CaptureOutcome {
+                MicLease.tryAcquireForChat().use { assertNull(it) }
+                return super.recordMic(seconds, isCancelled)
+            }
+
+            override fun providerTranscribe(wav: ByteArray, language: String?): ProviderOutcome {
+                checkNotNull(MicLease.tryAcquireForChat()).close() // Upload no longer owns the mic.
+                return super.providerTranscribe(wav, language)
+            }
+        }.apply { models = listOf(mock) }
         val r = run(sys, "transcribe", "--engine", "provider", "--duration", "4", "--language", "zh-Hans-CN")
         assertEquals(0, r.exitCode)
         assertTrue(sys.requests.isEmpty())
@@ -494,7 +564,9 @@ class SpeechOffloadHandlerTest {
             models = listOf(mock)
             existingFile = f
         }
-        val r = run(sys, "transcribe", "--engine", "provider", "--source", "/var/minis/attachments/a.mp3")
+        val r = checkNotNull(MicLease.tryAcquireForChat()).use {
+            run(sys, "transcribe", "--engine", "provider", "--source", "/var/minis/attachments/a.mp3")
+        }
         assertEquals(0, r.exitCode)
         assertEquals(f, sys.decodedFile)
         val data = json(r).getJSONObject("data")
@@ -584,6 +656,7 @@ class SpeechOffloadHandlerTest {
         assertEquals(SpeechCli.EXIT_CANCELLED, r.exitCode)
         assertEquals("cancelled", json(r).getJSONObject("error").getString("code"))
         assertTrue(sys.uploads.isEmpty())
+        assertNull(MicLease.busyReason)
     }
 
     @Test
@@ -610,6 +683,7 @@ class SpeechOffloadHandlerTest {
         assertEquals(1, sys.requests.size)
         assertTrue(sys.uploads.isEmpty())
         assertNull(sys.lastErrorRecorded)
+        assertNull(MicLease.busyReason)
     }
 
     @Test

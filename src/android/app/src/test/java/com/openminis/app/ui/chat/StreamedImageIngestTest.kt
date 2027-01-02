@@ -157,6 +157,86 @@ class StreamedImageIngestTest {
         assertTrue(prepared.attachedFilesXml!!.contains("size=\"${raw.size}\""))
     }
 
+    @Test fun `a budget hole preserves the later photo and its queue owner, not the skipped files`() = ImageRealJvmCodec.with {
+        // ~24.5 MiB on the wire: 512 KiB raw no longer fits, but the later PNGs do.
+        val large = F.jpeg(16, 16).copyOf(3 * 1024 * 1024 + 64 * 1024)
+        val skipped = F.jpeg(24, 24).copyOf(512 * 1024)
+        val small = F.png(120, 4000) // has a downscale note
+        val compress = F.png(32, 32).copyOf(4 * 1024 * 1024) // ladder rewrites this copy to JPEG
+        val previous = prepare(mapOf("reuse.jpg" to skipped))
+        val previousRow = ChatPartsJson.buildUserPartsJson("old", previous.mediaRefPartsJson, previous.attachedFilesXml)
+        val reused = image("reuse.jpg").copy(uri = previous.imageOriginalUris.single(), fromMessageId = "old")
+        val doc = InputAttachment(fileName = "doc.pdf", uri = Uri.parse("content://test/doc.pdf"),
+            mimeType = "application/pdf", kind = InputAttachment.Kind.DOCUMENT)
+        val batch = listOf(
+            QueuedPrompt("a", "", listOf(doc) + List(6) { image("a$it.jpg") }),
+            QueuedPrompt("b", "", listOf(image("skip.jpg"), reused)),
+            QueuedPrompt("c", "", listOf(image("c.png", "image/png"))),
+            QueuedPrompt("d", "", listOf(image("d.png", "image/png"))),
+        )
+        val budgets = mutableListOf<ImageBudget.BudgetResult>()
+        val prepared = ChatAttachmentIngest.prepare(
+            attachments = batch.flatMap { it.attachments }, sessionId = sid, filesDir = filesDir,
+            mediaStore = store, clockMs = { 0L }, fileUri = Uri::fromFile,
+            openStream = { attachment ->
+                val bytes = when (attachment.fileName) {
+                    "doc.pdf" -> byteArrayOf(1)
+                    "skip.jpg" -> skipped
+                    "reuse.jpg" -> error("must reuse the stored copy")
+                    "c.png" -> small
+                    "d.png" -> compress
+                    else -> large
+                }
+                ByteArrayInputStream(bytes)
+            },
+            onBudgetMutated = { budgets += it }, deferNotices = true,
+            reuseSource = EditResendReuse.Source.of(listOf(previousRow)),
+        )
+        assertTrue(budgets.isEmpty())
+        prepared.publishNotices()
+        assertEquals(listOf(0, 1, 2, 3, 4, 5, 8, 9), budgets.single().keptIndices)
+        assertEquals(1, budgets.single().compressedCount)
+        assertEquals(listOf(1, 2, 3, 4, 5, 6, 9, 10, 0), prepared.attachmentInputIndices)
+        val names = List(6) { "a$it.jpg" } + listOf("c.png", "d.png")
+        assertEquals(names + "doc.pdf", prepared.attachmentNames)
+        assertEquals(names.map { UploadedFileRef.LINUX_DIR + it }, prepared.imageUploadPaths)
+        assertEquals(prepared.imageUploadPaths, prepared.imageParts.map { it.linuxPath })
+        assertEquals(names, prepared.imageOriginalUris.map { it.lastPathSegment })
+        val noted = prepared.imageModelNotes.withIndex().single { it.value != null }
+        assertEquals(6, noted.index)
+        assertEquals(8, budgets.single().keptIndices[noted.index])
+        assertTrue(checkNotNull(noted.value).contains(prepared.imageUploadPaths[noted.index]))
+        assertTrue(prepared.imageUploadPaths[noted.index].endsWith("/c.png"))
+        assertEquals("image/png", prepared.imageParts[6].mimeType)
+        assertEquals("image/jpeg", prepared.imageParts[7].mimeType)
+        assertArrayEquals(small, File(prepared.imageOriginalUris[6].path!!).readBytes())
+        assertArrayEquals(compress, File(prepared.imageOriginalUris[7].path!!).readBytes())
+        assertFalse(prepared.attachedFilesXml!!.contains("skip.jpg"))
+        assertFalse(prepared.attachedFilesXml!!.contains("reuse.jpg"))
+        assertFalse(File(uploads, "skip.jpg").exists())
+        assertArrayEquals(skipped, File(previous.imageOriginalUris.single().path!!).readBytes())
+        assertArrayEquals(skipped, File(previous.imageUris.single().path!!).readBytes())
+        val copies = uploads.parentFile!!.listFiles()!!.filter { it.isFile }.map { Uri.fromFile(it) }
+        assertEquals((previous.imageUris + prepared.imageUris).toSet(), copies.toSet())
+        val row = ChatPartsJson.buildUserPartsJson("", prepared.mediaRefPartsJson, prepared.attachedFilesXml)
+        val rebuilt = ChatHistoryRebuild.toLLMMessage(entity(row), store.mediaBaseDir) { null }
+        assertEquals(prepared.imageUploadPaths, rebuilt.imageParts.map { it.linuxPath })
+        prepared.imageParts.forEachIndexed { index, part ->
+            val ref = JSONObject(prepared.mediaRefPartsJson[index]).getJSONObject("value")
+            assertEquals(part.mimeType, ref.getString("mimeType"))
+            assertEquals(part.linuxPath, ref.getString("linuxPath"))
+            assertArrayEquals(part.data, File(prepared.imageUris[index].path!!).readBytes())
+            assertArrayEquals(part.data, rebuilt.imageParts[index].data)
+        }
+        val bubbles = batch.map { ChatMessage(id = it.id, role = "user", content = "", isQueued = true, queuedPromptId = it.id) }
+        val sent = ChatViewModel.drainedMessages(bubbles, batch, listOf("row"), prepared)
+        assertEquals(listOf("a", "c", "d"), sent.map { it.id })
+        assertEquals(listOf("c.png"), sent[1].attachmentNames)
+        assertEquals(prepared.imageUris[6], sent[1].imageUris.single())
+        assertEquals(prepared.imageOriginalUris[6], sent[1].imageOriginalUris.single())
+        assertEquals(prepared.nonImageUris, sent.first().attachmentUris)
+    }
+
     @Test fun `the source is read in pieces, never asked for all of it`() = ImageRealJvmCodec.with {
         val raw = F.jpeg(4032, 3024)
         var largest = 0
@@ -240,11 +320,37 @@ class StreamedImageIngestTest {
         assertEquals(emptyList<File>(), written)
     }
 
-    @Test fun `a source that cannot be opened is skipped as before`() = ImageRealJvmCodec.with {
+    @Test fun `a source that cannot be opened is skipped and reported once`() = ImageRealJvmCodec.with {
         val run = Run()
         val prepared = prepare(mapOf("gone.jpg" to ByteArray(0)), run, open = { null })
         assertTrue(prepared.imageParts.isEmpty() && prepared.attachmentNames.isEmpty())
-        assertEquals(emptyList<String>(), run.unsaved + run.tooLarge + run.undecodable)
+        assertEquals(listOf("gone.jpg"), run.unsaved)
+        assertTrue(run.tooLarge.isEmpty() && run.undecodable.isEmpty())
+    }
+
+    @Test fun `a stopped document opener cannot truncate or remove the replacement upload`() {
+        val document = InputAttachment(fileName = "same.pdf", uri = Uri.parse("content://test/same"),
+            mimeType = "application/pdf", kind = InputAttachment.Kind.DOCUMENT)
+        val replacement = "committed".toByteArray()
+        class Stop : RuntimeException()
+        var stopped = false
+        fun ingest(check: () -> Unit, open: () -> InputStream) = ChatAttachmentIngest.prepare(
+            attachments = listOf(document), sessionId = sid, filesDir = filesDir, mediaStore = store,
+            openStream = { open() }, clockMs = { 1000L }, onBudgetMutated = {},
+            fileUri = { Uri.fromFile(it) }, checkCancelled = check,
+        )
+        val failure = runCatching {
+            ingest({ if (stopped) throw Stop() }) {
+                // Reenter while the old provider has not returned a stream yet.
+                stopped = true
+                val retried = ingest({}) { ByteArrayInputStream(replacement) }
+                assertEquals(listOf("same.pdf"), retried.attachmentNames)
+                ByteArrayInputStream("stale".toByteArray())
+            }
+        }
+        assertTrue(failure.exceptionOrNull() is Stop)
+        assertEquals("same.pdf", uploadFiles().single().name)
+        assertArrayEquals(replacement, uploadFiles().single().readBytes())
     }
 
     @Test fun `stopping while the image is copied removes what was written and stops the send`() = ImageRealJvmCodec.with {

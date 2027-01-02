@@ -3,10 +3,12 @@ package com.openminis.app.ui.chat
 import android.net.Uri
 import com.openminis.app.ProductionSources
 import com.openminis.app.backup.BackupRecordMapper
+import com.openminis.app.data.db.MessageEntity
 import com.openminis.app.data.repository.AttachedFilesInventory
 import com.openminis.app.data.SessionFolderCopy
 import com.openminis.app.data.session.SessionStorage
 import com.openminis.app.data.storage.MediaStore
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
@@ -104,6 +106,76 @@ class OneCopyAttachmentTest {
         assertEquals(listOf(5000L), files.map { it.size })
     }
 
+    @Test fun `editing a real paste restores the original body both live and after reload`() {
+        val body = "甲".repeat(1201) + " [Pasted#2]"
+        for (original in listOf("说明 [Pasted#1]", "[Pasted#1] 文 [pasted#02] [Pasted#1] 尾", "[Pasted#1]")) {
+            val paste = checkNotNull(ChatAttachmentIngest.pastedParts(
+                original, { listOf(PastedText(1, body)) }, sid, store, Uri::fromFile,
+            ))
+            val prepared = prepare(emptyList())
+            val frame = checkNotNull(QueuedPromptBoundary.forComposer(original, emptyList(), prepared, paste))
+            val json = ChatPartsJson.buildUserPartsJson(original, emptyList(), bodyPartsJson = paste.partsJson, boundary = frame)
+            val row = MessageEntity("row", sid, "user", json, 0L, sortOrder = 0)
+            val live = ChatMessage(row.id, "user", frame.bubbleText(0), queuedOrigin = QueuedPromptOrigin.USER,
+                attachmentNames = paste.uiNames, attachmentUris = paste.uiUris)
+            val liveIndex = EditPasteIndex().apply { record(row.id, paste) }
+            val loadedIndex = EditPasteIndex()
+            val history = ChatHistoryRebuild.toLLMMessage(row, store.mediaBaseDir, File(filesDir, "minis-sessions"), loadedIndex) { null }
+            val loaded = checkNotNull(QueuedPromptBoundary.read(JSONArray(json))).expand(
+                live.copy(content = ""), emptyList(), paste.uiUris.indices.toList(),
+            ).single()
+            // Older direct sends have just text/mediaRef parts, with no presentation metadata.
+            val legacyIndex = EditPasteIndex()
+            val legacy = row.copy(partsJson = ChatPartsJson.buildUserPartsJson(original, emptyList(), bodyPartsJson = paste.partsJson))
+            val legacyHistory = ChatHistoryRebuild.toLLMMessage(legacy, store.mediaBaseDir, File(filesDir, "minis-sessions"), legacyIndex) { null }
+            val expected = original.replace("[Pasted#1]", body)
+            assertEquals(expected, history.content)
+            assertEquals(expected, legacyHistory.content)
+            assertEquals(original.replace("[Pasted#1]", ""), live.content)
+            assertEquals(live.content, loaded.content)
+            for ((target, index) in listOf(live to liveIndex, loaded to loadedIndex, live.copy(queuedOrigin = null) to legacyIndex)) {
+                val files = target.attachmentUris.mapIndexed { i, uri ->
+                    document(target.attachmentNames[i], "text/plain").copy(uri = uri, fromMessageId = target.id)
+                }
+                val draft = index.restore(target, target.content, files, nextId = 2)
+                assertTrue(draft.attachments.isEmpty())
+                assertEquals(paste.uiUris.size, draft.pasted.size)
+                assertTrue(draft.pasted.all { it.text == body })
+                val resent = checkNotNull(ChatAttachmentIngest.pastedParts(
+                    draft.text, { QueuedPromptBatching.editablePastes(target, draft.pasted) }, sid, store, Uri::fromFile,
+                ))
+                assertEquals(expected, resent.modelText)
+                val edited = QueuedPromptBoundary.forEdit(target, draft.text, draft.attachments, prepared, resent)
+                    ?: checkNotNull(QueuedPromptBoundary.forComposer(draft.text, draft.attachments, prepared, resent))
+                assertEquals(live.content, edited.bubbleText(0))
+                val newJson = ChatPartsJson.buildUserPartsJson(draft.text, emptyList(), bodyPartsJson = resent.partsJson, boundary = edited)
+                val replay = ChatHistoryRebuild.toLLMMessage(row.copy(partsJson = newJson), store.mediaBaseDir) { null }
+                assertEquals(expected, replay.content)
+                assertTrue(AttachedFilesInventory.uploadedFiles(newJson).isEmpty())
+            }
+        }
+        assertTrue(uploadFiles().isEmpty())
+    }
+
+    @Test fun `editing an uploaded text file with a paste name keeps it a reusable document`() {
+        val name = PastedMedia.fileNameFor(1)
+        val first = prepare(listOf(document(name, PastedMedia.MIME)))
+        val target = ChatMessage("old", "user", "说明", attachmentNames = first.attachmentNames, attachmentUris = first.nonImageUris)
+        val restored = document(target.attachmentNames.single(), PastedMedia.MIME)
+            .copy(uri = target.attachmentUris.single(), fromMessageId = target.id)
+        val index = EditPasteIndex()
+        // Even a paste with the same name in this row must not claim an uploads URI.
+        index.record(target.id, Uri.fromFile(File(store.mediaBaseDir, name)), 0, "not the document")
+        val draft = index.restore(target, target.content, listOf(restored), nextId = 1)
+        assertEquals(listOf(restored), draft.attachments)
+        assertTrue(draft.pasted.isEmpty())
+        val resent = prepare(draft.attachments)
+        assertEquals(first.nonImageUris, resent.nonImageUris)
+        assertEquals(first.attachedFilesXml, resent.attachedFilesXml)
+        assertArrayEquals(body, uploadFiles().single().readBytes())
+        assertTrue(mediaFiles().isEmpty())
+    }
+
     @Test fun `two files with one name get two files and two cards`() {
         val prepared = prepare(listOf(document("a b.txt", "text/plain"), document("a b.txt", "text/plain")))
         // [FIX-261203-02] OpenMinis#634: the space is kept (it used to become "_").
@@ -143,9 +215,17 @@ class OneCopyAttachmentTest {
         val src = ProductionSources.read("ui/chat/ChatViewModel.kt")
         val branch = src.substringAfter("// T150: non-image attachment").substringBefore("// T-imgsize: byte-level budget enforcement")
         assertTrue(branch.contains("AttachmentLimits.declaredTooLarge(sizeOf(attachment), isImage = false)"))
-        assertTrue(branch.contains("GuardedInputStream(input, AttachmentLimits.MAX_DOCUMENT_BYTES, check).copyTo(output, 64 * 1024)"))
+        assertTrue(branch.contains("copyUpload(uploadsHostDir, attachment.fileName, source, AttachmentLimits.MAX_DOCUMENT_BYTES, written, check)"))
         assertTrue(branch.contains("catch (e: AttachmentTooLargeException)"))
-        assertTrue(branch.contains("written.add(dest)"))
+        val image = src.substringAfter("fun ingestImage(", "").substringBefore("fun addModelImage(")
+        assertTrue(image.contains("copyUpload(uploadsHostDir, fileName, source, limitBytes, written)"))
+        val copy = src.substringAfter("private fun copyUpload(", "").substringBefore("\n    }\n")
+        assertTrue(copy.contains("GuardedInputStream(input, limit, check).copyTo(output, 64 * 1024)"))
+        assertTrue(copy.contains("uploadTarget(dir, name, reserve = true)"))
+        assertTrue(src.substringAfter("private fun uploadTarget(", "").substringBefore("\n    }\n").contains("file.createNewFile()"))
+        assertTrue(copy.contains("written.add(file)"))
+        assertTrue(copy.contains("written.remove(file)"))
+        assertTrue(copy.contains("file.delete()"))
         assertTrue(branch.contains("written.forEach { f -> runCatching { f.delete() } }"))
         assertTrue(branch.contains("unsaved.add(attachment.fileName)"))
         assertFalse("the second copy is gone", branch.contains("saveMediaStreamed("))
@@ -246,7 +326,7 @@ class OneCopyAttachmentTest {
         assertTrue(reopen.contains("inventoryFileUris.add(Uri.fromFile(java.io.File(uploads, e.name)))"))
         val built = vm.substringAfter("T-PARTS-FALLBACK").substringBefore("toolBlocks = blocks,")
         // A message that is only a file is kept, whichever form names the file.
-        assertTrue(built.contains("if (entity.role == \"user\" && text.isBlank() && restoredImageUris.isEmpty() &&"))
+        assertTrue(built.contains("if (boundary == null && entity.role == \"user\" && text.isBlank() && restoredImageUris.isEmpty() &&"))
         assertTrue(built.contains("inventoryFileUris.isEmpty() && restoredAttachmentUris.isEmpty()"))
         assertTrue(built.contains("attachmentNames = restoredImageNames + inventoryFileNames + restoredFileNames,"))
         assertTrue(built.contains("attachmentUris = inventoryFileUris + restoredAttachmentUris,"))
@@ -255,9 +335,9 @@ class OneCopyAttachmentTest {
         val ui = ProductionSources.read("ui/chat/ChatUserMessageUI.kt")
         assertTrue(ui.contains("missing = rememberAttachmentFileMissing(uri),"))
         assertTrue(ui.contains("textDecoration = if (missing) TextDecoration.LineThrough else null,"))
-        val screen = ProductionSources.read("ui/chat/ChatScreen.kt")
-        assertTrue(screen.contains("} else if (AttachmentFileState.isMissing(uri)) {"))
-        assertTrue(screen.contains("context.getString(R.string.attachment_file_missing)"))
+        assertTrue(ui.contains("AttachmentFileState.isMissing(uri)"))
+        assertTrue(ui.contains("R.string.attachment_file_missing"))
+        assertTrue(ui.contains("stateDescription = missingLabel"))
     }
 
     @Test fun `the chat list previews a file-only message by the file's name, old or new`() {

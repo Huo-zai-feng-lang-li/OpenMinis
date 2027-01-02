@@ -219,6 +219,8 @@ data class ChatMessage(
      * existed — the line simply omits it then.
      */
     val modelName: String? = null,
+    /** Null for unframed/legacy rows. A user quoting even a complete callback is still a user. */
+    val queuedOrigin: QueuedPromptOrigin? = null,
 ) {
     /**
      * [T-bridge-message-ui-leak-android] True when this UI message is the
@@ -239,7 +241,10 @@ data class ChatMessage(
     // nudge"): a nudge row synced from another platform never becomes a bubble.
     val isInternalBridge: Boolean
         get() = (role == "assistant" && isInternalBridgeText(content)) ||
-            (role == "user" && isInternalUserNudgeText(content))
+            // A real user can quote a nudge verbatim. The persisted origin wins:
+            // only a row with no USER origin can be the app's own hidden note.
+            (role == "user" && queuedOrigin != QueuedPromptOrigin.USER &&
+                isInternalUserNudgeText(content))
 
     companion object {
         /** Bridge wording older builds put before a user follow-up injected
@@ -401,6 +406,10 @@ data class QueuedPrompt(
      *  model this finished sub agent callback is waiting; see
      *  [QueuedCallbackReminder]. In memory only. */
     val reminderSent: Boolean = false,
+    /** [T-user-ask-deferred] This prompt IS the app's answer to a deferred
+     *  card: its trailing ANSWER_REMINDER is app-authored and hidden, unlike a
+     *  user who types the same sentence. In memory only. */
+    val deferredAnswer: Boolean = false,
 ) {
     val isScheduledFire: Boolean get() = scheduledTaskId != null
 }

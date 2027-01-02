@@ -1,6 +1,8 @@
 package com.openminis.app.data.session
 
 import java.io.File
+import java.io.IOException
+import java.nio.file.Files
 
 /**
  * [T-android-child-session-delete-storage] The on-disk footprint of a session,
@@ -22,12 +24,26 @@ class SessionStorage(private val filesDir: File) {
 
     fun sessionDir(sessionId: String): File = File(sessionsRoot, sessionId)
 
-    /** Every dated media directory belonging to [sessionId]. */
-    fun mediaDirs(sessionId: String): List<File> {
-        if (!mediaRoot.exists()) return emptyList()
-        return mediaRoot.walkTopDown()
-            .filter { it.isDirectory && it.name == sessionId && it != mediaRoot }
-            .toList()
+    /** A matching name inside another session’s tree is NOT a root we may delete. */
+    fun mediaDirs(sessionId: String): List<File> = mediaDays()
+        .flatMap { it.listFiles().orEmpty().asSequence() }
+        .filter { it.name == sessionId && !isSymlink(it) && it.isDirectory }
+        .toList()
+
+    /** Both copy and delete stop at yyyy/MM/dd, without following directory links. */
+    internal fun mediaDays(strict: Boolean = false): Sequence<File> {
+        val root = mediaRoot
+        if (Files.isSymbolicLink(root.toPath()) || Files.notExists(root.toPath())) return emptySequence()
+        fun dirs(parent: File, digits: Int): Sequence<File> {
+            val entries = parent.listFiles() ?: if (strict) {
+                throw IOException("Cannot list dated media")
+            } else return emptySequence()
+            return entries.asSequence().filter { entry ->
+                entry.name.length == digits && entry.name.all { it in '0'..'9' } &&
+                    !Files.isSymbolicLink(entry.toPath()) && entry.isDirectory
+            }
+        }
+        return dirs(root, 4).flatMap { dirs(it, 2) }.flatMap { dirs(it, 2) }
     }
 
     fun minisSize(sessionId: String): Long = directorySize(sessionDir(sessionId))
@@ -165,7 +181,7 @@ class SessionStorage(private val filesDir: File) {
      * Best effort, like deleteRecursively: keeps going past failures and
      * returns true only when nothing is left.
      */
-    private fun deleteTreeNoFollow(root: File): Boolean {
+    internal fun deleteTreeNoFollow(root: File): Boolean {
         val rootPath = root.toPath()
         if (!java.nio.file.Files.exists(rootPath, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return true
         try {

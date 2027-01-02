@@ -1,6 +1,5 @@
 package com.openminis.app.capsule
 
-import android.graphics.Bitmap
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -17,11 +16,9 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
+import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -35,11 +32,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import com.openminis.app.R
 import com.openminis.app.accessibility.MinisAccessibilityService
+import com.openminis.app.display.AgentDisplayApi
 import com.openminis.app.display.MinisAgentDisplayManager
 import com.openminis.app.logging.AppLogger
 
 /**
- * The expanded "PiP": tapping the capsule frame grows the preview into a
+ * The expanded "PiP": the in-app screen opens the selected preview in a
  * full-screen a11y overlay (same TYPE_ACCESSIBILITY_OVERLAY mechanism as
  * the capsule, so no overlay permission). Tap anywhere, or ×, to collapse.
  * Ported in spirit from Mika `ui/AgentPip.kt` (Apache-2.0): Mika expands
@@ -51,29 +49,38 @@ object VdAgentPip {
     private const val TAG = "VdCapsule"
 
     private var pipWindow: VdOverlayWindow? = null
-    private var pipHost: VdOverlayHost? = null
+    private var pipTarget: MutableState<AgentDisplayApi>? = null
     private var pipService: MinisAccessibilityService? = null
 
-    /** Open the fullscreen preview of [displayId]; no-ops if it is already open. */
+    /** Move an existing PiP to the new session without opening a collapsed one. */
+    internal fun rebindIfOpen(service: MinisAccessibilityService, target: AgentDisplayApi): Boolean {
+        val binding = pipTarget ?: return false
+        if (pipService !== service || pipWindow?.isOpen != true) return false
+        binding.value = target
+        return true
+    }
+
+    /** Open the requested display or retarget the existing full-screen preview. */
     fun expand(service: MinisAccessibilityService?, displayId: Int, onClosed: () -> Unit) {
-        if (pipWindow?.isOpen == true) return
-        val svc = service ?: MinisAccessibilityService.getInstance() ?: return
-        if (pipService !== svc) {
-            close()
-            pipHost = VdOverlayHost(svc)
-            pipService = svc
-        }
-        val host = pipHost!!
-        val window = host.open(
+        val svc = service ?: MinisAccessibilityService.getInstance() ?: return close()
+        val target = MinisAgentDisplayManager.get(displayId) ?: return close()
+        if (rebindIfOpen(svc, target)) return
+        close()
+        val binding = mutableStateOf(target)
+        val window = VdOverlayHost(svc).open(
             OverlayPlacement(android.view.Gravity.CENTER),
             onOutside = { collapse(onClosed) },
         ) {
-            PipContent(displayId)
+            val display = binding.value
+            key(display) { PipContent(display) }
         } ?: run {
             AppLogger.warning(TAG, "pip overlay unavailable, capsule preview stays")
             return
         }
         window.setFullScreen(true)
+        if (!window.isOpen) return
+        pipService = svc
+        pipTarget = binding
         pipWindow = window
     }
 
@@ -81,6 +88,8 @@ object VdAgentPip {
     fun close() {
         pipWindow?.close()
         pipWindow = null
+        pipTarget = null
+        pipService = null
     }
 
     private fun collapse(onClosed: () -> Unit) {
@@ -89,22 +98,11 @@ object VdAgentPip {
     }
 
     @Composable
-    private fun PipContent(displayId: Int) {
-        val display = remember(displayId) { MinisAgentDisplayManager.get(displayId) }
-        var frame: Bitmap? by remember { mutableStateOf(null) }
+    private fun PipContent(display: AgentDisplayApi) {
+        val displayId = display.displayId
+        val frame = rememberPreviewFrame(display)
         val context = LocalContext.current
         val density = LocalDensity.current
-
-        LaunchedEffect(displayId) {
-            val d = display ?: return@LaunchedEffect
-            d.frames.previewFrames(1_000L / PREVIEW_FPS) { a, b ->
-                a != null && b != null && sameFrame(a, b)
-            }.collect { f ->
-                val prev = frame
-                if (f != null && prev != null && prev !== f) prev.recycle()
-                frame = f
-            }
-        }
 
         Box(
             modifier = Modifier

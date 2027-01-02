@@ -276,9 +276,12 @@ class UserAskDeferredDeliveryTest {
 
     @Test fun `the user bubble hides the note for the model, a note-only row is kept`() {
         val msg = "1. Which DB? → Postgres\n" + UserAskDeferred.ANSWER_REMINDER
-        assertEquals("1. Which DB? → Postgres", ChatViewModel.userBubbleText(msg))
+        // Only the app's own deferred answer carries deferredAnswer = true. A user who
+        // types the same sentence by hand keeps every character.
+        assertEquals("1. Which DB? → Postgres", ChatViewModel.userBubbleText(msg, deferredAnswer = true))
         assertEquals("plain", ChatViewModel.userBubbleText("plain"))
         assertEquals(UserAskDeferred.ANSWER_REMINDER, ChatViewModel.userBubbleText(UserAskDeferred.ANSWER_REMINDER))
+        assertEquals(msg, ChatViewModel.userBubbleText(msg))
     }
 
     @Test fun `view model wiring`() {
@@ -318,9 +321,15 @@ class UserAskDeferredDeliveryTest {
         val wrapper = vm.substringAfter("private suspend fun runAgentLoop(").substringBefore("private suspend fun runAgentLoopBody(")
         assertTrue(wrapper.substringAfter("} finally {").contains("UserAskCenter.releaseUnstoredDeferred(activeSessionId)"))
         // A message the user types closes an open deferred card in memory before its request.
-        val send = vm.substringAfter("UserAskRecoveryCoordinator.supersedeRecovered(activeSessionId)?.let { parts ->")
+        val send = vm.substringAfter("UserAskRecoveryCoordinator.supersedeRecovered(activeSessionId)")
         assertTrue(send.substringBefore("if (editingId != null)").contains("supersedeDeferredAsks(activeSessionId)"))
         // Every live user bubble hides the model's note.
-        assertEquals(3, vm.split("content = userBubbleText(").size - 1)
+        // Three live user-bubble paths, with different text sources now:
+        //   plain composer send      -> userBubbleText(trimmed, origin)
+        //   queued prompt bubble     -> boundary.bubbleText(0)
+        //   edit resend bubble       -> editBoundary?.bubbleText(0) ?: userBubbleText(...)
+        assertEquals(1, vm.split("content = userBubbleText(").size - 1)
+        assertEquals(1, vm.split("content = boundary.bubbleText(0)").size - 1)
+        assertEquals(1, vm.split("editBoundary?.bubbleText(0) ?: userBubbleText(").size - 1)
     }
 }

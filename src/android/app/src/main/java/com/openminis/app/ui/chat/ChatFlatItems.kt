@@ -136,6 +136,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import com.openminis.app.BuildConfig
 import com.openminis.app.R
+import com.openminis.app.agent.jobs.AgentCallback
 import com.openminis.app.data.FileMentionIndex
 import com.openminis.app.logging.AppLogger
 import com.openminis.app.ui.components.MinisAlertDialog
@@ -320,13 +321,6 @@ internal sealed class FlatChatItem {
     }
 
     /**
-     * [T-p2-agent-callback] An <agent_callback> user-role message rendered as
-     * a compact callback card rather than a right-aligned user bubble. Only
-     * emitted when the transcript has NO delegate block for that child
-     * session (a scheduled child-of-current run); when the block exists it
-     * already carries the final result in place and the callback is hidden.
-     */
-    /**
      * [T-android-scheduled-task-card] A fired scheduled task. Carries the
      * parsed marker so the card can show the next fire time and offer to
      * cancel, neither of which the raw message text can express.
@@ -342,9 +336,10 @@ internal sealed class FlatChatItem {
         override fun hashCode(): Int = message.hashCode()
     }
 
+    /** One envelope, without the follow-up text or attachments that share its row. */
     class AgentCallbackCard(
         val message: ChatMessage,
-        val callback: com.openminis.app.agent.jobs.AgentCallback,
+        val callback: AgentCallback,
     ) : FlatChatItem() {
         override val key = "callback:${message.id}"
         override val contentType = "callback"
@@ -683,12 +678,32 @@ internal fun streamingOverlaySubset(
  *
  * Kept beside the branch it mirrors so the two cannot drift apart.
  */
-internal fun ChatMessage.rendersAsUserBubble(): Boolean {
-    if (role != "user") return false
-    if (com.openminis.app.scheduled.ScheduledTaskMarker.parse(content) != null) return false
-    if (com.openminis.app.agent.jobs.AgentCallback.isCallbackText(content)) return false
-    return true
+internal fun ChatMessage.rendersAsUserBubble(): Boolean = displayedUserBubble() != null
+
+// A persisted user prompt can itself be an example of a complete system envelope.
+internal fun ChatMessage.scheduledMarker() =
+    if (role != "user" || queuedOrigin == QueuedPromptOrigin.USER) null
+    else com.openminis.app.scheduled.ScheduledTaskMarker.parse(content)
+
+internal fun ChatMessage.callbackPrefix(): AgentCallback.Prefix? {
+    if (role != "user" || queuedOrigin == QueuedPromptOrigin.USER) return null
+    return AgentCallback.splitLeading(content, singleReport = queuedOrigin == QueuedPromptOrigin.PROGRAMMATIC)
 }
+
+/** The exact bubble (including its attachments) that flat rows and user actions see. */
+internal fun ChatMessage.displayedUserBubble(prefix: AgentCallback.Prefix? = callbackPrefix()): ChatMessage? {
+    if (role != "user" || scheduledMarker() != null) return null
+    if (prefix == null) return this
+    return if (hasUserPart(prefix.remainder)) copy(content = prefix.remainder) else null
+}
+
+internal fun ChatMessage.hasUserPart(text: String): Boolean =
+    text.isNotBlank() || imageUris.isNotEmpty() || attachmentNames.isNotEmpty()
+
+internal fun ChatMessage.callbackCardMessage(xml: String): ChatMessage = copy(
+    content = xml, imageUris = emptyList(), imageOriginalUris = emptyList(),
+    attachmentNames = emptyList(), attachmentUris = emptyList(),
+)
 
 /**
  * [UI-261101-06] The gap above a user bubble depends on how the reply ends: a
@@ -797,7 +812,7 @@ internal fun buildFlatChatItems(
             // user's typing. Checked before the callback branch: the two
             // markers are disjoint, and this keeps the plain-bubble fallthrough
             // in one place.
-            val sched = com.openminis.app.scheduled.ScheduledTaskMarker.parse(message.content)
+            val sched = message.scheduledMarker()
             if (sched != null) {
                 out.add(dedupe(FlatChatItem.ScheduledTaskCardItem(message, sched)))
                 continue
@@ -820,24 +835,23 @@ internal fun buildFlatChatItems(
             // 8417eb68f (progress) and 7985d161e (final); this is the port.
             // The child-id scan that fed the dedup walked every message and
             // block on each flatten and nothing reads it now, so it goes too.
-            val callback = if (com.openminis.app.agent.jobs.AgentCallback.isCallbackText(message.content))
-                com.openminis.app.agent.jobs.AgentCallback.parse(message.content) else null
-            if (callback != null) {
-                out.add(dedupe(FlatChatItem.AgentCallbackCard(message, callback)))
-                continue
+            val prefix = message.callbackPrefix()
+            prefix?.envelopes?.forEach { (xml, callback) ->
+                out.add(dedupe(FlatChatItem.AgentCallbackCard(message.callbackCardMessage(xml), callback)))
             }
+            val bubble = message.displayedUserBubble(prefix) ?: continue
             // [T-android-candidate-bubble-gap] Flag when the previous message
             // is also a user message so the bubble can add a separating top
             // gap — back-to-back candidate / queued sends otherwise have no
             // AssistantHeader between them and visually merge.
-            val prevIsUser = idx > 0 && messages[idx - 1].role == "user"
+            val prevIsUser = prefix == null && idx > 0 && messages[idx - 1].role == "user"
             val above = out.lastOrNull { it !is FlatChatItem.AssistantUsage }
             val replyBlank = when (above) {
                 is FlatChatItem.AssistantText -> replyBlankAboveBubbleDp(above.block.content)
                 is FlatChatItem.AssistantMarkdownBlock -> replyBlankAboveBubbleDp(above.rawText)
                 else -> 0f
             }
-            out.add(dedupe(FlatChatItem.UserBubble(message, precededByUser = prevIsUser, replyBlankDp = replyBlank)))
+            out.add(dedupe(FlatChatItem.UserBubble(bubble, precededByUser = prevIsUser, replyBlankDp = replyBlank)))
             continue
         }
         // System messages (slash-command notices, compact divider, etc.) render
@@ -1115,8 +1129,7 @@ internal fun buildFlatChatItems(
 internal object AssistantHeaderRule {
     /** A user-role message the system wrote: it renders as a card, not as a turn. */
     fun isSystemWrittenTurn(message: ChatMessage): Boolean =
-        com.openminis.app.agent.jobs.AgentCallback.isCallbackText(message.content) ||
-            (message.role == "user" && com.openminis.app.scheduled.ScheduledTaskMarker.parse(message.content) != null)
+        message.role == "user" && !message.rendersAsUserBubble()
 }
 
 

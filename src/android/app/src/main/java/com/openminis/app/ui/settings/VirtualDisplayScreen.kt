@@ -49,6 +49,7 @@ import com.openminis.app.display.AgentDisplayApi
 import com.openminis.app.display.MinisAgentDisplayManager
 import com.openminis.app.display.VdCreateResult
 import com.openminis.app.offload.ShizukuManager
+import com.openminis.app.service.SessionActivityTracker
 import com.openminis.app.shizuku.MinisShellClient
 import com.openminis.app.sandbox.PRootKernel
 import kotlinx.coroutines.Dispatchers
@@ -173,6 +174,7 @@ fun VirtualDisplayScreen(onBack: () -> Unit) {
                                     dpi.toIntOrNull() ?: 420,
                                 )
                                 if (r is VdCreateResult.Failed) error(r.code + ": " + r.message)
+                                SessionActivityTracker.onVirtualDisplayCreated()
                             }
                         },
                     )

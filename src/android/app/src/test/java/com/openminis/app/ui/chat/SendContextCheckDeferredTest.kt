@@ -54,9 +54,32 @@ class SendContextCheckDeferredTest {
         val arm = send.indexOf("sendIngestStopped.set(false)")
         assertTrue(arm > claim && arm < send.indexOf("viewModelScope.launch {"))
         assertTrue(send.indexOf("sendIngestStopped.set(false)", arm + 1) < 0)
-        val afterCheck = send.substringAfter("val action = checkContextBeforeSend()").substringBefore("ensureSession(SessionCreationReason.SEND)")
-        assertTrue(afterCheck.contains("kotlinx.coroutines.yield()\n                if (sendIngestStopped.get()) {"))
-        assertTrue(afterCheck.contains("restoreDraftAfterStoppedSend(text, currentAttachments)"))
+        assertTrue(send.contains("fun stopRequested() = sendIngestStopped.get() || stopGeneration.get() != stopAtStart"))
+        val guard = send.substringAfter("fun stoppedBeforeSetup(): Boolean {", "").substringBefore("viewModelScope.launch {")
+        assertTrue(guard.indexOf("if (!stopRequested()) return false") in 0 until guard.indexOf("restoreDraftAfterStoppedSend(sentDraft)"))
+        val check = "if (stoppedBeforeSetup()) return@launch"
+        val load = send.indexOf("sessionLoaded.first { it }")
+        val frame = send.indexOf("awaitFrameDrawn()")
+        val measure = send.indexOf("val action = checkContextBeforeSend()")
+        val yieldAt = send.indexOf("kotlinx.coroutines.yield()", measure)
+        val branch = send.indexOf("if (action != PreSendContextAction.PROCEED)", measure)
+        assertTrue(send.indexOf(check, load) in load until frame)
+        assertTrue(send.indexOf(check, frame) in frame until measure)
+        assertTrue(yieldAt > measure && send.indexOf(check, yieldAt) in yieldAt until branch)
+    }
+
+    @Test fun `a stopped pre-send compact cannot fall through to send anyway`() {
+        val pending = vm.substringAfter("fun compactAndSendPending(", "").substringBefore("fun sendPendingWithoutCompacting(")
+        val await = pending.indexOf("val ok = awaitCompaction()")
+        val send = pending.indexOf("sendMessage(text, skipContextCheck = true")
+        val stop = "if (stopped()) return@launch"
+        assertTrue(pending.indexOf("val stopAtStart = stopGeneration.get()") in 0 until await)
+        assertTrue(pending.contains("ensureCurrentChat(epoch, sid = sid)"))
+        assertTrue(pending.contains("if (stopGeneration.get() == stopAtStart) return false"))
+        assertTrue(pending.indexOf(stop) in 0 until await && pending.indexOf(stop, await) in await until send)
+        for (cancel in listOf("fun cancelCompact()", "fun cancelStream(keepBackground:")) {
+            assertTrue(vm.substringAfter(cancel, "").take(250).contains("stopGeneration.incrementAndGet()"))
+        }
     }
 
     @Test

@@ -27,7 +27,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.RememberObserver
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -46,7 +49,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.openminis.app.R
 import com.openminis.app.accessibility.MinisAccessibilityService
+import com.openminis.app.display.AgentDisplayApi
 import com.openminis.app.display.MinisAgentDisplayManager
+import com.openminis.app.display.SharedVdFrame
 import com.openminis.app.logging.AppLogger
 import com.openminis.app.shizuku.MinisShellClient
 import kotlinx.coroutines.Dispatchers
@@ -85,12 +90,55 @@ fun <T> Flow<T>.previewFrames(
 
 /**
  * A new frame equal to the previous one (same instance, or same size +
- * pixels) is not pushed. The virtual display recycles its old previews, so
- * check [Bitmap.isRecycled] before pixel-comparing.
+ * pixels) is not pushed. Check [Bitmap.isRecycled] before pixel-comparing.
  */
 fun sameFrame(a: Bitmap, b: Bitmap): Boolean =
     a === b || (!a.isRecycled && !b.isRecycled &&
         a.width == b.width && a.height == b.height && a.sameAs(b))
+
+// A collected replacement may arrive before Compose retires the previous Image. Keep its
+// draw reference until it leaves composition, even when the next composition is abandoned.
+private class PreviewImage(frame: SharedVdFrame) : RememberObserver {
+    private val held = frame.tryRetain()
+    val bitmap: Bitmap? get() = held?.bitmap
+
+    override fun onRemembered() = Unit
+    override fun onForgotten() { held?.release() }
+    override fun onAbandoned() = onForgotten()
+}
+
+@Composable
+internal fun rememberPreviewFrame(display: AgentDisplayApi, paused: Boolean = false): Bitmap? {
+    var sampled by remember(display) { mutableStateOf<SharedVdFrame?>(null) }
+    LaunchedEffect(display, paused) {
+        if (paused) return@LaunchedEffect // The composed Image keeps the frozen frame.
+        var held: SharedVdFrame? = null
+        try {
+            // Conflation can deliver an already retired frame. Never inspect its pixels first.
+            display.frames.previewFrames().collect { candidate ->
+                val next = candidate?.tryRetain()
+                if (candidate != null && next == null) return@collect // A real null clears the preview.
+                val previous = held
+                // Drop the incoming claim on a duplicate or failure; only a swap retires the old one.
+                var discard = next
+                try {
+                    if (previous != null && next != null && sameFrame(previous.bitmap, next.bitmap)) {
+                        return@collect
+                    }
+                    sampled = next
+                    held = next
+                    discard = previous
+                } finally {
+                    discard?.release()
+                }
+            }
+        } finally {
+            held?.release()
+        }
+    }
+    val current = sampled
+    return remember(current) { current?.let(::PreviewImage) }?.bitmap
+}
 
 /**
  * The capsule controller: mounts the floating virtual-display preview on the
@@ -101,11 +149,9 @@ fun sameFrame(a: Bitmap, b: Bitmap): Boolean =
  * or the a11y service destroyed → windows removed.
  *
  * Session-bound ([vd-session-binding]): the window tracks the display owned
- * by the ACTIVE chat session only (MinisAgentDisplayManager.
- * currentSessionDisplayId), not merely "some display is alive" — other
- * sessions' displays keep living in the background with their capsule
- * closed; switching sessions mounts/unmounts the window without destroying
- * any display. OEM ROMs that kill the
+ * by the ACTIVE chat session only. Switching sessions rebinds the preview
+ * or closes it when the new session owns no display. Other displays keep
+ * running in the background. OEM ROMs that kill the
  * a11y service (MIUI re-bind) degrade to "no capsule" until
  * [onServiceConnected] re-mounts it; when the overlay is refused entirely
  * the fallback is the in-app preview (docs/virtual-display-preview.md).
@@ -121,10 +167,10 @@ object MinisCapsule {
     private var host: VdOverlayHost? = null
     private var hostService: MinisAccessibilityService? = null
     private var capsuleWindow: VdOverlayWindow? = null
+    private var capsuleTarget: MutableState<AgentDisplayApi>? = null
     private var capsulePlacement: OverlayPlacement? = null
     private var dragStart: OverlayPlacement? = null
     private var lastPlaceMs = 0L
-    private var managed = false
 
     private val onDisplayChanged: () -> Unit = { refresh() }
 
@@ -135,11 +181,14 @@ object MinisCapsule {
      */
     fun onServiceConnected(service: MinisAccessibilityService) {
         main.post {
-            if (!managed) {
+            if (service !== currentService()) return@post
+            if (hostService == null) {
                 MinisAgentDisplayManager.addChangeListener(onDisplayChanged)
-                managed = true
             }
+            // A rebind can invalidate the old overlay even on the same service instance.
+            closeWindows()
             host = VdOverlayHost(service)
+            hostService = service
             AppLogger.info(TAG, "onServiceConnected: active displays = ${MinisAgentDisplayManager.list().map { it.displayId }}")
             refresh()
         }
@@ -148,14 +197,15 @@ object MinisCapsule {
     /** Called from [MinisAccessibilityService.onDestroy]: the windows are gone with the token. */
     fun onServiceDestroyed() {
         main.post {
+            // An old service can finish destroying after its replacement connected.
+            if (hostService != null && hostService === currentService()) return@post
             teardown()
         }
     }
 
     /**
      * User tapped ×: the capsule is closed and stays closed until the next
-     * display create/release event re-mounts it (a11y service teardown
-     * always tears it down too).
+     * display create/release, session switch or service reconnect.
      */
     fun hide() {
         main.post {
@@ -164,8 +214,7 @@ object MinisCapsule {
     }
 
     /**
-     * Show the expanded PiP over the main screen for [displayId] (tap the
-     * capsule frame). No-ops when there is nothing to show.
+     * Expand the display selected in the in-app virtual display screen.
      */
     fun expandPip(displayId: Int) {
         main.post {
@@ -174,47 +223,38 @@ object MinisCapsule {
     }
 
     private fun refresh() {
-        val service = currentService() ?: return
-        if (service !== hostService) {
-            closeWindows()
-            host = VdOverlayHost(service)
-            hostService = service
-        }
-        // [vd-session-binding] Capsule-session binding: show ONLY the display
-        // owned by the ACTIVE chat session (set via
-        // MinisAgentDisplayManager.setCurrentSession from ChatScreen). Other
-        // sessions' displays keep living in the background but their
-        // capsule stays closed; switching back to a session that still owns
-        // a display re-mounts it. No display is destroyed on switch — the
-        // switch only moves the binding.
-        val targetId = MinisAgentDisplayManager.currentSessionDisplayId()
-        AppLogger.info(TAG, "refresh: active displays = ${MinisAgentDisplayManager.list().map { it.displayId }}, current-session display = $targetId, mounting = ${targetId != null}")
-        if (targetId == null) {
-            closeWindows()
-            return
-        }
-        val target = MinisAgentDisplayManager.get(targetId)
+        // A queued notification may outlive the service that registered it.
+        val service = hostService ?: return
+        if (service !== currentService()) return
+        val target = MinisAgentDisplayManager.currentSessionDisplay()
+        AppLogger.info(TAG, "refresh: current-session display = ${target?.displayId}")
         if (target == null) {
             closeWindows()
             return
         }
-        openCapsule(service, target.displayId)
+        // An unrelated display event must not override an explicit PiP selection.
+        if (capsuleTarget?.value !== target) VdAgentPip.rebindIfOpen(service, target)
+        openCapsule(target)
     }
 
-    private fun openCapsule(service: MinisAccessibilityService, displayId: Int) {
-        if (capsuleWindow?.isOpen == true) return
-        val host = host ?: VdOverlayHost(service).also {
-            this.host = it
-            hostService = service
+    private fun openCapsule(target: AgentDisplayApi) {
+        val bound = capsuleTarget
+        if (capsuleWindow?.isOpen == true && bound != null) {
+            bound.value = target
+            return
         }
+        val host = host ?: return
         val area = host.area()
         val placement = OverlayPlacement(
             Gravity.BOTTOM or Gravity.END,
             x = area.insetRight + 48,
             y = area.insetBottom + 48,
         )
+        val binding = mutableStateOf(target)
         val window = host.open(placement, onOutside = null) {
-            CapsuleContent(displayId)
+            // Keep the dragged window, not the previous frame, pause flag or collector.
+            val display = binding.value
+            key(display) { CapsuleContent(display) }
         }
         if (window == null) {
             AppLogger.warning(TAG, "openCapsule failed: VdOverlayHost.open returned null (overlay window refused?)")
@@ -249,7 +289,8 @@ object MinisCapsule {
             }
         })
         capsuleWindow = window
-        AppLogger.info(TAG, "capsule mounted on display $displayId")
+        capsuleTarget = binding
+        AppLogger.info(TAG, "capsule mounted on display ${target.displayId}")
     }
 
     /**
@@ -284,6 +325,7 @@ object MinisCapsule {
     private fun closeWindows() {
         capsuleWindow?.close()
         capsuleWindow = null
+        capsuleTarget = null
         capsulePlacement = null
         dragStart = null
         VdAgentPip.close()
@@ -291,7 +333,6 @@ object MinisCapsule {
 
     private fun teardown() {
         MinisAgentDisplayManager.removeChangeListener(onDisplayChanged)
-        managed = false
         closeWindows()
         host = null
         hostService = null
@@ -303,18 +344,17 @@ object MinisCapsule {
 
 /**
  * The capsule card: drag-anywhere live preview of virtual display
- * [displayId]. Tap the frame to expand into the fullscreen PiP
- * ([VdAgentPip]). Top bar: back / pause-eye / close — back injects
+ * [display]. Tap the frame to expand the card in place. Back injects
  * KEYCODE_BACK into the virtual display via the shell host; × hides the
  * capsule; the eye freezes/releases the frame stream.
  */
 @Composable
-fun CapsuleContent(displayId: Int) {
-    val display = remember(displayId) { MinisAgentDisplayManager.get(displayId) }
+private fun CapsuleContent(display: AgentDisplayApi) {
+    val displayId = display.displayId
     val context = LocalContext.current
     val displayIdLabel = stringResource(R.string.capsule_vd_display, displayId)
-    var frame: Bitmap? by remember { mutableStateOf(null) }
     var paused by remember { mutableStateOf(false) }
+    val frame = rememberPreviewFrame(display, paused)
     var tick by remember { mutableStateOf(0L) }
     // [T-vd-capsule-app-title] The card names the app the agent actually
     // launched on this screen. `launchedApp` is a binder lookup with no shell
@@ -344,21 +384,6 @@ fun CapsuleContent(displayId: Int) {
     val minimizedState = remember { mutableStateOf(false) }
     val minimized = minimizedState.value
 
-    // Stream: the display's preview frames (≤10 fps upstream, short side
-    // ≤360px) throttled to ≤PREVIEW_FPS and deduped; cancel when paused.
-    LaunchedEffect(displayId, paused) {
-        if (paused) return@LaunchedEffect
-        val d = display ?: return@LaunchedEffect
-        d.frames.previewFrames(1_000L / PREVIEW_FPS) { a, b ->
-            a != null && b != null && sameFrame(a, b)
-        }.collect { f ->
-            val prev = frame
-            if (f != null && prev != null && prev !== f) prev.recycle()
-            frame = f
-            tick++
-        }
-    }
-
     // Re-evaluate the "stale" indicator once a second even without new frames.
     LaunchedEffect(displayId) {
         while (true) {
@@ -367,10 +392,10 @@ fun CapsuleContent(displayId: Int) {
         }
     }
 
-    val lastFrameAt = remember(displayId, tick) {
-        runCatching { display?.lastFrameAt() }.getOrNull()
+    val lastFrameAt = remember(displayId, tick, frame) {
+        runCatching { display.lastFrameAt() }.getOrNull()
     }
-    val nowNanos = remember(displayId, tick) { SystemClock.elapsedRealtimeNanos() }
+    val nowNanos = remember(displayId, tick, frame) { SystemClock.elapsedRealtimeNanos() }
     val stale = lastFrameAt != null && nowNanos - lastFrameAt > STALE_AFTER_NANOS
 
     // Card size: default 3/4 of screen width × 2/5 of screen height,

@@ -114,7 +114,7 @@ jobs:
           ls -la src/android/app/src/main/jniLibs/arm64-v8a/
           ls -la src/android/app/src/main/assets/proot-aarch64
 
-      - name: Unit tests (CLI R2, queue drain, session forks, composer, error persistence)
+      - name: Unit tests (CLI R2, queue, forks, composer, callbacks, error persistence)
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.1.12297006
         run: |
@@ -127,7 +127,10 @@ jobs:
             --tests 'com.openminis.app.ui.chat.SessionForkRoutingTest' \
             --tests 'com.openminis.app.ui.chat.ComposerSendRulesTest' \
             --tests 'com.openminis.app.data.repository.ErrorPersistCurrentTurnTest' \
-            --tests 'com.openminis.app.ui.chat.QueuedDrainGuardTest'
+            --tests 'com.openminis.app.ui.chat.QueuedDrainGuardTest' \
+            --tests 'com.openminis.app.agent.jobs.AgentCallbackTest' \
+            --tests 'com.openminis.app.ui.chat.ChatFlatItemsCallbackTest' \
+            --tests 'com.openminis.app.service.VirtualDisplayServiceStartTest'
 
       - name: Gradle build
         env:
@@ -172,4 +175,3 @@ jobs:
         with:
           name: openminis-doubao-asr
           path: dist/
-

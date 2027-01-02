@@ -102,10 +102,11 @@ class AgentForegroundService : Service() {
 
         /**
          * [T-vd-island-resident] True while any agent virtual display is
-         * live (in-process `MinisAgentDisplay`). Such a display keeps this
-         * service resident even when the agent tracker has nothing to run.
+         * live in the manager registry (in-process `MinisAgentDisplay` or
+         * shell-host `MinisShellAgentDisplay`). Such a display keeps this service
+         * resident even when the agent tracker has nothing to run.
          */
-        fun vdDisplayResident(): Boolean = MinisAgentDisplayManager.list().isNotEmpty()
+        fun vdDisplayResident(): Boolean = MinisAgentDisplayManager.hasLiveDisplay()
 
         /**
          * [FIX-261114-36] Whether a start may be followed by a stop, given
@@ -438,6 +439,17 @@ class AgentForegroundService : Service() {
     private var hasCompletionPending = false
     private var wasBusy = false
 
+    /**
+     * Virtual-display residency is a service reason separate from chat activity.
+     * The process-wide manager posts after it removes/creates a display, so this
+     * listener re-checks the live registry through the tracker instead of relying
+     * on a stale service-start decision. It is removed with the service to avoid
+     * an old instance acting on a later A→B→A display transition.
+     */
+    private val onVirtualDisplayChanged: () -> Unit = {
+        if (live === this) SessionActivityTracker.onVirtualDisplayChanged()
+    }
+
     override fun onCreate() {
         super.onCreate()
         live = this
@@ -475,6 +487,7 @@ class AgentForegroundService : Service() {
         }
         acquireWakeLock()
         startWakeLockCapTicker()
+        MinisAgentDisplayManager.addChangeListener(onVirtualDisplayChanged)
         startOverlayObserver()
         startAskingObserver()
         Log.d(TAG, "Service created")
@@ -723,6 +736,7 @@ class AgentForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        MinisAgentDisplayManager.removeChangeListener(onVirtualDisplayChanged)
         // Only if still the live one: a stop already cleared it, and a new
         // instance may have taken its place.
         if (live === this) live = null
@@ -2143,4 +2157,3 @@ class AgentForegroundService : Service() {
         return session
     }
 }
-

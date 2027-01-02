@@ -17,6 +17,7 @@ import android.os.SystemClock
 import android.view.Display
 import android.view.Surface
 import com.openminis.app.logging.AppLogger
+import com.openminis.app.shizuku.IMinisShell
 import com.openminis.app.shizuku.MinisShellClient
 import java.io.ByteArrayOutputStream
 import java.lang.reflect.Method
@@ -79,6 +80,31 @@ internal const val DEFAULT_DISPLAY_GROUP = -1
 /** Sentinel: the ROM would not tell us the group (hidden-API reflection). */
 internal const val DISPLAY_GROUP_UNREADABLE = Int.MIN_VALUE
 
+/** One producer reference, plus one per successful [tryRetain]. Never revive a stale sample. */
+class SharedVdFrame internal constructor(val bitmap: Bitmap) {
+    private var owners = 1
+
+    @Synchronized
+    fun tryRetain(): SharedVdFrame? {
+        if (owners == 0) return null
+        owners++
+        return this
+    }
+
+    @Synchronized
+    fun release() {
+        check(owners > 0) { "Preview frame already released" }
+        if (--owners == 0) bitmap.recycle()
+    }
+}
+
+/** Always called under frameLock, including black frames and shutdown. */
+private fun MutableStateFlow<SharedVdFrame?>.replacePreview(bitmap: Bitmap?) {
+    val previous = value
+    value = bitmap?.let(::SharedVdFrame)
+    previous?.release()
+}
+
 /**
  * What the app sees from an agent virtual display, no matter who owns it:
  * the P0 in-process owner ([MinisAgentDisplay], uid = app) or the M1 Shizuku
@@ -116,8 +142,8 @@ interface AgentDisplayApi : AutoCloseable {
     val width: Int
     val height: Int
     val hasFrameNow: Boolean
-    /** Live preview frames (short side ≤ 360px, black frames published as null). */
-    val frames: StateFlow<Bitmap?>
+    /** Borrowed preview (short side ≤360px, null on black). Retain before pixel access; release after use. */
+    val frames: StateFlow<SharedVdFrame?>
     /**
      * Full-frame PNG of the FRESHEST frame. [vd-png-freshness] fresh-first
      * contract: a frame is acquired on the spot when the reader's queue
@@ -207,8 +233,8 @@ class MinisAgentDisplay internal constructor(
      * near-black frames; showing them is pure noise — consumers fall
      * back to their placeholder instead).
      */
-    private val _frames = MutableStateFlow<Bitmap?>(null)
-    override val frames: StateFlow<Bitmap?> = _frames.asStateFlow()
+    private val _frames = MutableStateFlow<SharedVdFrame?>(null)
+    override val frames: StateFlow<SharedVdFrame?> = _frames.asStateFlow()
 
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
 
@@ -247,6 +273,7 @@ class MinisAgentDisplay internal constructor(
             val strideWidth = plane.rowStride / plane.pixelStride
             val capturedGeometry = geometry
             synchronized(frameLock) {
+                if (released) return
                 var bmp = fullFrame
                 if (bmp == null || bmp.width != strideWidth) {
                     bmp?.recycle()
@@ -264,9 +291,9 @@ class MinisAgentDisplay internal constructor(
                 // short side ≤ PREVIEW_SHORT_SIDE. Black frames (black-frame guard) publish
                 // null — showing them would be pure noise; consumers fall back to their
                 // placeholder.
-                _frames.value = if (black) null
-                    else vdUprightFrame(bmp, capturedGeometry,
-                        maxWidth = capturedGeometry.previewWidth(PREVIEW_SHORT_SIDE), paint)
+                _frames.replacePreview(if (black) null else vdUprightFrame(
+                    bmp, capturedGeometry, capturedGeometry.previewWidth(PREVIEW_SHORT_SIDE), paint,
+                ))
             }
         } finally {
             image.close()
@@ -430,8 +457,11 @@ class MinisAgentDisplay internal constructor(
 
     /** Release the display, its reader and the frame thread. Idempotent. */
     override fun release() {
-        if (released) return
-        released = true
+        synchronized(frameLock) {
+            if (released) return
+            released = true
+            _frames.replacePreview(null)
+        }
         handler.removeCallbacksAndMessages(null)
         // Finish on the frame thread to avoid racing a frame in flight.
         handler.post {
@@ -442,7 +472,6 @@ class MinisAgentDisplay internal constructor(
                 hasFrame = false
             }
         }
-        _frames.value = null
         thread.quitSafely()
         runCatching { virtualDisplay.release() }
             .onFailure { AppLogger.warning(TAG, "virtualDisplay.release($displayId) failed: ${it.message}") }
@@ -480,6 +509,7 @@ class MinisShellAgentDisplay internal constructor(
     override val bufferWidth: Int,
     override val bufferHeight: Int,
     override val dpi: Int,
+    internal val host: IMinisShell,
     /** Group the shell host read for this display; see [DISPLAY_GROUP_UNREADABLE]. */
     private val authoritativeGroup: Int = DISPLAY_GROUP_UNREADABLE,
 ) : AgentDisplayApi {
@@ -536,8 +566,8 @@ class MinisShellAgentDisplay internal constructor(
 
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
 
-    private val _frames = MutableStateFlow<Bitmap?>(null)
-    override val frames: StateFlow<Bitmap?> = _frames.asStateFlow()
+    private val _frames = MutableStateFlow<SharedVdFrame?>(null)
+    override val frames: StateFlow<SharedVdFrame?> = _frames.asStateFlow()
 
     private val process = Runnable {
         pending = false
@@ -570,6 +600,7 @@ class MinisShellAgentDisplay internal constructor(
             val strideWidth = plane.rowStride / plane.pixelStride
             val capturedGeometry = geometry
             synchronized(frameLock) {
+                if (released) return
                 var bmp = fullFrame
                 if (bmp == null || bmp.width != strideWidth) {
                     bmp?.recycle()
@@ -582,9 +613,9 @@ class MinisShellAgentDisplay internal constructor(
                 frameGeometry = capturedGeometry
                 val black = updateFrameInsight(bmp!!)
                 // Black-frame guard mirrors P0: near-black frames publish null.
-                _frames.value = if (black) null
-                    else vdUprightFrame(bmp, capturedGeometry,
-                        maxWidth = capturedGeometry.previewWidth(PREVIEW_SHORT_SIDE), paint)
+                _frames.replacePreview(if (black) null else vdUprightFrame(
+                    bmp, capturedGeometry, capturedGeometry.previewWidth(PREVIEW_SHORT_SIDE), paint,
+                ))
             }
         } finally {
             image.close()
@@ -678,8 +709,16 @@ class MinisShellAgentDisplay internal constructor(
      * process — see [MinisAgentDisplayManager.shellFallback].)
      */
     override fun release() {
-        if (released) return
-        released = true
+        if (releaseLocal()) MinisShellClient.releaseDisplay(host, displayId)
+    }
+
+    /** A disconnected host needs no IPC, but the app still owns the whole frame pipeline. */
+    internal fun releaseLocal(): Boolean {
+        synchronized(frameLock) {
+            if (released) return false
+            released = true
+            _frames.replacePreview(null)
+        }
         handler.removeCallbacksAndMessages(null)
         handler.post {
             runCatching { reader.close() }
@@ -687,12 +726,11 @@ class MinisShellAgentDisplay internal constructor(
                 fullFrame?.recycle()
                 fullFrame = null
                 hasFrame = false
-                _frames.value = null
             }
         }
         thread.quitSafely()
-        MinisShellClient.releaseDisplay(displayId)
         AppLogger.info(SHELL_TAG, "released shell-owned display $displayId")
+        return true
     }
 
     override fun close() = release()
@@ -835,12 +873,8 @@ object MinisAgentDisplayManager {
      * session that created it (a null owner is stored as "", i.e. "no
      * owner").
      *
-     * Why: the product rule is "同屏全局只活 1 块" — one live display at a
-     * time per screen, and it must FOLLOW its chat session. On session
-     * switch the caller invokes [releaseOtherSessions] to free every other
-     * session's display; the capsule overlay (MinisCapsule) is already
-     * bound to the display change listener, so its window disappears
-     * automatically when its display is released — no capsule-side change.
+     * A session switch only changes which display the capsule follows;
+     * other sessions keep their displays and frame pipelines alive.
      * The map is a thread-safe [java.util.concurrent.ConcurrentHashMap]
      * because the offload handler and the UI may read it without holding
      * [lock]; every mutation still happens under [lock].
@@ -858,9 +892,7 @@ object MinisAgentDisplayManager {
      *
      * [ownerSession] — session binding: the chat session id that owns this
      * display, recorded in [ownerSessions] (null = unowned, stored as "").
-     * Default null keeps every existing caller source-compatible; callers
-     * that pass it get "same-screen, only one live" semantics via
-     * [releaseOtherSessions] / [releaseSession] on session switch/teardown.
+     * The capsule follows the active owner via [setCurrentSession].
      *
      * Creation never accepts a display in the default group. A plain app
      * uid cannot hold ADD_TRUSTED_DISPLAY (which gates OWN_DISPLAY_GROUP),
@@ -975,18 +1007,12 @@ object MinisAgentDisplayManager {
         )
         display.setupDisplayConfiguration()
         if (awakeNeeded(display.flags, display.displayId)) awake.start(display.displayId)
-        synchronized(lock) {
-            active[display.displayId] = display
-            // Session binding: record the owning session (null → "") so
-            // releaseOtherSessions can free it on session switch.
-            ownerSessions[display.displayId] = ownerSession ?: ""
-        }
+        register(display, ownerSession)
         AppLogger.info(
             TAG,
             "created $name: displayId=${display.displayId} trusted=${display.trusted} " +
                 "group=$createdGroup flags=0x${flags.toString(16)}",
         )
-        notifyChanged()
         return VdCreateResult.Ok(display)
     }
 
@@ -1016,8 +1042,9 @@ object MinisAgentDisplayManager {
         inProcessError: String,
     ): VdCreateResult {
         AppLogger.info(TAG, "in-process creation failed ($inProcessError); trying Shizuku shell host")
-        val shellId = MinisShellClient.createDisplay(reader.surface, w, h, d)
-        if (shellId < 0) {
+        val host = MinisShellClient.ensureShell()
+        val shellId = host?.let { MinisShellClient.createDisplay(it, reader.surface, w, h, d) } ?: -1
+        if (host == null || shellId < 0) {
             reader.close()
             return VdCreateResult.Failed(
                 "SHELL_CREATION_FAILED",
@@ -1034,9 +1061,9 @@ object MinisAgentDisplayManager {
         // shared. The host runs as shell uid, where the field is readable.
         // API < 33 has no OWN_DISPLAY_GROUP at all, so a shared group is
         // expected there (foreground-only) and is not grounds for refusing.
-        val group = MinisShellClient.displayGroupId(shellId)
+        val group = MinisShellClient.displayGroupId(host, shellId)
         if (VdFlags.supportsOwnDisplayGroup(Build.VERSION.SDK_INT) && (group == null || group <= 0)) {
-            MinisShellClient.releaseDisplay(shellId)
+            MinisShellClient.releaseDisplay(host, shellId)
             reader.close()
             val observed = group?.let { "displayGroupId=$it" } ?: "displayGroupId unreadable"
             return VdCreateResult.Failed(
@@ -1051,19 +1078,54 @@ object MinisAgentDisplayManager {
         }
         if (group == null) AppLogger.warning(TAG, "shell displayGroupId unreadable; host already checked it")
         val display = MinisShellAgentDisplay(
-            context, reader, shellId, name, w, h, d,
+            context, reader, shellId, name, w, h, d, host,
             authoritativeGroup = group ?: DISPLAY_GROUP_UNREADABLE,
         )
         // Keep-awake for a shell-owned OWN_DISPLAY_GROUP display lives INSIDE
         // the host process (its own DisplayAwake port); the local one would
         // report user activity for a display it does not own.
-        synchronized(lock) { active[shellId] = display; ownerSessions[shellId] = ownerSession ?: "" }
+        if (!register(display, ownerSession)) {
+            display.release()
+            return VdCreateResult.Failed("SHELL_CREATION_FAILED", "Shell host disconnected during display creation")
+        }
         AppLogger.info(
             TAG,
             "shell host created display $shellId for $name (group=$group trusted=${display.trusted}; " +
                 "in-process: $inProcessError)",
         )
         return VdCreateResult.Ok(display)
+    }
+
+    private fun register(display: AgentDisplayApi, ownerSession: String?): Boolean {
+        val previous = synchronized(lock) {
+            // Serialize registration with the disconnect sweep, including death during createDisplay.
+            if (display is MinisShellAgentDisplay && !MinisShellClient.isCurrentHost(display.host)) return false
+            ownerSessions[display.displayId] = ownerSession ?: ""
+            active.put(display.displayId, display)
+        }
+        // A new display can reuse an id before the old host's death callback arrives.
+        (previous as? MinisShellAgentDisplay)?.releaseLocal()
+        notifyChanged()
+        return true
+    }
+
+    internal fun onShellDisconnected(host: IMinisShell) {
+        val removed = synchronized(lock) {
+            val lost = active.values.filterIsInstance<MinisShellAgentDisplay>().filter { it.host === host }
+            for (display in lost) {
+                active.remove(display.displayId)
+                ownerSessions.remove(display.displayId)
+            }
+            lost
+        }
+        if (removed.isEmpty()) return
+        removed.forEach { it.releaseLocal() }
+        notifyChanged()
+    }
+
+    /** A task-removal/start decision may precede delivery of binderDied. */
+    internal fun hasLiveDisplay(): Boolean = synchronized(lock) {
+        active.values.any { it !is MinisShellAgentDisplay || it.host.asBinder().isBinderAlive }
     }
 
     /**
@@ -1091,7 +1153,6 @@ object MinisAgentDisplayManager {
      * Kept in the manager (not in the capsule) so any consumer — capsule,
      * island, tooling — resolves the same binding.
      */
-    @Volatile
     private var currentSession: String = ""
 
     /**
@@ -1103,7 +1164,10 @@ object MinisAgentDisplayManager {
      * the a11y overlay keeps showing that session's display.
      */
     fun setCurrentSession(sessionId: String) {
-        currentSession = sessionId
+        synchronized(lock) {
+            if (currentSession == sessionId) return
+            currentSession = sessionId
+        }
         notifyChanged()
     }
 
@@ -1114,12 +1178,15 @@ object MinisAgentDisplayManager {
      * caller that did not pass an ownerSession) match only the pre-chat
      * empty-session state and are never re-shown by a named session.
      */
-    fun currentSessionDisplayId(): Int? = synchronized(lock) {
-        active.keys.firstOrNull { ownerSessions[it] == currentSession }
+    fun currentSessionDisplayId(): Int? = currentSessionDisplay()?.displayId
+
+    /** Resolve the owner and live instance together, even when a display ID is reused. */
+    internal fun currentSessionDisplay(): AgentDisplayApi? = synchronized(lock) {
+        active.values.firstOrNull { ownerSessions[it.displayId] == currentSession }
     }
 
     /**
-     * Main-thread notifications after a display was created or released —
+     * Main-thread notifications after display creation, release or session switch —
      * the capsule overlay (com.openminis.app.capsule.MinisCapsule) uses this
      * to mount/unmount itself lazily. Kept on the manager rather than in the
      * display object so the frame pipeline itself stays untouched.
@@ -1211,8 +1278,7 @@ object MinisAgentDisplayManager {
     /**
      * Session-teardown cleanup: free every display owned by [owner] itself,
      * so a finished task never leaves its display (and capsule) alive past
-     * the session. Complements [releaseOtherSessions] — that one runs on
-     * switch-IN, this one on session END.
+     * the session. Switching sessions alone does not trigger teardown.
      *
      * @return the list of displayIds actually released.
      */

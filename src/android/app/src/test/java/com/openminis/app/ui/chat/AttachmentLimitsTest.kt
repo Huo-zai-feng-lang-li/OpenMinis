@@ -271,7 +271,23 @@ class AttachmentLimitsTest {
         assertTrue(vm.contains("if (wasStreaming && streamJob?.isActive != true) sendIngestStopped.set(true)"))
         assertTrue(vm.contains("val prepared = prepareUserAttachments(currentAttachments, activeSessionId, stopRequested = sendIngestStopped::get, reuseSource = editReuseSource)"))
         assertTrue("a stopped ingest leaves no Resume offer and gives the draft back",
-            vm.contains("_canResume.value = false\n                    if (!headless) restoreDraftAfterStoppedSend(text, currentAttachments)"))
+            vm.contains("_canResume.value = false\n                    restoreDraftAfterStoppedSend(sentDraft)"))
+    }
+
+    @Test fun `a later draft with identical text never inherits a stopped edit`() {
+        val vm = ProductionSources.read("ui/chat/ChatViewModel.kt")
+        val send = vm.substringAfter("private fun sendMessage(", "").substringBefore("private fun holdSendForContext(")
+        assertTrue(send.contains("if (headless) null else SentDraft(++sentDraftGeneration, text, currentAttachments, editingId)"))
+        assertFalse(send.substringAfter("if (!streamLaunched && sendEpoch == chatEpoch)").contains("_editingMessageId"))
+        assertFalse(vm.contains("restoreStoppedEdit("))
+        val restore = vm.substringAfter("private fun restoreDraftAfterStoppedSend(", "").substringBefore("private suspend fun ingestUserAttachments(")
+        val files = restore.indexOf("_attachments.value = draft.files")
+        val text = restore.indexOf("_inputText.value = draft.text")
+        val edit = restore.indexOf("if (_messages.value.any { it.id == id }) _editingMessageId.value = id")
+        assertTrue(restore.indexOf("draft.generation != sentDraftGeneration) return") in 0 until files)
+        assertTrue(restore.indexOf("_inputText.value.isNotEmpty() || _attachments.value.isNotEmpty() || _editingMessageId.value != null) return") in 0 until files)
+        assertTrue(files in 0 until text && text < edit)
+        assertTrue(restore.indexOf("val id = draft.editingId ?: return") in text until edit)
     }
 
     @Test fun `the picker does not default an unknown type to an image, and a stored image is checked before it is read back`() {

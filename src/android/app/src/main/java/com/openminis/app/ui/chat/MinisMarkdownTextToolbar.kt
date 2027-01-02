@@ -77,7 +77,7 @@ internal class MinisMarkdownTextToolbar(
      * disables the action. The callback owns the player's lifecycle — this
      * toolbar deliberately does not create one it could never dispose.
      */
-    private val onReadAloud: ((String) -> Unit)? = null,
+    private val onReadAloud: ((String) -> Boolean)? = null,
     /**
      * [T-android-readaloud-selection-vs-reply] Invoked when the user taps
      * **Read from Start**. Receives the owning message's markdown source (not
@@ -85,7 +85,7 @@ internal class MinisMarkdownTextToolbar(
      * the action — the caller passes null while the reply is still streaming,
      * matching iOS.
      */
-    private val onReadFromStart: ((String) -> Unit)? = null,
+    private val onReadFromStart: ((String) -> Boolean)? = null,
     /**
      * [T-android-readaloud-selection-vs-reply] Whether a reply is streaming
      * right now. A lambda, not a Boolean: this toolbar is constructed once
@@ -167,9 +167,12 @@ internal class MinisMarkdownTextToolbar(
      * [T-android-selection-readaloud] Speak just the selected substring (not the
      * whole message) through the host-supplied reader.
      */
-    internal fun readAloudSelection() {
-        val sink = onReadAloud ?: return
-        withSelection(sink)
+    internal fun readAloudSelection(): Boolean {
+        val sink = onReadAloud ?: return false
+        if (!allowSelectionReadAloud(context)) return false
+        var accepted = false
+        withSelection { accepted = sink(it) }
+        return accepted
     }
 
     internal val canReadAloud: Boolean get() = onReadAloud != null
@@ -192,10 +195,10 @@ internal class MinisMarkdownTextToolbar(
      * when that field is non-null — a selection whose owning message we cannot
      * identify has no "whole reply" to restart.
      */
-    internal fun readFromStart() {
-        val sink = onReadFromStart ?: return
-        val source = state.originatingMarkdown ?: return
-        if (source.isNotBlank()) sink(source)
+    internal fun readFromStart(): Boolean {
+        val sink = onReadFromStart ?: return false
+        val source = state.originatingMarkdown ?: return false
+        return source.isNotBlank() && sink(source)
     }
 
     internal val canReadFromStart: Boolean
@@ -390,8 +393,7 @@ internal fun MinisMarkdownTextToolbarHost(toolbar: MinisMarkdownTextToolbar) {
                     ToolbarButton(
                         label = stringResource(R.string.selection_read_aloud),
                     ) {
-                        toolbar.readAloudSelection()
-                        toolbar.hide()
+                        if (toolbar.readAloudSelection()) toolbar.hide()
                     }
                 }
                 // [T-android-readaloud-selection-vs-reply] "Read from Start"
@@ -404,8 +406,7 @@ internal fun MinisMarkdownTextToolbarHost(toolbar: MinisMarkdownTextToolbar) {
                     ToolbarButton(
                         label = stringResource(R.string.selection_read_from_start),
                     ) {
-                        toolbar.readFromStart()
-                        toolbar.hide()
+                        if (toolbar.readFromStart()) toolbar.hide()
                     }
                 }
                 // [T-android-copy-full-reply-scope] The full-message copies

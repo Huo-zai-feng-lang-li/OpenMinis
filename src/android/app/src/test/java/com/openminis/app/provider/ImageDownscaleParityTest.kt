@@ -132,9 +132,19 @@ class ImageDownscaleParityTest {
         assertTrue(vm.contains("agentHistory.add(ChatAttachmentIngest.liveUserTurn("))
         assertTrue(vm.contains("addModelImage(userContentParts, part, imageUploadPaths.getOrNull(idx), imageModelNotes.getOrNull(idx), visionPlaceholderFor)"))
         assertTrue(vm.contains("modelNote = downscaled?.let { ImageBudget.downscaleNote(it, linuxPath) },"))
-        assertTrue(vm.contains("imageModelNotes.add(ingested.modelNote)"))
-        assertTrue("notes stay parallel when the budget drops images",
-            vm.contains("while (imageModelNotes.size > newSize) imageModelNotes.removeAt(imageModelNotes.size - 1)"))
+        assertTrue(vm.contains("val kept = budget.keptIndices.map { images[it] }"))
+        assertTrue(vm.contains("imageModelNotes = kept.map { it.value.modelNote }"))
+    }
+
+    @Test fun `a later small image retains its own note after a budget gap`() {
+        val mib = 1024 * 1024
+        val large = ByteArray(3 * mib)
+        val images = List(6) { large } + listOf(ByteArray(mib), jpeg(7))
+        val notes = List<String?>(6) { null } + listOf("skipped", "later")
+        val result = ImageBudget.applyMessageBudget(images)
+        assertEquals(listOf(0, 1, 2, 3, 4, 5, 7), result.keptIndices)
+        assertSame(images.last(), result.keptBytes.last())
+        assertEquals(listOf("later"), result.keptIndices.mapNotNull { notes[it] })
     }
 
     @Test fun `the send gate fits images by default`() {

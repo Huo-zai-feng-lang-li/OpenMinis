@@ -20,8 +20,8 @@ import java.io.ByteArrayOutputStream
  *
  *   1. Composer (ChatViewModel.prepareUserAttachments) — runs the user's
  *      brand-new attachments through [compressUnderBudget] so every part is
- *      ≤ MAX_PER_IMAGE_BYTES, then tallies cumulative bytes and drops the
- *      tail with a Snackbar notice once MAX_TOTAL_BYTES is exceeded.
+ *      ≤ MAX_PER_IMAGE_BYTES, then skips each image that would put the
+ *      message over MAX_TOTAL_BYTES, with a Snackbar notice.
  *      Both caps are measured in base64 bytes — see [estimatedBase64Length].
  *   2. Provider boundary (AnthropicProvider / OpenAIProvider) — belt and
  *      braces for history image parts that bypass the composer (e.g. tool
@@ -652,14 +652,16 @@ object ImageBudget {
 
     /** Result of [applyMessageBudget]. */
     data class BudgetResult(
-        /** Image bytes ready to send, in original order, dropped tail removed. */
+        /** Image bytes ready to send, in original order. */
         val keptBytes: List<ByteArray>,
         /** Number of parts whose bytes were re-encoded by the ladder. */
         val compressedCount: Int,
-        /** Number of tail parts dropped because the cumulative cap was hit. */
+        /** Number of parts skipped because the cumulative cap was hit. */
         val droppedCount: Int,
         /** Final total payload bytes after compression + drop. */
         val totalBytes: Long,
+        /** Source position for each entry in [keptBytes], including after a skipped image. */
+        val keptIndices: List<Int>,
     ) {
         val mutated: Boolean get() = compressedCount > 0 || droppedCount > 0
     }
@@ -667,16 +669,16 @@ object ImageBudget {
     /**
      * Walk [bytesIn] and produce a budgeted output:
      *  - Each oversize part is run through [compressUnderBudget] first.
-     *  - Then cumulative bytes are summed; once the running total would
-     *    exceed [MAX_TOTAL_BYTES] the remaining tail is dropped.
+     *  - Skip an image if it would exceed [MAX_TOTAL_BYTES]. A smaller
+     *    image later in the same message can still fit.
      */
     fun applyMessageBudget(bytesIn: List<ByteArray>): BudgetResult {
-        if (bytesIn.isEmpty()) return BudgetResult(emptyList(), 0, 0, 0L)
         val kept = ArrayList<ByteArray>(bytesIn.size)
+        val keptIndices = ArrayList<Int>(bytesIn.size)
         var compressed = 0
         var dropped = 0
         var running = 0L
-        for (part in bytesIn) {
+        for ((index, part) in bytesIn.withIndex()) {
             // [T-image-budget-base64] Compare what the wire will carry, not
             // what the decoder holds. `compressUnderBudget` is given the raw
             // equivalent of the cap because its ladder measures raw JPEG.
@@ -691,6 +693,7 @@ object ImageBudget {
                 continue
             }
             kept.add(sized)
+            keptIndices.add(index)
             running += sizedOnWire
         }
         if (dropped > 0 || compressed > 0) {
@@ -699,7 +702,7 @@ object ImageBudget {
                 "applyMessageBudget: in=${bytesIn.size} kept=${kept.size} compressed=$compressed dropped=$dropped total=${running}B",
             )
         }
-        return BudgetResult(kept, compressed, dropped, running)
+        return BudgetResult(kept, compressed, dropped, running, keptIndices)
     }
 
     // ─── Request-level budget ──────────────────────────────────────────────

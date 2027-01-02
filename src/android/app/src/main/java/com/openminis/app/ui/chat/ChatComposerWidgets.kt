@@ -5,6 +5,23 @@ package com.openminis.app.ui.chat
 // MicButton, ToolPreviewThumbnail, FloatingToolStatusBar, ThinkingLevelPicker.
 // Full import block copied (unused=warnings); externally-called ones internal.
 
+import android.content.Context
+import android.widget.Toast
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import com.openminis.app.speech.MicInUse
+import com.openminis.app.speech.MicLease
+import com.openminis.app.speech.RecognitionError
+import com.openminis.app.speech.RecognitionState
+import com.openminis.app.speech.SpeechRecognitionEngine
+import com.openminis.app.speech.SystemSpeechRecognitionEngine
+import java.util.Locale
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
@@ -394,11 +411,179 @@ internal fun InputCircleButton(
     }
 }
 
+/** Preview against a fixed snapshot; repeated partials are replacements, never appends. */
+internal fun TextFieldValue.withDictation(text: String) = TextFieldValue(
+    text = this.text.replaceRange(selection.min, selection.max, text),
+    selection = TextRange(selection.min + text.length),
+)
+
+internal class ComposerDictation(
+    private val context: Context,
+    private val draft: StateFlow<String>,
+    private val onCommit: (TextFieldValue) -> Unit,
+) : SpeechRecognitionEngine.Listener {
+    private val engine = SystemSpeechRecognitionEngine(context.applicationContext)
+    private var original = TextFieldValue()
+    var state by mutableStateOf(RecognitionState.IDLE)
+        private set
+    val active get() = state != RecognitionState.IDLE
+    var preview by mutableStateOf<TextFieldValue?>(null)
+        private set
+    var startRequested by mutableStateOf(false)
+    var awaitingPermission = false
+
+    fun requestStart() {
+        if (active || awaitingPermission || startRequested) return
+        // Do not prompt for recording permission on devices with no recognition service.
+        if (!engine.isAvailable) return onError(RecognitionError.OEM_NO_SERVICE)
+        startRequested = true
+    }
+
+    fun start(input: TextFieldValue) {
+        if (active || input.text != draft.value) return
+        original = input
+        state = RecognitionState.STARTING
+        engine.start(Locale.getDefault(), this)
+    }
+
+    override fun onReadyForSpeech() {
+        if (state == RecognitionState.STARTING) state = RecognitionState.RECORDING
+    }
+
+    override fun onPartial(text: String) {
+        if (draft.value != original.text) return cancel()
+        onReadyForSpeech()
+        preview = original.withDictation(text)
+    }
+
+    override fun onFinal(text: String) {
+        // An attachment, IME commit or external edit may have changed the live draft.
+        if (draft.value == original.text) onCommit(original.withDictation(text))
+        cancel()
+    }
+
+    override fun onEndOfSpeech() {
+        state = RecognitionState.FINISHING
+    }
+
+    fun stop() = engine.stop()
+
+    fun cancel() {
+        engine.cancel()
+        startRequested = false
+        awaitingPermission = false
+        state = RecognitionState.IDLE
+        preview = null
+        original = TextFieldValue()
+    }
+
+    override fun onError(error: RecognitionError, message: String?) {
+        cancel()
+        val reason = when (error) {
+            RecognitionError.PERMISSION_DENIED -> R.string.voice_panel_permission_denied
+            RecognitionError.OEM_NO_SERVICE -> R.string.voice_panel_no_engine_title
+            RecognitionError.MIC_IN_USE, RecognitionError.RECOGNIZER_BUSY -> R.string.voice_mic_in_use
+            RecognitionError.AUDIO_ERROR -> R.string.voice_mic_unavailable
+            RecognitionError.TIMED_OUT -> R.string.voice_asr_timed_out
+            else -> null
+        }
+        val detail = reason?.let { context.getString(it) }
+            ?: message?.let { context.getString(R.string.composer_hold_to_talk_failed, it) }
+            ?: context.getString(R.string.voice_asr_failed_title)
+        Toast.makeText(context, detail, Toast.LENGTH_LONG).show()
+    }
+}
+
+/** The chat VM outlives its screen, so neither it nor the application owns the mic. */
+@Composable
+internal fun ComposerDictationEffects(dictation: ComposerDictation, input: TextFieldValue) {
+    val context = LocalContext.current
+    val lifecycle = androidx.compose.ui.platform.LocalLifecycleOwner.current.lifecycle
+    val lifecycleState by lifecycle.currentStateFlow.collectAsState()
+    val focused = LocalWindowInfo.current.isWindowFocused
+    val keyboard = LocalSoftwareKeyboardController.current
+    val focusManager = LocalFocusManager.current
+    val mic = android.Manifest.permission.RECORD_AUDIO
+    fun permitted() = ContextCompat.checkSelfPermission(context, mic) == PackageManager.PERMISSION_GRANTED
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (!dictation.awaitingPermission) return@rememberLauncherForActivityResult
+        dictation.awaitingPermission = false
+        if (granted && permitted()) dictation.startRequested = true
+        else dictation.onError(RecognitionError.PERMISSION_DENIED)
+    }
+    DisposableEffect(dictation, lifecycle) {
+        val observer = LifecycleEventObserver { _, event ->
+            // The permission dialog itself pauses the activity; allow its one pending result.
+            if (event == Lifecycle.Event.ON_STOP ||
+                (event == Lifecycle.Event.ON_PAUSE && !dictation.awaitingPermission)
+            ) dictation.cancel()
+        }
+        lifecycle.addObserver(observer)
+        onDispose {
+            lifecycle.removeObserver(observer)
+            dictation.cancel()
+        }
+    }
+    LaunchedEffect(dictation, dictation.startRequested, lifecycleState, focused) {
+        if (!focused && dictation.active) dictation.cancel()
+        if (!dictation.startRequested || !focused || lifecycleState != Lifecycle.State.RESUMED) return@LaunchedEffect
+        dictation.startRequested = false
+        // Run this both on the tap and after permission, before touching the IME.
+        if (MicLease.busyReason != null || ImeDictation.recordingActive(context) || MicInUse.isCallActive(context)) {
+            dictation.onError(RecognitionError.MIC_IN_USE)
+            return@LaunchedEffect
+        }
+        if (!permitted()) {
+            dictation.awaitingPermission = true
+            try {
+                permission.launch(mic)
+            } catch (_: RuntimeException) {
+                dictation.onError(RecognitionError.PERMISSION_DENIED)
+            }
+            return@LaunchedEffect
+        }
+        keyboard?.hide()
+        focusManager.clearFocus()
+        dictation.start(input)
+    }
+    val phase = dictation.state
+    LaunchedEffect(dictation, phase) {
+        if (phase == RecognitionState.IDLE) return@LaunchedEffect
+        delay(if (phase == RecognitionState.RECORDING) 60_000L else 12_000L)
+        if (dictation.state != phase) return@LaunchedEffect
+        if (phase == RecognitionState.RECORDING) dictation.stop()
+        else dictation.onError(RecognitionError.TIMED_OUT)
+    }
+    androidx.activity.compose.BackHandler(enabled = dictation.active) { dictation.cancel() }
+}
+
+@Composable
+internal fun RowScope.DictationControls(dictation: ComposerDictation) {
+    InputCircleButton(onClick = dictation::cancel) {
+        Icon(Icons.Default.Close, stringResource(R.string.voice_panel_cancel_transcription))
+    }
+    Text(
+        text = stringResource(when (dictation.state) {
+            RecognitionState.STARTING -> R.string.composer_hold_to_talk_starting
+            RecognitionState.RECORDING -> R.string.voice_panel_tip_listening
+            else -> R.string.voice_panel_recognizing
+        }),
+        modifier = Modifier.weight(1f).padding(horizontal = 12.dp),
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+    )
+    if (dictation.state == RecognitionState.FINISHING) {
+        CircularProgressIndicator(Modifier.size(20.dp))
+    } else {
+        MicButton(isRecording = true, localeBadge = null, onClick = dictation::stop)
+    }
+}
+
 /**
  * Mic button with a two-state appearance — mirrors iOS `MicButton`.
  *
  * Idle: outlined mic, neutral bg.
- * Recording: filled mic, red-tinted bg, optional 2-letter locale badge
+ * Recording: stop icon, red-tinted bg, optional 2-letter locale badge
  * overlayed on the top-right (e.g. "EN", "ZH").
  */
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
@@ -430,9 +615,9 @@ internal fun MicButton(
         contentAlignment = Alignment.Center,
     ) {
         Icon(
-            if (isVoiceActive) Icons.Default.Keyboard else Icons.Default.Mic,
+            if (isVoiceActive) Icons.Default.Keyboard else if (isRecording) Icons.Default.Stop else Icons.Default.Mic,
             contentDescription = if (isVoiceActive) "Switch to keyboard"
-            else if (isRecording) "Stop recording" else "Voice input",
+            else stringResource(if (isRecording) R.string.voice_panel_toggle_recording else R.string.voice_asr_system_recognition),
             tint = tint,
             modifier = Modifier.size(20.dp),
         )

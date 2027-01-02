@@ -66,6 +66,21 @@ class ImageBudgetBase64Test {
         )
     }
 
+    @Test
+    fun `message budget keeps source positions across skipped images even for shared bytes`() {
+        val mb = 1024 * 1024
+        val a = ByteArray(3 * mb)
+        val b = ByteArray(mb)
+        val c = ByteArray(3 * mb / 4) // Fills exactly the remaining 1 MiB on the wire.
+        val images = List(6) { a } + listOf(b, c, b)
+        val result = ImageBudget.applyMessageBudget(images)
+        assertEquals(listOf(0, 1, 2, 3, 4, 5, 7), result.keptIndices)
+        assertEquals(result.keptIndices.map { images[it] }, result.keptBytes)
+        assertEquals(2, result.droppedCount)
+        assertEquals(ImageBudget.MAX_TOTAL_BYTES, result.totalBytes)
+        assertTrue(ImageBudget.applyMessageBudget(emptyList()).keptIndices.isEmpty())
+    }
+
     /**
      * The regression itself, at request level: images whose RAW total sits
      * under the cap but whose ENCODED total does not. Before this change all

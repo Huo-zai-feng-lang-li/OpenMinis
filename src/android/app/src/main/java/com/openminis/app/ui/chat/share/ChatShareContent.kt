@@ -11,7 +11,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.openminis.app.agent.jobs.AgentCallback
 import com.openminis.app.agent.jobs.HelperRunner
-import com.openminis.app.scheduled.ScheduledTaskMarker
+import com.openminis.app.ui.chat.callbackPrefix
+import com.openminis.app.ui.chat.scheduledMarker
 import com.openminis.app.ui.chat.AgentCallbackCard
 import com.openminis.app.ui.chat.AssistantBlock
 import com.openminis.app.ui.chat.AssistantHeaderRule
@@ -27,6 +28,8 @@ import com.openminis.app.ui.chat.ThinkingBlock
 import com.openminis.app.ui.chat.ToolCallPill
 import com.openminis.app.ui.chat.UserMessageBubble
 import com.openminis.app.ui.chat.helperControlSummary
+import com.openminis.app.ui.chat.callbackCardMessage
+import com.openminis.app.ui.chat.hasUserPart
 
 /**
  * [T-multi-select-share] What the picker and the export know about the chat: the
@@ -38,8 +41,10 @@ internal object ChatShareContent {
     /** Id of the synthetic text block for a legacy reply stored only in `content`. */
     const val LEGACY_BLOCK_ID = "legacy"
 
-    fun source(m: ChatMessage): ChatShareUnitSource {
-        val callback = m.role == "user" && AgentCallback.isCallbackText(m.content) && AgentCallback.parse(m.content) != null
+    fun source(m: ChatMessage): ChatShareUnitSource = source(m, m.callbackPrefix())
+
+    private fun source(m: ChatMessage, prefix: AgentCallback.Prefix?): ChatShareUnitSource {
+        val callback = prefix != null && !m.hasUserPart(prefix.remainder)
         val role = when (m.role) {
             "user" -> ChatShareUnitSource.Role.USER
             "assistant" -> ChatShareUnitSource.Role.ASSISTANT
@@ -52,7 +57,7 @@ internal object ChatShareContent {
     fun spacingEdge(cell: ChatShareCell, message: ChatMessage): ChatShareSpacing.Edge =
         ChatShareSpacing.edge(
             cell.kind,
-            isScheduledCard = cell.kind == ChatShareCell.Kind.USER && ScheduledTaskMarker.parse(message.content) != null,
+            isScheduledCard = cell.kind == ChatShareCell.Kind.USER && message.scheduledMarker() != null,
         )
 
     /** What the chat's header rule sees in [m] (ChatShareSpacing.headerAbove). */
@@ -91,7 +96,12 @@ internal object ChatShareContent {
      * messages restored without a level snapshot, as ChatScreen does.
      */
     fun cells(messages: List<ChatMessage>, currentThinkingEnabled: Boolean): List<ChatShareCell> {
-        val units = ChatShareUnits.group(messages.map(::source))
+        val prefixes = mutableMapOf<String, AgentCallback.Prefix>()
+        val units = ChatShareUnits.group(messages.map { m ->
+            val prefix = if (m.isQueued) null else m.callbackPrefix()
+            if (prefix != null) prefixes[m.id] = prefix
+            source(m, prefix)
+        })
         val blocks = mutableMapOf<String, List<ChatShareBlockSource>>()
         val errors = mutableSetOf<String>()
         for (m in messages) {
@@ -115,7 +125,42 @@ internal object ChatShareContent {
             blocks[m.id] = list
             if (!m.error.isNullOrEmpty()) errors += m.id
         }
-        return ChatShareCells.cells(units, blocks, errors)
+        return expandCallbacks(ChatShareCells.cells(units, blocks, errors), prefixes)
+    }
+
+    private fun expandCallbacks(
+        cells: List<ChatShareCell>,
+        prefixes: Map<String, AgentCallback.Prefix>,
+    ): List<ChatShareCell> {
+        if (prefixes.isEmpty()) return cells
+        // Keep the original id on the follow-up so long-press selects its round,
+        // not a preceding report. All cells still resolve the original DB message.
+        val used = cells.mapTo(mutableSetOf()) { it.id }
+        cells.mapTo(used) { it.unitId }
+        return buildList {
+            for (cell in cells) {
+                val prefix = prefixes[cell.messageId]
+                if (prefix == null) {
+                    add(cell)
+                    continue
+                }
+                val user = cell.kind == ChatShareCell.Kind.USER
+                prefix.envelopes.forEachIndexed { index, envelope ->
+                    var id = cell.unitId
+                    if (user || index > 0) {
+                        id = "${cell.messageId}/callback/$index"
+                        while (!used.add(id)) id += "#"
+                    }
+                    add(cell.copy(kind = ChatShareCell.Kind.CALLBACK, unitId = id, displayContent = envelope.xml))
+                }
+                if (user) add(cell.copy(displayContent = prefix.remainder))
+            }
+        }
+    }
+
+    fun displayMessage(cell: ChatShareCell, raw: ChatMessage): ChatMessage {
+        val text = cell.displayContent ?: return raw
+        return if (cell.kind == ChatShareCell.Kind.CALLBACK) raw.callbackCardMessage(text) else raw.copy(content = text)
     }
 
     fun block(cell: ChatShareCell, message: ChatMessage): AssistantBlock? {
@@ -129,7 +174,7 @@ internal object ChatShareContent {
     /** What the height estimate needs about the selected cells (their text). */
     fun estimateInputs(groups: List<List<ChatShareCell>>, byId: Map<String, ChatMessage>): List<ChatShareEstimateInput> =
         groups.flatten().mapNotNull { cell ->
-            val m = byId[cell.messageId] ?: return@mapNotNull null
+            val m = displayMessage(cell, byId[cell.messageId] ?: return@mapNotNull null)
             val text = when (cell.kind) {
                 ChatShareCell.Kind.USER -> m.content
                 ChatShareCell.Kind.TEXT, ChatShareCell.Kind.THINKING, ChatShareCell.Kind.TOOL -> block(cell, m)?.content.orEmpty()
@@ -155,16 +200,17 @@ data class ChatShareTableChunk(val text: String, val widthDp: Float, val isTable
 @Composable
 internal fun ChatShareCellContent(
     cell: ChatShareCell,
-    message: ChatMessage,
+    raw: ChatMessage,
     modifier: Modifier = Modifier,
     tableChunks: List<ChatShareTableChunk>? = null,
     /** The chat's precededByUser: a user bubble right under another user-role row. */
     precededByUser: Boolean = false,
 ) {
+    val message = ChatShareContent.displayMessage(cell, raw)
     Box(modifier = modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
         when (cell.kind) {
             ChatShareCell.Kind.USER -> {
-                val marker = ScheduledTaskMarker.parse(message.content)
+                val marker = raw.scheduledMarker()
                 if (marker != null) {
                     ScheduledTaskCard(marker = marker)
                 } else {
@@ -225,15 +271,18 @@ internal fun buildChatShareRequest(
     messageId: String?,
     newChatTitle: String,
     context: android.content.Context,
+    snapshot: List<ChatMessage> = viewModel.uiMessages.value,
 ): ChatShareRequest? {
     val messages = com.openminis.app.ui.chat.mergeStreamingOverlay(
-        viewModel.uiMessages.value,
+        snapshot,
         viewModel.streamingById.value,
     )
     val cells = ChatShareContent.cells(messages, viewModel.thinkingLevel.value.isEnabled)
     if (cells.isEmpty()) return null
     val units = ChatShareUnits.group(messages.map(ChatShareContent::source))
-    val unit = messageId?.substringBefore('#')?.let { ChatShareUnits.unitContaining(it, units)?.id }
+    val unit = messageId?.let { id ->
+        ChatShareUnits.unitContaining(id, units) ?: ChatShareUnits.unitContaining(id.substringBefore('#'), units)
+    }?.id
     val title = viewModel.sessionTitle.value.trim()
     return ChatShareRequest(
         cells = cells,
