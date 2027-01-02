@@ -135,15 +135,6 @@ class UserBubbleTargetTest {
     }
 
     @Test
-    fun `direct mention and paste edits cancel the preview before mutating either draft`() {
-        val screen = com.openminis.app.ProductionSources.read("ui/chat/ChatScreen.kt")
-        val mention = screen.substringBefore("viewModel.selectMention(", "").substringAfterLast(".clickable {", "")
-        val remove = screen.substringBefore("val marker = pasted.placeholder", "").substringAfterLast("onRemove = {", "")
-        assertTrue(mention.contains("dictation.cancel()"))
-        assertTrue(remove.contains("dictation.cancel()"))
-    }
-
-    @Test
     fun `an attachment-only queue item uses the same withdraw action outside the text row`() {
         val ui = com.openminis.app.ProductionSources.read("ui/chat/ChatUserMessageUI.kt")
         val attachmentOnly = ui.substringAfter("} else if (isQueued && onWithdraw != null) {", "").substringBefore("}")

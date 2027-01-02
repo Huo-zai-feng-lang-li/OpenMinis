@@ -880,14 +880,6 @@ fun ChatScreen(
     var inputFieldValue by remember {
         mutableStateOf(androidx.compose.ui.text.input.TextFieldValue(""))
     }
-    val dictation = remember(sessionId, viewModel, context) {
-        ComposerDictation(context, viewModel.inputText) { result ->
-            inputFieldValue = result
-            viewModel.setInputText(result.text)
-            viewModel.updateSlashMenuState(result.text)
-            viewModel.updateMentionMenuState(text = result.text, caret = result.selection.end)
-        }
-    }
     // [T-1.77-composer-fullscreen] The full-screen editor shares the very same
     // TextFieldValue as the composer, so there is nothing to sync on open or
     // close — typing in either place IS typing in the other.
@@ -917,8 +909,6 @@ fun ChatScreen(
     var followLastGrowMs by remember { mutableStateOf(0L) }
     androidx.compose.runtime.LaunchedEffect(inputText) {
         if (inputFieldValue.text != inputText) {
-            // Never overwrite an edit made by another surface with a late transcript.
-            dictation.cancel()
             // [T-android-slash-menu-align-ios-prepend] Honor a one-shot caret
             // override from the slash flow (prepend "/ " → caret 1; insert
             // "/<skill> " → caret after the prefix). Read-and-clear so it
@@ -1964,7 +1954,6 @@ fun ChatScreen(
     }
 
     val performSendOrEnqueueNow: (String) -> Unit = handler@{ rawText ->
-        if (dictation.active) return@handler
         if (viewModel.tryExecuteInputAsSlashCommand(rawText)) {
             viewModel.setInputText("")
             releaseComposerAfterSend()
@@ -6196,7 +6185,6 @@ fun ChatScreen(
                                                     },
                                                 )
                                                 .clickable {
-                                                    dictation.cancel()
                                                     val (newText, newCaret) = viewModel.selectMention(
                                                         entry,
                                                         currentText = inputFieldValue.text,
@@ -6300,7 +6288,6 @@ fun ChatScreen(
                             // hidden composer: a swipe on it must not send the
                             // draft that is still in the (invisible) field.
                             if (chatSearch.isActive) return@awaitEachGesture
-                            if (dictation.active) return@awaitEachGesture
                             var totalDx = 0f
                             var totalDy = 0f
                             var claimed = false
@@ -6543,7 +6530,6 @@ fun ChatScreen(
                                         // other ids are untouched — deleting
                                         // #2 cannot disturb #20, because the
                                         // trailing ']' makes the match exact.
-                                        dictation.cancel()
                                         val marker = pasted.placeholder
                                         val cur = inputFieldValue.text
                                         val at = cur.indexOf(marker)
@@ -6713,9 +6699,6 @@ fun ChatScreen(
                     }
 
                     // Text field (iOS: placeholder "Message Minis", no border)
-                    if (!chatSearch.isActive && !showFullscreenComposer && !showMediaGallery) {
-                        ComposerDictationEffects(dictation, inputFieldValue)
-                    }
                     run {
                         val interactionSource = remember { MutableInteractionSource() }
                         // [T-android-composer-placeholder-rotation] Which entry
@@ -6850,10 +6833,8 @@ fun ChatScreen(
                             true
                         }
                         BasicTextField(
-                            value = dictation.preview ?: inputFieldValue,
-                            enabled = !dictation.active,
+                            value = inputFieldValue,
                             onValueChange = { tfv ->
-                                if (dictation.active) return@BasicTextField
                                 // T217-2: drop IME residue commits in 300ms post-send window.
                                 // finishComposingText (fired by clearFocus on send) makes
                                 // voice/Pinyin IMEs replay their pending candidate through
@@ -7136,7 +7117,7 @@ fun ChatScreen(
                             interactionSource = interactionSource,
                             decorationBox = { innerTextField ->
                                 OutlinedTextFieldDefaults.DecorationBox(
-                                    value = dictation.preview?.text ?: inputText,
+                                    value = inputText,
                                     innerTextField = innerTextField,
                                     enabled = true,
                                     singleLine = false,
@@ -7246,7 +7227,6 @@ fun ChatScreen(
                                     trailingIcon = {
                                         IconButton(
                                             onClick = { showFullscreenComposer = true },
-                                            enabled = !dictation.active,
                                             modifier = Modifier.size(28.dp),
                                         ) {
                                             Icon(
@@ -7333,11 +7313,7 @@ fun ChatScreen(
                             // attachment row + textfield + Move-to popup.
                             .padding(horizontal = 12.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                    ) controls@{
-                        if (dictation.active) {
-                            DictationControls(dictation)
-                            return@controls
-                        }
+                    ) {
                         // Left: + button (iOS: 34×34 circle, secondary bg)
                         Box {
                             InputCircleButton(
@@ -7395,13 +7371,6 @@ fun ChatScreen(
                         }
 
                         Spacer(modifier = Modifier.weight(1f))
-
-                        MicButton(
-                            isRecording = false,
-                            localeBadge = null,
-                            onClick = dictation::requestStart,
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
 
                         // Right: 3-state Send / Enqueue / Stop button (mirrors iOS sendButton).
                         // Text or attachments go through sendMessage, which queues while streaming.

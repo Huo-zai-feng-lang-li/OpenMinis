@@ -325,8 +325,8 @@ class SpeechOffloadHandlerTest {
     }
 
     @Test
-    fun `the chat voice input recording makes transcribe busy`() {
-        val sys = FakeSpeechSystem().apply { busy = "The chat voice input is using the microphone." }
+    fun `a held microphone reason makes transcribe busy`() {
+        val sys = FakeSpeechSystem().apply { busy = "Another android-speech command is using the microphone." }
         val r = run(sys, "transcribe")
         assertEquals(SpeechCli.EXIT_ERROR, r.exitCode)
         assertEquals("busy", json(r).getJSONObject("error").getString("code"))
@@ -334,19 +334,17 @@ class SpeechOffloadHandlerTest {
     }
 
     @Test
-    fun `chat brackets actual capture and cancels pending playback`() {
-        val engine = ProductionSources.read("speech/SpeechRecognitionEngine.kt").substringAfter("internal class SystemSpeechRecognitionEngine")
-        assertTrue(engine.indexOf("MicLease.tryAcquireForChat()") in 0 until engine.indexOf("take.service.startListening("))
-        val release = engine.substringAfter("fun release(abort:")
-        assertTrue(release.indexOf("service.destroy()") in 0 until release.indexOf("mic.close()"))
+    fun `command capture takes the mic lease and cancels pending playback`() {
+        val handler = ProductionSources.read("sandbox/offload/SpeechOffloadHandler.kt")
+        assertTrue(handler.contains("MicLease.tryAcquireForCommand()"))
         val player = ProductionSources.read("speech/ReadAloudPlayer.kt")
         assertTrue(player.contains("playback?.cancel()") && player.contains("!VoiceOutputState.canPlay"))
     }
 
     @Test
-    fun `a chat lease beats stale idle checks for all mic commands including probe`() {
+    fun `a held lease beats stale idle checks for all mic commands including probe`() {
         val sys = FakeSpeechSystem().apply { models = listOf(mock) } // micBusyReason still returns null
-        checkNotNull(MicLease.tryAcquireForChat()).use {
+        checkNotNull(MicLease.tryAcquireForCommand()).use {
             for (engine in listOf("system", "provider", "auto")) {
                 val r = run(sys, "transcribe", "--engine", engine)
                 assertEquals("busy", json(r).getJSONObject("error").getString("code"))
@@ -367,7 +365,7 @@ class SpeechOffloadHandlerTest {
             VoiceOutputState.setEnabled(true)
             VoiceOutputState.setMuted(false)
             assertTrue(VoiceOutputState.canPlay)
-            val first = checkNotNull(MicLease.tryAcquireForChat())
+            val first = checkNotNull(MicLease.tryAcquireForCommand())
             first.use {
                 assertFalse(VoiceOutputState.canPlay)
                 VoiceOutputState.setMuted(true)
@@ -378,7 +376,7 @@ class SpeechOffloadHandlerTest {
             checkNotNull(MicLease.tryAcquireForCommand()).use {
                 first.close()
                 assertFalse(VoiceOutputState.canPlay)
-                MicLease.tryAcquireForChat().use { assertNull(it) }
+                MicLease.tryAcquireForCommand().use { assertNull(it) }
             }
             assertTrue(VoiceOutputState.canPlay)
         } finally {
@@ -400,7 +398,7 @@ class SpeechOffloadHandlerTest {
         }
         val first = Thread { run(sys, "transcribe") }.apply { start() }
         assertTrue(entered.await(5, java.util.concurrent.TimeUnit.SECONDS))
-        MicLease.tryAcquireForChat().use { assertNull(it) }
+        MicLease.tryAcquireForCommand().use { assertNull(it) }
         val second = run(sys, "transcribe")
         release.countDown()
         first.join(5_000)
@@ -452,12 +450,12 @@ class SpeechOffloadHandlerTest {
     fun `the provider engine records, uploads and says where the audio went`() {
         val sys = object : FakeSpeechSystem() {
             override fun recordMic(seconds: Int, isCancelled: () -> Boolean): CaptureOutcome {
-                MicLease.tryAcquireForChat().use { assertNull(it) }
+                MicLease.tryAcquireForCommand().use { assertNull(it) }
                 return super.recordMic(seconds, isCancelled)
             }
 
             override fun providerTranscribe(wav: ByteArray, language: String?): ProviderOutcome {
-                checkNotNull(MicLease.tryAcquireForChat()).close() // Upload no longer owns the mic.
+                checkNotNull(MicLease.tryAcquireForCommand()).close() // Upload no longer owns the mic.
                 return super.providerTranscribe(wav, language)
             }
         }.apply { models = listOf(mock) }
@@ -564,7 +562,7 @@ class SpeechOffloadHandlerTest {
             models = listOf(mock)
             existingFile = f
         }
-        val r = checkNotNull(MicLease.tryAcquireForChat()).use {
+        val r = checkNotNull(MicLease.tryAcquireForCommand()).use {
             run(sys, "transcribe", "--engine", "provider", "--source", "/var/minis/attachments/a.mp3")
         }
         assertEquals(0, r.exitCode)
@@ -638,7 +636,7 @@ class SpeechOffloadHandlerTest {
     fun `a busy microphone also blocks the provider engine`() {
         val sys = FakeSpeechSystem().apply {
             models = listOf(mock)
-            busy = "The chat voice input is using the microphone."
+            busy = "Another android-speech command is using the microphone."
         }
         assertEquals("busy", json(run(sys, "transcribe", "--engine", "provider")).getJSONObject("error").getString("code"))
         assertEquals(null, sys.recordedSeconds)

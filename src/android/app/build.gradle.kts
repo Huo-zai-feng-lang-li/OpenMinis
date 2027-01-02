@@ -49,8 +49,8 @@ android {
         applicationId = "com.openminis.app"
         minSdk = 26
         targetSdk = 35
-    versionCode = 141
-    versionName = "2.11"
+    versionCode = 142
+    versionName = "2.12"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
