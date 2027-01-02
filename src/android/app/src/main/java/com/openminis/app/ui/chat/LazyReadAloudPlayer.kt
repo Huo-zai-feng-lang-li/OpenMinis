@@ -7,9 +7,14 @@ import com.openminis.app.speech.VoiceOutputState
 /** Check at tap time, before a clipboard copy can dismiss Compose’s selection. */
 internal fun allowSelectionReadAloud(context: Context): Boolean {
     if (!VoiceOutputState.capturing) return true
-    android.widget.Toast.makeText(
-        context, com.openminis.app.R.string.read_aloud_blocked_by_recording, android.widget.Toast.LENGTH_SHORT,
-    ).show()
+    // Telling the user why is best effort: a resource or Toast failure must
+    // never crash the read action itself (and Robolectric without app
+    // resources hits exactly that).
+    runCatching {
+        android.widget.Toast.makeText(
+            context, com.openminis.app.R.string.read_aloud_blocked_by_recording, android.widget.Toast.LENGTH_SHORT,
+        ).show()
+    }
     return false
 }
 

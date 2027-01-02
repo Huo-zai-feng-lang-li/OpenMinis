@@ -221,11 +221,16 @@ class ChatFlatItemsCallbackTest {
         var copied = false
         toolbar.showMenu(bounds, { copied = true }, null, null, null)
         checkNotNull(com.openminis.app.speech.MicLease.tryAcquireForCommand()).use {
+            // The gate itself is what must refuse; the toast wording is a
+            // resource lookup this Robolectric profile does not load.
+            assertFalse(allowSelectionReadAloud(context))
             assertFalse(toolbar.readAloudSelection())
             assertFalse(copied)
             assertFalse(toolbar.readFromStart())
             assertTrue(toolbar.state.visible)
         }
+        // With the microphone free the gate opens again.
+        assertTrue(allowSelectionReadAloud(context))
         reader.shutdown()
     }
 
