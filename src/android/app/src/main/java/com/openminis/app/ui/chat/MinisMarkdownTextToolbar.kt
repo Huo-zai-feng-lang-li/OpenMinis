@@ -197,6 +197,9 @@ internal class MinisMarkdownTextToolbar(
      */
     internal fun readFromStart(): Boolean {
         val sink = onReadFromStart ?: return false
+        // A recording owns the microphone and playback is paused; speaking the
+        // whole message here would fight it just like Read Selection would.
+        if (!allowSelectionReadAloud(context)) return false
         val source = state.originatingMarkdown ?: return false
         return source.isNotBlank() && sink(source)
     }
